@@ -90,6 +90,13 @@ def main() -> None:
         r"[HKEY_CURRENT_USER\Software\Wine\Explorer]",
         '"ShowSystray"=dword:00000000',
         "",
+        # WinRT Toast 알림 XML(patches/0027): 기존 prefix 에도 XmlDocument ActivatableClassId 등록
+        r"[HKEY_LOCAL_MACHINE\Software\Microsoft\WindowsRuntime\ActivatableClassId\Windows.Data.Xml.Dom.XmlDocument]",
+        r'"DllPath"="C:\\windows\\system32\\wpnapps.dll"',
+        "",
+        r"[HKEY_LOCAL_MACHINE\Software\Wow6432Node\Microsoft\WindowsRuntime\ActivatableClassId\Windows.Data.Xml.Dom.XmlDocument]",
+        r'"DllPath"="C:\\windows\\system32\\wpnapps.dll"',
+        "",
     ]
     with open(sys.argv[1], "w", encoding="utf-16", newline="\r\n") as f:
         f.write("\n".join(out))

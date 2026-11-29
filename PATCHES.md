@@ -33,6 +33,7 @@
 | [0024](#0024-winewayland-single-mode-pos) | winewayland.drv | 단일 모드 출력의 `DM_POSITION` 보존 (보조 모니터 `rcMonitor`/`rcWork` 붕괴 방지) |
 | [0025](#0025-winewayland-systray-menu-dismiss) | winewayland.drv | 트레이 메뉴 캐처에서 캡처 없는 팝업 닫기, 그림자 창 가로채기 방지, 전 출력 캐처·커서 유지 |
 | [0026](#0026-winewayland-shadow-decoration) | winewayland.drv | 그림자·장식 창(`WS_POPUP \| WS_CHILD` 등)이 독립 창으로 뜨거나 다른 창에 재부착되지 않게 |
+| [0027](#0027-wpnapps-freedesktop-notifications) | wpnapps | WinRT Toast 알림(`XmlDocument`·`ToastNotification`)을 `org.freedesktop.Notifications`(D-Bus)로 전달하고 클릭 콜백 연결 |
 | [dxvk 0001](#dxvk-0001-d3d11-auto-generate-mips) | DXVK d3d11 | 큰 이미지를 작게 그릴 때 숨은 mipmap |
 
 ---
@@ -505,6 +506,23 @@ owner가 곧 활성 창인 팝업(카카오톡 우클릭 메뉴 등)은 달라�
 - `wayland_win_data_create_wayland_surface`: 비관리 `WS_CHILD` 창이나 `WS_EX_LAYERED | WS_EX_TRANSPARENT` 창은 `owner_surface`가 없을 때 `WAYLAND_SURFACE_ROLE_TOPLEVEL` 대신 `WAYLAND_SURFACE_ROLE_NONE`으로 두어 독립 창으로 뜨지 않게 한다 (FL Studio의 빈 `TApplication` 소유 창 `0015`는 영향 없음).
 
 **확인**: `niri msg windows`에 LINE 그림자(`11×11` 등) 독립 창이 생기지 않고, `WINEDEBUG=+waylanddrv`에서 그림자 `hwnd`가 다른 창으로 `attaching the popup` 되지 않는다.
+
+---
+
+## 0027 wpnapps-freedesktop-notifications
+
+**문제**: LINE 등 Windows 10/11 공식 WinRT Toast 알림 API를 쓰는 앱에서 데스크톱 알림이 뜨지 않는다.
+
+**원인**
+- Wine 11.21에는 `Windows.Data.Xml.Dom.XmlDocument` 구현 DLL이 없어 알림 XML을 만드는 단계(`RoActivateInstance`)에서 실패한다.
+- `dlls/wpnapps/`의 `ToastNotification`·`IToastNotifier::Show`도 `E_NOTIMPL` 스텁 상태라 리눅스 알림 데몬(`org.freedesktop.Notifications`)으로 전달되지 않는다.
+
+**수정** (`dlls/wpnapps/classes.idl`, `main.c`, `private.h`, `toast_notification.c`, `unixlib.h`, `unixlib.c`, `Makefile.in`, `scripts/gen-prefix-reg.py`)
+- **`XmlDocument` 및 `ToastNotification` 구현**: `wpnapps.dll`에 `Windows.Data.Xml.Dom.XmlDocument`(`IXmlDocument`, `IXmlDocumentIO::LoadXml`, `IXmlNodeSerializer::GetXml`)와 `IToastNotification`/`IToastNotification2`/`IToastNotification3`를 구현하고 `classes.idl` 및 `scripts/gen-prefix-reg.py`(기존 prefix 반영용)에 `ActivatableClassId`로 등록한다.
+- **D-Bus unixlib (`wpnapps.so`)**: `IToastNotifier::Show`에서 Toast XML의 `launch`, `<text>`(제목·본문), `<image src>`(유닉스 경로로 변환해 `image-path` hint 전달)를 파싱해 `org.freedesktop.Notifications.Notify`로 보낸다. `Tag`/`Group`이 같으면 `replaces_id`로 교체하고, `Hide`는 `CloseNotification`을 보낸다.
+- **알림 클릭·닫힘 콜백**: 백그라운드 스레드가 D-Bus의 `ActionInvoked` / `NotificationClosed` 시그널을 받아 `Show`를 호출한 UI STA 스레드의 숨은 `HWND_MESSAGE` 창으로 전달한다. 같은 STA 스레드 안에서 `IToastNotification::Activated`/`Dismissed`와 `INotificationActivationCallback::Activate`(레지스트리의 `CustomActivator` 또는 `CLSID\*\LocalServer32` 조회)를 호출해 크로스-아파트먼트 마샬링 없이 알림 클릭으로 해당 채팅방이 바로 열리게 한다.
+
+**확인**: `WINEDEBUG=+wpnapps`에서 `Notify app="LINE" ... id=N`, 클릭 시 `ActionInvoked` → `INotificationActivationCallback::Activate returned 0`이 찍히고 채팅방이 열린다.
 
 ---
 
