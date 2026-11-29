@@ -1,0 +1,13 @@
+[package]
+name = "winewayland-rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+# staticlib: Wine winewayland.so 링크용 (libwinewayland_rs.a)
+# rlib: cargo test 단위 테스트용
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+wine-ffi = { path = "../wine-ffi" }

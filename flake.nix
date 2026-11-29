@@ -59,6 +59,33 @@
         python3 -I ${./scripts/gen-prefix-reg.py} $out/prefix.reg
       '';
 
+      # 드라이버/모듈별 Rust staticlib (rust/crates/*-rs -> $out/lib/lib*_rs.a)
+      # 어떤 Wine 드라이버든 rust/crates/<모듈>-rs 를 추가하면 자동으로 빌드되어 WINEMIKU_RUST_LIBDIR 에 깔린다.
+      winemiku-rust-libs = pkgs.rustPlatform.buildRustPackage {
+        pname = "winemiku-rust-libs";
+        version = "0.1.0";
+        src = lib.cleanSourceWith {
+          src = ./rust;
+          filter = path: type:
+            let rel = lib.removePrefix (toString ./rust + "/") (toString path);
+            in rel != "target" && !(lib.hasPrefix "target/" rel);
+        };
+        cargoLock.lockFile = ./rust/Cargo.lock;
+        cargoBuildFlags = [ "--workspace" ];
+        installPhase = ''
+          runHook preInstall
+          mkdir -p $out/lib
+          found=0
+          for f in target/*/release/lib*_rs.a target/release/lib*_rs.a; do
+            [ -f "$f" ] || continue
+            install -Dm644 "$f" "$out/lib/$(basename "$f")"
+            found=1
+          done
+          [ "$found" = 1 ] || { echo "lib*_rs.a 산출물을 찾지 못함" >&2; exit 1; }
+          runHook postInstall
+        '';
+      };
+
       # 두 변형의 공통 설정
       common = {
         inherit pkgs;
@@ -81,6 +108,10 @@
         name = "miku";
         patches = wiku.lib.patchesIn ./patches;
         dxvkPatches = wiku.lib.patchesIn ./patches/dxvk;
+      } // lib.optionalAttrs (lib.functionArgs wiku.lib.mkWine ? moduleAttrs) {
+        moduleAttrs = _: {
+          WINEMIKU_RUST_LIBDIR = "${winemiku-rust-libs}/lib";
+        };
       });
       # 패치 없이 캐시의 wine 으로 (빌드 없이 바로 받음. UAC/바로가기 등 Wine 패치 빠짐, DXVK 는 같은 것)
       winemiku-unpatched = wiku.lib.mkWine (common // {
@@ -91,16 +122,24 @@
     {
       packages.${system} = {
         default = winemiku;
-        inherit winemiku winemiku-unpatched wine-vanilla winemiku-fonts winemiku-cjk-fonts winemiku-reg;
+        inherit winemiku winemiku-unpatched wine-vanilla winemiku-fonts winemiku-cjk-fonts winemiku-reg winemiku-rust-libs;
         # 패치된 Wine 전체 (약 1시간, 확인용. 배포에는 안 씀)
         wine-miku = winemiku.wine-full;
         # 패치가 건드리는 모듈만 빌드한 결과 (dll·so·wineserver)
         wine-miku-modules = winemiku.modules;
       };
 
-      # 개발 셸: wine 빌드 의존성 전부 + 실행용 vanilla wine + 헬퍼 함수
+      # 개발 셸: wine 빌드 의존성 전부 + Rust 툴체인 + 실행용 vanilla wine + 헬퍼 함수
       devShells.${system}.default = winemiku.wine-full.overrideAttrs (o: {
-        nativeBuildInputs = (o.nativeBuildInputs or [ ]) ++ [ pkgs.git ];
+        nativeBuildInputs = (o.nativeBuildInputs or [ ]) ++ [
+          pkgs.git
+          pkgs.rustc
+          pkgs.cargo
+          pkgs.clippy
+          pkgs.rustfmt
+          pkgs.rust-analyzer
+          pkgs.pkg-config
+        ];
         # runtime/ 의 바탕: vanilla wine + 패치된 모듈 (캐시에서 받음). 그 위에 override/ (wm-build)
         WM_WIKU_RUNTIME = winemiku.runtime;
         # prefix 준비·실행 환경은 wiku 가 개발용 설정(runtime/, override/, ./prefix)으로 맞추고 (--env),

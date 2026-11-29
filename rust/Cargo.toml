@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/*",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "LGPL-2.1-or-later"
+
+[profile.release]
+# FFI 경계에서 catch_unwind 로 패닉을 잡아 Wine 로그로 남기기 위해 unwind 유지
+panic = "unwind"
+opt-level = 2
+lto = "thin"

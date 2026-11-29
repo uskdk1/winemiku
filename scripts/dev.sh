@@ -4,7 +4,9 @@
 WM_ROOT="$PWD"
 WM_SRC="$WM_ROOT/src"
 WM_OVERRIDE="$WM_ROOT/override"
+WM_RUST="$WM_ROOT/rust"
 export WINEPREFIX="$WM_ROOT/prefix"
+export WINEMIKU_RUST_LIBDIR="$WM_RUST/target/release"
 
 _wm_tree() {
     local d
@@ -38,7 +40,26 @@ wm-prepare() {
     ) && echo "준비 완료: $(_wm_tree)"
 }
 
+# Rust 워크스페이스 빌드 / 테스트
+# 예: wm-rust-build [crate...] / wm-rust-test
+wm-rust-build() {
+    [ -f "$WM_RUST/Cargo.toml" ] || { echo "rust/Cargo.toml 이 없음" >&2; return 1; }
+    if [ $# -eq 0 ]; then
+        cargo build --manifest-path "$WM_RUST/Cargo.toml" --release --workspace
+    else
+        local args=() c
+        for c in "$@"; do args+=(-p "$c"); done
+        cargo build --manifest-path "$WM_RUST/Cargo.toml" --release "${args[@]}"
+    fi
+}
+
+wm-rust-test() {
+    [ -f "$WM_RUST/Cargo.toml" ] || { echo "rust/Cargo.toml 이 없음" >&2; return 1; }
+    cargo test --manifest-path "$WM_RUST/Cargo.toml" --workspace "$@"
+}
+
 # 빌드하고 override/ 에 복사. override/ 는 runtime/ 과 같은 구조(bin/, lib/wine/<arch>/).
+# 해당 모듈에 대응하는 rust/crates/<모듈>-rs 가 있으면 자동으로 cargo build --release 를 먼저 실행한다.
 # 예: wm-build d3d11 / wm-build winex11.drv / wm-build server (wineserver) / wm-build programs/winemenubuilder
 wm-build() {
     [ $# -ge 1 ] || { echo "사용법: wm-build <dlls/ 아래 디렉터리명 | server | programs/<이름>>..." >&2; return 1; }
@@ -54,7 +75,11 @@ wm-build() {
         fi
         local top=dlls ext=dll
         if [[ "$d" == programs/* ]]; then top=programs; ext=exe; d="${d#programs/}"; fi
-        make -C "$tree" -j"$(nproc)" "$top/$d/all" || return 1
+        local base="${d%%.*}"
+        if [ -d "$WM_RUST/crates/${base}-rs" ]; then
+            wm-rust-build "${base}-rs" || return 1
+        fi
+        make -C "$tree" -j"$(nproc)" WINEMIKU_RUST_LIBDIR="$WINEMIKU_RUST_LIBDIR" "$top/$d/all" || return 1
         local mod="$d"; [[ "$mod" == *.* ]] || mod="$mod.$ext"
         local so="${mod%.*}.so" arch f copied=0
         for arch in x86_64-windows i386-windows; do
