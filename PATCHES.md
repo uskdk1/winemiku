@@ -36,6 +36,7 @@
 | [0027](#0027-wpnapps-freedesktop-notifications) | wpnapps | WinRT Toast 알림(`XmlDocument`·`ToastNotification`)을 `org.freedesktop.Notifications`(D-Bus)로 전달하고 클릭 콜백 연결 |
 | [0028](#0028-wpnapps-rust-dbus) | wpnapps | `wpnapps.so`의 D-Bus 알림 구현을 Rust(`wpnapps-rs`, `zbus`)로 이식하고 `libdbus` 의존성 제거 |
 | [0029](#0029-winewayland-rust-sni) | winewayland.drv | `wayland_systray` SNI D-Bus 구현을 Rust(`winewayland-rs`, `zbus`)로 이식하고 `libdbus` 의존성 제거 |
+| [0030](#0030-winewayland-rust-policy-grab) | winewayland.drv | 창 정책(`managed`/`resizeable`/클램핑)을 Rust(`winewayland-rs`)로 이식, 컴포지터 그랩 헬퍼 통합 |
 | [dxvk 0001](#dxvk-0001-d3d11-auto-generate-mips) | DXVK d3d11 | 큰 이미지를 작게 그릴 때 숨은 mipmap |
 
 ---
@@ -553,6 +554,18 @@ owner가 곧 활성 창인 팝업(카카오톡 우클릭 메뉴 등)은 달라�
 - `wayland_systray.c`는 `HICON` → ARGB32 변환과 TEB가 필요한 `NtUser*` 호출만 남긴 얇은 C 어댑터로 줄였다.
 
 **확인**: `wm-rust-test`, `ldd override/lib/wine/x86_64-unix/winewayland.so` (`libdbus` 없음), `./prefix` LINE 트레이 아이콘·메뉴·클릭 동작 확인.
+
+---
+
+## 0030 winewayland-rust-policy-grab
+
+**문제**: `window.c`의 `is_window_managed`, `resizeable`, 모니터 클램핑 휴리스틱이 패치 여러 개(0003, 0013, 0014, 0021, 0023, 0026)에 흩어져 있고, 컴포지터 이동/리사이즈 그랩 호출도 3곳에 중복되어 있다.
+
+**수정** (`dlls/winewayland.drv/window.c`, `rust/crates/winewayland-rs/src/geom.rs`, `policy.rs` — 상세는 [rust/PATCHES.md](rust/PATCHES.md#winewayland-rs) 참고)
+- `managed`/`resizeable`/모니터 클램핑 판단을 Rust(`winewayland-rs`)로 옮기고 그림자 실행 불일치 0건 확인 후 전환했다.
+- `SC_MOVE`/`SC_SIZE`/앱 드래그(`0018`) 그랩 시작을 `wayland_start_compositor_grab()` 헬퍼로 통합했다.
+
+**확인**: `wm-rust-test` 16개 테스트 통과, `./prefix` LINE 그림자 실행 0 mismatch 확인.
 
 ---
 

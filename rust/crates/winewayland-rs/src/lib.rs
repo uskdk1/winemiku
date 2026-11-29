@@ -2,6 +2,8 @@
 //!
 //! Wine의 `winewayland.so`에 정적 링크(`libwinewayland_rs.a`)된다.
 
+pub mod geom;
+pub mod policy;
 pub mod systray;
 
 use wine_ffi::ffi_guard;
