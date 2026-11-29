@@ -31,6 +31,7 @@
 | [0022](#0022-winewayland-resize-min-size-ack) | winewayland.drv | 최소 크기(`WM_GETMINMAXINFO`) 전달, 크기 불변 configure 즉시 ack, `SC_MOVE`/`SC_SIZE` 버튼 해제 |
 | [0023](#0023-winewayland-topmost-popup) | winewayland.drv | 테두리 없는 `WS_EX_TOPMOST` 팝업을 비관리(subsurface)로, 새 subsurface는 부모 커서 상속 |
 | [0024](#0024-winewayland-single-mode-pos) | winewayland.drv | 단일 모드 출력의 `DM_POSITION` 보존 (보조 모니터 `rcMonitor`/`rcWork` 붕괴 방지) |
+| [0025](#0025-winewayland-systray-menu-dismiss) | winewayland.drv | 트레이 메뉴 캐처에서 캡처 없는 팝업 닫기, 그림자 창 가로채기 방지, 전 출력 캐처·커서 유지 |
 | [dxvk 0001](#dxvk-0001-d3d11-auto-generate-mips) | DXVK d3d11 | 큰 이미지를 작게 그릴 때 숨은 mipmap |
 
 ---
@@ -462,6 +463,27 @@ owner가 곧 활성 창인 팝업(카카오톡 우클릭 메뉴 등)은 달라�
 **수정** (`dlls/winewayland.drv/display.c`, `wayland_add_device_modes`): 출력의 모드가 1개뿐일 때(`modes_count == 1`) `modes[0]`에도 `DM_POSITION`과 `current.dmPosition`을 채워 보조 모니터 좌표가 보존되도록 한다.
 
 **확인**: `WINEDEBUG=+system`에서 보조 모니터가 `set_winstation_monitors ... virt (1920,0)-(3840,1080)`으로 등록되고, LINE 팝업 메뉴가 가로·세로 모두 클릭한 위치에 뜬다.
+
+---
+
+## 0025 winewayland-systray-menu-dismiss
+
+**문제**
+- LINE(Qt6) 트레이 우클릭 메뉴를 띄운 뒤 바깥(또는 다른 모니터)을 클릭해도 메뉴가 닫히지 않고, 투명 클릭 캐처가 남아 모니터 입력이 막힌다.
+- 트레이 클릭 직후 LINE 메인 창이 열리거나 갱신되면 마우스 커서가 사라지고 화면 전체 마우스 입력이 먹통이 된다.
+
+**원인**
+- `wayland_win_data_create_wayland_surface`가 `WS_POPUP` 비트만 보고 트레이 메뉴용 layer surface를 배정해, LINE 메인 창의 그림자 창(`WS_POPUP | WS_CHILD`, `WS_EX_LAYERED | WS_EX_TOOLWINDOW`)이 트레이 메뉴 슬롯과 전체 화면 투명 캐처를 가로챈다. 그림자 창은 닫히지 않고 `hcursor`도 없어 캐처가 영구적으로 남고 커서가 숨겨진다.
+- `pointer_handle_button`의 캐처 클릭 처리(`move_cursor_out_of_menu` + `NtUserSendHardwareInput`)는 메뉴가 `SetCapture`를 잡고 있을 때만 `win32u`(`process_mouse_message`)가 바깥 좌표를 메뉴로 전달한다. LINE 트레이 메뉴처럼 마우스 캡처 없이 활성 상태(`hwndActive == hwnd`, `hwndCapture == NULL`)로 떠 있는 Qt6 팝업은 바깥 좌표 클릭이 버려져 닫히지 않는다.
+- `wayland_surface_catcher_enter`가 다른 출력의 캐처를 지워 반대쪽 모니터 클릭을 못 받고, `pointer_handle_enter`가 캐처 위에서도 메뉴의 빈 `hcursor`를 적용해 커서를 숨긴다.
+
+**수정** (`dlls/winewayland.drv/window.c`, `wayland_pointer.c`, `wayland_surface.c`)
+- `wayland_win_data_create_wayland_surface`: `(style & (WS_POPUP | WS_CHILD)) == WS_POPUP`이고 `WS_EX_TRANSPARENT`가 아닐 때만 트레이 메뉴 layer surface를 배정해 그림자 창 등의 가로채기를 막는다.
+- `pointer_handle_button`: 캐처 클릭(`PRESSED`) 시 메뉴 스레드에 마우스 캡처(`info.hwndCapture`)가 없으면 기존 바깥 클릭 전달에 더해 `WM_CANCELMODE`를 보내고, 포그라운드 창이 메뉴면 `NtUserSetForegroundWindow(NtUserGetDesktopWindow())`로 비활성화한다.
+- `pointer_handle_enter`: 캐처 진입 시 `wp_cursor_shape_device_v1`으로 기본 커서(`DEFAULT`)를 유지해 커서가 사라지지 않게 한다.
+- `wayland_surface_catcher_enter`: 프로브 종료 시 다른 출력의 캐처를 지우지 않고 일반 `top` 레이어로 전환해 다중 모니터 어디를 클릭해도 메뉴가 닫히게 한다.
+
+**확인**: `WINEDEBUG=+cursor,+waylanddrv`에서 바깥 클릭 시 `no capture on catcher click ... dismissing menu`가 찍히고 메뉴가 즉시 닫힌다.
 
 ---
 
