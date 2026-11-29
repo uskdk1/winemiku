@@ -5,6 +5,7 @@
 pub mod geom;
 pub mod policy;
 pub mod systray;
+pub mod window_state;
 
 use wine_ffi::ffi_guard;
 

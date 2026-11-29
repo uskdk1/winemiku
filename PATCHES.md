@@ -37,6 +37,7 @@
 | [0028](#0028-wpnapps-rust-dbus) | wpnapps | `wpnapps.so`의 D-Bus 알림 구현을 Rust(`wpnapps-rs`, `zbus`)로 이식하고 `libdbus` 의존성 제거 |
 | [0029](#0029-winewayland-rust-sni) | winewayland.drv | `wayland_systray` SNI D-Bus 구현을 Rust(`winewayland-rs`, `zbus`)로 이식하고 `libdbus` 의존성 제거 |
 | [0030](#0030-winewayland-rust-policy-grab) | winewayland.drv | 창 정책(`managed`/`resizeable`/클램핑)을 Rust(`winewayland-rs`)로 이식, 컴포지터 그랩 헬퍼 통합 |
+| [0031](#0031-winewayland-rust-configure) | winewayland.drv | `wayland_configure_window` 크기·전체화면·최대화 상태 머신을 Rust(`winewayland-rs`)로 이식 |
 | [dxvk 0001](#dxvk-0001-d3d11-auto-generate-mips) | DXVK d3d11 | 큰 이미지를 작게 그릴 때 숨은 mipmap |
 
 ---
@@ -566,6 +567,17 @@ owner가 곧 활성 창인 팝업(카카오톡 우클릭 메뉴 등)은 달라�
 - `SC_MOVE`/`SC_SIZE`/앱 드래그(`0018`) 그랩 시작을 `wayland_start_compositor_grab()` 헬퍼로 통합했다.
 
 **확인**: `wm-rust-test` 16개 테스트 통과, `./prefix` LINE 그림자 실행 0 mismatch 확인.
+
+---
+
+## 0031 winewayland-rust-configure
+
+**문제**: `wayland_configure_window()`에 크기·전체화면·최대화·리사이즈 패치(0009, 0010, 0013, 0021, 0022)가 겹치면서 상태가 여러 곳에 흩어지고 한 수정이 다른 시나리오를 깨는 회귀가 반복된다.
+
+**수정** (`dlls/winewayland.drv/waylanddrv.h`, `window.c`, `rust/crates/winewayland-rs/src/window_state.rs` — 상세는 [rust/PATCHES.md](rust/PATCHES.md#winewayland-rs) 참고)
+- `wayland_win_data`가 소유하는 `WinState` 상태 머신(`step(state, event) -> Commands`)과 6개 회귀 시나리오 단위 테스트를 추가하고, 그림자 실행 불일치 0건 확인 후 전환했다.
+
+**확인**: `wm-rust-test` 22개 테스트 통과, `./prefix` LINE 그림자 실행 0 mismatch 확인.
 
 ---
 

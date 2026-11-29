@@ -6,7 +6,7 @@
 | 크레이트 | Wine 모듈 | 관련 패치 | 한 줄 |
 |---|---|---|---|
 | [wpnapps-rs](#wpnapps-rs) | `dlls/wpnapps` (`wpnapps.so`) | 0027, 0028 | `org.freedesktop.Notifications`(D-Bus) 클라이언트를 `zbus`로 이식 (`libdbus` 제거) |
-| [winewayland-rs](#winewayland-rs) | `dlls/winewayland.drv` (`winewayland.so`) | 0004, 0029, 0030 | SNI 트레이(`zbus`) + 창 정책(`managed`/`resizeable`/클램핑) 이식 |
+| [winewayland-rs](#winewayland-rs) | `dlls/winewayland.drv` (`winewayland.so`) | 0004, 0029, 0030, 0031 | SNI 트레이(`zbus`) + 창 정책 + 크기·전체화면 상태 머신 이식 |
 
 ---
 
@@ -43,11 +43,10 @@
      - `is_window_managed` (`0003`, `0014`, `0023`, `0026`), `resizeable` (`0013`), 모니터 내 클램핑(`0021`)을 그림자 실행 불일치 0건 확인 후 Rust로 전환.
      - `SC_MOVE`, `SC_SIZE`, 앱 드래그 이동(`0018`) 3곳의 컴포지터 그랩을 C 헬퍼 `wayland_start_compositor_grab()`으로 통합해 `release_left_button` 경로 일원화.
      - **검증**: `wm-rust-test` (`geom::tests` 3개, `policy::tests` 5개 통과), `./prefix` LINE 그림자 실행 0 mismatch 확인.
-- **다음 이식 예정 / 설계 메모**
-  3. **크기·전체화면 상태 머신 Phase 2 (`window.c` `wayland_configure_window`, 0009/0010/0013/0021/0022/0024)**:
-     - **그림자 실행 우선**: 먼저 버그까지 1:1 동일하게 옮겨 불일치 0을 확인한 뒤, 동작 개선은 별도 커밋으로 분리.
-     - **소유자·락**: `WinState`는 `wayland_surface`가 아닌 `wayland_win_data`가 소유(역할 전환 시 `RoleCleared` 이벤트 전달). 착수 전 `requested` 접근 락(Wayland 이벤트 스레드 vs 앱 스레드) 확인 필수.
-     - **재진입 배리어**: `SetRawWindowPos`는 항상 명령 배치의 마지막에 두고, 이후 판단은 `AfterSetRawWindowPos` 이벤트의 다음 `step()`에서 수행. 고정 명령 배열 오버플로는 명시적 에러 반환.
-     - **리베이스 비용 완화**: `wayland_configure_window` 본문 통교체보다 위치·플래그 결정 지점에 `rust_decide_*()` 훅 삽입 방식 우선 검토.
-     - **별도 과제**: `wayland_learn_work_area()`의 `rcWork` 바 위치 추측 한계는 Phase 2에서 별도 이슈로 다룸.
-     - 6개 핵심 회귀 시나리오(FL Studio 테두리 없는 최대화/복원, 컴포지터 전체화면→복원, 전체화면→최대화 프레임 오버행 유지, 크기 없는 unmaximize→`SC_RESTORE`, niri min/max configure 루프, 최소 크기 불변 시 ack 정체)를 `cargo test`로 고정.
+  3. **크기·전체화면 상태 머신 Phase 2 (`window_state.rs`, `patches/0031-winewayland-rust-configure.patch`)**:
+     - `wayland_configure_window()`의 전체화면 진입/이탈, 최대화 판정·refit, `SC_RESTORE` 우회, 모니터 내 클램핑, 크기 불변 즉시 ack/commit 판단을 `WinState` 상태 머신으로 통합 (`window.c`에서 268줄 축소).
+     - `WinState`는 `wayland_win_data`가 소유하고 `win_data_mutex` 아래에서만 접근, `SetRawWindowPos`는 명령 배치 마지막의 배리어 명령으로 분리.
+     - **검증**: `wm-rust-test` 6개 핵심 회귀 시나리오 통과 (`scenario_1`~`scenario_6`), `./prefix` LINE 그림자 실행 0 mismatch 확인 후 전환.
+- **다음 개선·검토 메모**
+  - `compositor_fullscreen`이 앱의 일시적 크기 변경으로 조기 해제되는 현상(`window.c` 기존 동작)과 `wayland_learn_work_area()`의 `rcWork` 바 위치 추측 한계는 별도 커밋으로 개선 예정.
+  - 배포(CI/Cachix) 연결 시 `wiku/lib/mkWine.nix`에 `moduleAttrs ? (_: { })` 옵션 추가 필요.
