@@ -1,0 +1,362 @@
+diff --git a/dlls/wpnapps/Makefile.in b/dlls/wpnapps/Makefile.in
+index 8181057..c1a5424 100644
+--- a/dlls/wpnapps/Makefile.in
++++ b/dlls/wpnapps/Makefile.in
+@@ -1,8 +1,7 @@
+ MODULE    = wpnapps.dll
+ UNIXLIB   = wpnapps.so
+ IMPORTS   = combase advapi32 user32
+-UNIX_CFLAGS = $(DBUS_CFLAGS)
+-UNIX_LIBS = $(DBUS_LIBS) $(PTHREAD_LIBS)
++UNIX_LIBS = $(WINEMIKU_RUST_LIBDIR)/libwpnapps_rs.a $(PTHREAD_LIBS) -ldl -lm
+ 
+ SOURCES = \
+ 	classes.idl \
+diff --git a/dlls/wpnapps/unixlib.c b/dlls/wpnapps/unixlib.c
+index b09d0b7..f841e50 100644
+--- a/dlls/wpnapps/unixlib.c
++++ b/dlls/wpnapps/unixlib.c
+@@ -1,6 +1,5 @@
+ /*
+- * Unix side of wpnapps: forwards WinRT Toast notifications to
+- * org.freedesktop.Notifications over D-Bus.
++ * Unix side of wpnapps: thin C adapter over wpnapps-rs (org.freedesktop.Notifications via zbus).
+  *
+  * This library is free software; you can redistribute it and/or
+  * modify it under the terms of the GNU Lesser General Public
+@@ -23,16 +22,8 @@
+ 
+ #include "config.h"
+ 
+-#include <errno.h>
+-#include <poll.h>
+ #include <pthread.h>
+-#include <stdlib.h>
+-#include <string.h>
+-#include <unistd.h>
+-
+-#ifdef SONAME_LIBDBUS_1
+-#include <dbus/dbus.h>
+-#endif
++#include <stdint.h>
+ 
+ #include "ntstatus.h"
+ #include "unixlib.h"
+@@ -40,116 +31,31 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(wpnapps);
+ 
+-#ifdef SONAME_LIBDBUS_1
+-
+-#define NOTIF_BUS_NAME   "org.freedesktop.Notifications"
+-#define NOTIF_OBJ_PATH   "/org/freedesktop/Notifications"
+-#define NOTIF_IFACE      "org.freedesktop.Notifications"
+-
+-#define EVENT_QUEUE_SIZE 64
+-
+-struct notif_event
+-{
+-    UINT32 type;
+-    UINT32 id;
+-    UINT32 reason;
+-};
+-
+-static pthread_mutex_t dbus_mutex = PTHREAD_MUTEX_INITIALIZER;
+-static DBusConnection *dbus_conn;
+-static struct notif_event event_queue[EVENT_QUEUE_SIZE];
+-static unsigned int event_head, event_tail;
++/* Rust staticlib (libwpnapps_rs.a) FFI declarations */
++typedef void (*winemiku_rs_log_cb)( int level, const char *msg );
++extern void winemiku_rs_set_logger( winemiku_rs_log_cb cb );
++extern int32_t wpnapps_rs_notify( const char *app_name, const char *summary, const char *body,
++                                  const char *image_path, uint32_t replaces_id, uint32_t *out_id );
++extern int32_t wpnapps_rs_close( uint32_t id );
++extern int32_t wpnapps_rs_wait_event( uint32_t timeout_ms, uint32_t *out_type,
++                                      uint32_t *out_id, uint32_t *out_reason );
+ 
+-static void push_event( UINT32 type, UINT32 id, UINT32 reason )
++static void rust_log_cb( int level, const char *msg )
+ {
+-    unsigned int next = (event_tail + 1) % EVENT_QUEUE_SIZE;
+-    if (next == event_head) event_head = (event_head + 1) % EVENT_QUEUE_SIZE;
+-    event_queue[event_tail].type = type;
+-    event_queue[event_tail].id = id;
+-    event_queue[event_tail].reason = reason;
+-    event_tail = next;
+-}
+-
+-static BOOL pop_event( struct notif_event *out )
+-{
+-    if (event_head == event_tail) return FALSE;
+-    *out = event_queue[event_head];
+-    event_head = (event_head + 1) % EVENT_QUEUE_SIZE;
+-    return TRUE;
+-}
+-
+-static DBusHandlerResult signal_filter( DBusConnection *conn, DBusMessage *msg, void *user_data )
+-{
+-    dbus_uint32_t id = 0, reason = 0;
+-    const char *action = NULL;
+-
+-    if (dbus_message_is_signal( msg, NOTIF_IFACE, "ActionInvoked" ))
+-    {
+-        if (dbus_message_get_args( msg, NULL, DBUS_TYPE_UINT32, &id, DBUS_TYPE_STRING, &action, DBUS_TYPE_INVALID ))
+-        {
+-            TRACE( "ActionInvoked id=%u action=%s\n", (unsigned int)id, debugstr_a( action ) );
+-            push_event( NOTIF_EVENT_ACTIVATED, id, 0 );
+-        }
+-        return DBUS_HANDLER_RESULT_HANDLED;
+-    }
+-    if (dbus_message_is_signal( msg, NOTIF_IFACE, "NotificationClosed" ))
++    if (!msg) return;
++    switch (level)
+     {
+-        if (dbus_message_get_args( msg, NULL, DBUS_TYPE_UINT32, &id, DBUS_TYPE_UINT32, &reason, DBUS_TYPE_INVALID ))
+-        {
+-            TRACE( "NotificationClosed id=%u reason=%u\n", (unsigned int)id, (unsigned int)reason );
+-            push_event( NOTIF_EVENT_DISMISSED, id, reason );
+-        }
+-        return DBUS_HANDLER_RESULT_HANDLED;
++    case 0: ERR( "%s\n", msg ); break;
++    case 1: WARN( "%s\n", msg ); break;
++    default: TRACE( "%s\n", msg ); break;
+     }
+-    return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
+ }
+ 
+-/* dbus_mutex must be held */
+-static DBusConnection *ensure_connection( void )
+-{
+-    DBusError err;
+-
+-    if (dbus_conn)
+-    {
+-        if (dbus_connection_get_is_connected( dbus_conn )) return dbus_conn;
+-        dbus_connection_close( dbus_conn );
+-        dbus_connection_unref( dbus_conn );
+-        dbus_conn = NULL;
+-    }
+-
+-    dbus_threads_init_default();
+-    dbus_error_init( &err );
+-    dbus_conn = dbus_bus_get_private( DBUS_BUS_SESSION, &err );
+-    if (!dbus_conn)
+-    {
+-        WARN( "failed to connect to session D-Bus: %s\n", debugstr_a( err.message ) );
+-        dbus_error_free( &err );
+-        return NULL;
+-    }
+-    dbus_connection_set_exit_on_disconnect( dbus_conn, FALSE );
+-    dbus_connection_add_filter( dbus_conn, signal_filter, NULL, NULL );
+-    dbus_bus_add_match( dbus_conn,
+-                        "type='signal',interface='" NOTIF_IFACE "',path='" NOTIF_OBJ_PATH "'",
+-                        &err );
+-    if (dbus_error_is_set( &err ))
+-    {
+-        WARN( "dbus_bus_add_match failed: %s\n", debugstr_a( err.message ) );
+-        dbus_error_free( &err );
+-    }
+-    dbus_connection_flush( dbus_conn );
+-    return dbus_conn;
+-}
++static pthread_once_t logger_once = PTHREAD_ONCE_INIT;
+ 
+-static void append_string_hint( DBusMessageIter *dict, const char *key, const char *value )
++static void init_rust_logger( void )
+ {
+-    DBusMessageIter entry, var;
+-
+-    dbus_message_iter_open_container( dict, DBUS_TYPE_DICT_ENTRY, NULL, &entry );
+-    dbus_message_iter_append_basic( &entry, DBUS_TYPE_STRING, &key );
+-    dbus_message_iter_open_container( &entry, DBUS_TYPE_VARIANT, "s", &var );
+-    dbus_message_iter_append_basic( &var, DBUS_TYPE_STRING, &value );
+-    dbus_message_iter_close_container( &entry, &var );
+-    dbus_message_iter_close_container( dict, &entry );
++    winemiku_rs_set_logger( rust_log_cb );
+ }
+ 
+ static NTSTATUS notif_notify( void *args )
+@@ -159,172 +65,40 @@ static NTSTATUS notif_notify( void *args )
+     const char *summary = (const char *)(UINT_PTR)params->summary;
+     const char *body = (const char *)(UINT_PTR)params->body;
+     const char *image_path = (const char *)(UINT_PTR)params->image_path;
+-    const char *app_icon = "";
+-    const char *act_key = "default", *act_label = "Open";
+-    dbus_uint32_t replaces_id = params->replaces_id, ret_id = 0;
+-    dbus_int32_t timeout = -1;
+-    DBusConnection *conn;
+-    DBusMessage *msg, *reply;
+-    DBusMessageIter iter, actions, hints;
+-    DBusError err;
+-
+-    if (!app_name) app_name = "";
+-    if (!summary) summary = "";
+-    if (!body) body = "";
+-
+-    pthread_mutex_lock( &dbus_mutex );
+-    conn = ensure_connection();
+-    if (!conn)
+-    {
+-        pthread_mutex_unlock( &dbus_mutex );
+-        return STATUS_UNSUCCESSFUL;
+-    }
+-
+-    msg = dbus_message_new_method_call( NOTIF_BUS_NAME, NOTIF_OBJ_PATH, NOTIF_IFACE, "Notify" );
+-    if (!msg)
+-    {
+-        pthread_mutex_unlock( &dbus_mutex );
+-        return STATUS_NO_MEMORY;
+-    }
+-
+-    dbus_message_iter_init_append( msg, &iter );
+-    dbus_message_iter_append_basic( &iter, DBUS_TYPE_STRING, &app_name );
+-    dbus_message_iter_append_basic( &iter, DBUS_TYPE_UINT32, &replaces_id );
+-    dbus_message_iter_append_basic( &iter, DBUS_TYPE_STRING, &app_icon );
+-    dbus_message_iter_append_basic( &iter, DBUS_TYPE_STRING, &summary );
+-    dbus_message_iter_append_basic( &iter, DBUS_TYPE_STRING, &body );
+-
+-    dbus_message_iter_open_container( &iter, DBUS_TYPE_ARRAY, "s", &actions );
+-    dbus_message_iter_append_basic( &actions, DBUS_TYPE_STRING, &act_key );
+-    dbus_message_iter_append_basic( &actions, DBUS_TYPE_STRING, &act_label );
+-    dbus_message_iter_close_container( &iter, &actions );
+-
+-    dbus_message_iter_open_container( &iter, DBUS_TYPE_ARRAY, "{sv}", &hints );
+-    if (image_path && image_path[0] && access( image_path, R_OK ) == 0)
+-        append_string_hint( &hints, "image-path", image_path );
+-    dbus_message_iter_close_container( &iter, &hints );
+-
+-    dbus_message_iter_append_basic( &iter, DBUS_TYPE_INT32, &timeout );
++    uint32_t ret_id = 0;
+ 
+-    dbus_error_init( &err );
+-    reply = dbus_connection_send_with_reply_and_block( conn, msg, 3000, &err );
+-    dbus_message_unref( msg );
++    pthread_once( &logger_once, init_rust_logger );
+ 
+-    if (!reply)
+-    {
+-        WARN( "Notify call failed: %s\n", debugstr_a( err.message ) );
+-        dbus_error_free( &err );
+-        pthread_mutex_unlock( &dbus_mutex );
++    if (wpnapps_rs_notify( app_name, summary, body, image_path, params->replaces_id, &ret_id ) != 0)
+         return STATUS_UNSUCCESSFUL;
+-    }
+-
+-    dbus_message_get_args( reply, NULL, DBUS_TYPE_UINT32, &ret_id, DBUS_TYPE_INVALID );
+-    dbus_message_unref( reply );
+-    pthread_mutex_unlock( &dbus_mutex );
+ 
+     params->id = ret_id;
+-    TRACE( "Notify app=%s summary=%s id=%u\n", debugstr_a( app_name ), debugstr_a( summary ), (unsigned int)ret_id );
+     return STATUS_SUCCESS;
+ }
+ 
+ static NTSTATUS notif_close( void *args )
+ {
+     const struct close_params *params = args;
+-    dbus_uint32_t id = params->id;
+-    DBusConnection *conn;
+-    DBusMessage *msg;
+-
+-    if (!id) return STATUS_SUCCESS;
+ 
+-    pthread_mutex_lock( &dbus_mutex );
+-    if ((conn = ensure_connection()) &&
+-        (msg = dbus_message_new_method_call( NOTIF_BUS_NAME, NOTIF_OBJ_PATH, NOTIF_IFACE, "CloseNotification" )))
+-    {
+-        dbus_message_append_args( msg, DBUS_TYPE_UINT32, &id, DBUS_TYPE_INVALID );
+-        dbus_connection_send( conn, msg, NULL );
+-        dbus_connection_flush( conn );
+-        dbus_message_unref( msg );
+-    }
+-    pthread_mutex_unlock( &dbus_mutex );
++    pthread_once( &logger_once, init_rust_logger );
++    wpnapps_rs_close( params->id );
+     return STATUS_SUCCESS;
+ }
+ 
+ static NTSTATUS notif_wait_event( void *args )
+ {
+     struct wait_event_params *params = args;
+-    struct notif_event ev = {0};
+-    DBusConnection *conn;
+-    int fd = -1;
+-
+-    params->type = NOTIF_EVENT_NONE;
+-    params->id = 0;
+-    params->reason = 0;
+-
+-    pthread_mutex_lock( &dbus_mutex );
+-    if (pop_event( &ev ))
+-    {
+-        pthread_mutex_unlock( &dbus_mutex );
+-        params->type = ev.type;
+-        params->id = ev.id;
+-        params->reason = ev.reason;
+-        return STATUS_SUCCESS;
+-    }
+-    conn = ensure_connection();
+-    if (conn)
+-    {
+-        while (dbus_connection_dispatch( conn ) == DBUS_DISPATCH_DATA_REMAINS) continue;
+-        if (pop_event( &ev ))
+-        {
+-            pthread_mutex_unlock( &dbus_mutex );
+-            params->type = ev.type;
+-            params->id = ev.id;
+-            params->reason = ev.reason;
+-            return STATUS_SUCCESS;
+-        }
+-        dbus_connection_get_unix_fd( conn, &fd );
+-    }
+-    pthread_mutex_unlock( &dbus_mutex );
++    uint32_t ev_type = NOTIF_EVENT_NONE, id = 0, reason = 0;
+ 
+-    if (fd < 0)
+-    {
+-        usleep( (params->timeout_ms ? params->timeout_ms : 200) * 1000 );
+-        return STATUS_SUCCESS;
+-    }
+-
+-    {
+-        struct pollfd pfd = { .fd = fd, .events = POLLIN };
+-        if (poll( &pfd, 1, params->timeout_ms ? (int)params->timeout_ms : 200 ) > 0)
+-        {
+-            pthread_mutex_lock( &dbus_mutex );
+-            if (dbus_conn)
+-            {
+-                dbus_connection_read_write( dbus_conn, 0 );
+-                while (dbus_connection_dispatch( dbus_conn ) == DBUS_DISPATCH_DATA_REMAINS) continue;
+-                pop_event( &ev );
+-            }
+-            pthread_mutex_unlock( &dbus_mutex );
+-        }
+-    }
++    pthread_once( &logger_once, init_rust_logger );
++    wpnapps_rs_wait_event( params->timeout_ms, &ev_type, &id, &reason );
+ 
+-    params->type = ev.type;
+-    params->id = ev.id;
+-    params->reason = ev.reason;
++    params->type = ev_type;
++    params->id = id;
++    params->reason = reason;
+     return STATUS_SUCCESS;
+ }
+ 
+-#else
+-
+-static NTSTATUS notif_notify( void *args ) { return STATUS_NOT_IMPLEMENTED; }
+-static NTSTATUS notif_close( void *args ) { return STATUS_NOT_IMPLEMENTED; }
+-static NTSTATUS notif_wait_event( void *args )
+-{
+-    struct wait_event_params *params = args;
+-    params->type = NOTIF_EVENT_NONE;
+-    return STATUS_NOT_IMPLEMENTED;
+-}
+-
+-#endif /* SONAME_LIBDBUS_1 */
+-
+ const unixlib_entry_t __wine_unix_call_funcs[] =
+ {
+     notif_notify,

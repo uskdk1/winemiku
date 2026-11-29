@@ -1,0 +1,14 @@
+[package]
+name = "wpnapps-rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+# staticlib: Wine wpnapps.so 링크용 (libwpnapps_rs.a)
+# rlib: cargo test 단위 테스트용
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+wine-ffi = { path = "../wine-ffi" }
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }

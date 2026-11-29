@@ -33,8 +33,9 @@ Wine 드라이버·DLL 중 **Linux 측 프로토콜(D-Bus, Wayland 등)과 통�
   - 콜백은 Rust 백그라운드 스레드(`zbus` 등)에서 호출될 수 있으므로, C 콜백 본문은 **스레드 안전한 호출**(`NtUserPostMessage`, `NtUserSetProp`, 락/atomic 기반 전달 등)만 수행한다.
 - **종료 라이프사이클**:
   - `*_shutdown()` / `*_destroy()`는 Rust 백그라운드 스레드가 완전히 `join`된 뒤에 반환한다. 반환 이후에는 등록된 콜백이나 `user_data`에 절대 접근하지 않는다.
-- **패닉 차단**:
+- **패닉 차단과 forced-unwind**:
   - 모든 `extern "C"` 진입점은 `wine_ffi::ffi_guard`로 감싸 패닉이 C 스택으로 unwind되지 않게 막고, 원인을 Wine 로그(`WINEDEBUG`)로 남긴다.
+  - 단, Wine이 프로세스 종료 시 `SIGUSR1` → `pthread_exit`(glibc forced-unwind)로 블로킹 스레드를 강제 종료할 수 있으므로, 오래 대기하는 블로킹 구간(`Condvar::wait_timeout` 등)은 `catch_unwind` 바깥에 두어 `FATAL: exception not rethrown`을 방지한다.
 
 ## 3. Wayland 불투명 핸들 소유권 규약
 

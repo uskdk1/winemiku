@@ -34,6 +34,7 @@
 | [0025](#0025-winewayland-systray-menu-dismiss) | winewayland.drv | 트레이 메뉴 캐처에서 캡처 없는 팝업 닫기, 그림자 창 가로채기 방지, 전 출력 캐처·커서 유지 |
 | [0026](#0026-winewayland-shadow-decoration) | winewayland.drv | 그림자·장식 창(`WS_POPUP \| WS_CHILD` 등)이 독립 창으로 뜨거나 다른 창에 재부착되지 않게 |
 | [0027](#0027-wpnapps-freedesktop-notifications) | wpnapps | WinRT Toast 알림(`XmlDocument`·`ToastNotification`)을 `org.freedesktop.Notifications`(D-Bus)로 전달하고 클릭 콜백 연결 |
+| [0028](#0028-wpnapps-rust-dbus) | wpnapps | `wpnapps.so`의 D-Bus 알림 구현을 Rust(`wpnapps-rs`, `zbus`)로 이식하고 `libdbus` 의존성 제거 |
 | [dxvk 0001](#dxvk-0001-d3d11-auto-generate-mips) | DXVK d3d11 | 큰 이미지를 작게 그릴 때 숨은 mipmap |
 
 ---
@@ -523,6 +524,20 @@ owner가 곧 활성 창인 팝업(카카오톡 우클릭 메뉴 등)은 달라�
 - **알림 클릭·닫힘 콜백**: 백그라운드 스레드가 D-Bus의 `ActionInvoked` / `NotificationClosed` 시그널을 받아 `Show`를 호출한 UI STA 스레드의 숨은 `HWND_MESSAGE` 창으로 전달한다. 같은 STA 스레드 안에서 `IToastNotification::Activated`/`Dismissed`와 `INotificationActivationCallback::Activate`(레지스트리의 `CustomActivator` 또는 `CLSID\*\LocalServer32` 조회)를 호출해 크로스-아파트먼트 마샬링 없이 알림 클릭으로 해당 채팅방이 바로 열리게 한다.
 
 **확인**: `WINEDEBUG=+wpnapps`에서 `Notify app="LINE" ... id=N`, 클릭 시 `ActionInvoked` → `INotificationActivationCallback::Activate returned 0`이 찍히고 채팅방이 열린다.
+
+---
+
+## 0028 wpnapps-rust-dbus
+
+**문제**: `wpnapps.so`의 `libdbus` C 구현은 메시지 이터레이터·폴링·시그널 필터·재연결 상태 관리 보일러플레이트가 크고 메모리/스레드 실수에 취약하다.
+
+**원인**: `org.freedesktop.Notifications` D-Bus 클라이언트 로직은 Wine 내부 구조체와 무관한 순수 Linux 통신 영역인데 `unixlib.c` 안에서 `libdbus` C API로 직접 작성되어 있었다.
+
+**수정** (`dlls/wpnapps/unixlib.c`, `dlls/wpnapps/Makefile.in`, `rust/crates/wpnapps-rs/` — 상세는 [rust/PATCHES.md](rust/PATCHES.md#wpnapps-rs) 참고)
+- `wpnapps.so`의 `org.freedesktop.Notifications` D-Bus 클라이언트를 순수 Rust `zbus`(`libwpnapps_rs.a`)로 이식하고 `libdbus` 의존성을 제거했다.
+- `unixlib.c`는 Wine Unixlib 진입점과 `WINEDEBUG=+wpnapps` 로거 콜백만 남긴 얇은 C 어댑터로 줄였다.
+
+**확인**: `wm-rust-test`, `ldd override/lib/wine/x86_64-unix/wpnapps.so` (`libdbus` 없음), `./prefix` LINE 알림·클릭 동작 확인.
 
 ---
 
