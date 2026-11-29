@@ -130,26 +130,44 @@
       };
 
       # 개발 셸: wine 빌드 의존성 전부 + Rust 툴체인 + 실행용 vanilla wine + 헬퍼 함수
-      devShells.${system}.default = winemiku.wine-full.overrideAttrs (o: {
-        nativeBuildInputs = (o.nativeBuildInputs or [ ]) ++ [
-          pkgs.git
-          pkgs.rustc
-          pkgs.cargo
-          pkgs.clippy
-          pkgs.rustfmt
-          pkgs.rust-analyzer
-          pkgs.pkg-config
-        ];
-        # runtime/ 의 바탕: vanilla wine + 패치된 모듈 (캐시에서 받음). 그 위에 override/ (wm-build)
-        WM_WIKU_RUNTIME = winemiku.runtime;
-        # prefix 준비·실행 환경은 wiku 가 개발용 설정(runtime/, override/, ./prefix)으로 맞추고 (--env),
-        # wm-run 은 runtime/bin/wine 을 직접 실행한다
-        WM_WIKU = winemiku;
-        WM_WIKU_CONFIG = winemiku.config;
-        WM_WIKU_PATH = winemiku.path;
-        shellHook = ''
-          source ${./scripts/dev.sh}
-        '';
-      });
+      devShells.${system} = {
+        default = winemiku.wine-full.overrideAttrs (o: {
+          nativeBuildInputs = (o.nativeBuildInputs or [ ]) ++ [
+            pkgs.git
+            pkgs.rustc
+            pkgs.cargo
+            pkgs.clippy
+            pkgs.rustfmt
+            pkgs.rust-analyzer
+            pkgs.pkg-config
+          ];
+          # runtime/ 의 바탕: vanilla wine + 패치된 모듈 (캐시에서 받음). 그 위에 override/ (wm-build)
+          WM_WIKU_RUNTIME = winemiku.runtime;
+          # prefix 준비·실행 환경은 wiku 가 개발용 설정(runtime/, override/, ./prefix)으로 맞추고 (--env),
+          # wm-run 은 runtime/bin/wine 을 직접 실행한다
+          WM_WIKU = winemiku;
+          WM_WIKU_CONFIG = winemiku.config;
+          WM_WIKU_PATH = winemiku.path;
+          shellHook = ''
+            source ${./scripts/dev.sh}
+          '';
+        });
+
+        # 경량 개발 셸: patches/ 변경 시 wine-miku-modules 재빌드 없이 Rust 테스트·wm-build 즉시 실행
+        rust = wine-vanilla.overrideAttrs (o: {
+          nativeBuildInputs = (o.nativeBuildInputs or [ ]) ++ [
+            pkgs.git
+            pkgs.rustc
+            pkgs.cargo
+            pkgs.clippy
+            pkgs.rustfmt
+            pkgs.rust-analyzer
+            pkgs.pkg-config
+          ];
+          shellHook = ''
+            source ${./scripts/dev.sh}
+          '';
+        });
+      };
     };
 }

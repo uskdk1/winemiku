@@ -11,3 +11,4 @@ crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 wine-ffi = { path = "../wine-ffi" }
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }

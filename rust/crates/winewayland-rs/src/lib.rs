@@ -1,6 +1,8 @@
-//! `winewayland.drv` 커스텀 패치 로직의 Rust 구현.
+//! `winewayland.drv` Linux 통신부·상태 머신의 Rust 구현.
 //!
 //! Wine의 `winewayland.so`에 정적 링크(`libwinewayland_rs.a`)된다.
+
+pub mod systray;
 
 use wine_ffi::ffi_guard;
 

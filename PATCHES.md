@@ -35,6 +35,7 @@
 | [0026](#0026-winewayland-shadow-decoration) | winewayland.drv | 그림자·장식 창(`WS_POPUP \| WS_CHILD` 등)이 독립 창으로 뜨거나 다른 창에 재부착되지 않게 |
 | [0027](#0027-wpnapps-freedesktop-notifications) | wpnapps | WinRT Toast 알림(`XmlDocument`·`ToastNotification`)을 `org.freedesktop.Notifications`(D-Bus)로 전달하고 클릭 콜백 연결 |
 | [0028](#0028-wpnapps-rust-dbus) | wpnapps | `wpnapps.so`의 D-Bus 알림 구현을 Rust(`wpnapps-rs`, `zbus`)로 이식하고 `libdbus` 의존성 제거 |
+| [0029](#0029-winewayland-rust-sni) | winewayland.drv | `wayland_systray` SNI D-Bus 구현을 Rust(`winewayland-rs`, `zbus`)로 이식하고 `libdbus` 의존성 제거 |
 | [dxvk 0001](#dxvk-0001-d3d11-auto-generate-mips) | DXVK d3d11 | 큰 이미지를 작게 그릴 때 숨은 mipmap |
 
 ---
@@ -538,6 +539,20 @@ owner가 곧 활성 창인 팝업(카카오톡 우클릭 메뉴 등)은 달라�
 - `unixlib.c`는 Wine Unixlib 진입점과 `WINEDEBUG=+wpnapps` 로거 콜백만 남긴 얇은 C 어댑터로 줄였다.
 
 **확인**: `wm-rust-test`, `ldd override/lib/wine/x86_64-unix/wpnapps.so` (`libdbus` 없음), `./prefix` LINE 알림·클릭 동작 확인.
+
+---
+
+## 0029 winewayland-rust-sni
+
+**문제**: `wayland_systray.c`의 `libdbus` C 구현은 990줄에 달하며 수동 `DBusMessageIter`·`Introspect` XML·다중 커넥션 `poll()` 루프 관리 비용이 크다.
+
+**원인**: `org.kde.StatusNotifierItem` D-Bus 서버·`StatusNotifierWatcher` 감시·50ms 중복/더블클릭 필터링은 Wine 내부 구조체와 무관한 순수 Linux 통신 영역이다.
+
+**수정** (`dlls/winewayland.drv/wayland_systray.c`, `dlls/winewayland.drv/Makefile.in`, `rust/crates/winewayland-rs/src/systray.rs` — 상세는 [rust/PATCHES.md](rust/PATCHES.md#winewayland-rs) 참고)
+- SNI D-Bus 서버와 클릭 디바운스/더블클릭 판정을 `winewayland-rs::systray`(`zbus`)로 이식하고 `libdbus` 의존성을 제거했다.
+- `wayland_systray.c`는 `HICON` → ARGB32 변환과 TEB가 필요한 `NtUser*` 호출만 남긴 얇은 C 어댑터로 줄였다.
+
+**확인**: `wm-rust-test`, `ldd override/lib/wine/x86_64-unix/winewayland.so` (`libdbus` 없음), `./prefix` LINE 트레이 아이콘·메뉴·클릭 동작 확인.
 
 ---
 
