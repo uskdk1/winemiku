@@ -1,0 +1,86 @@
+diff --git a/dlls/winewayland.drv/wayland_surface.c b/dlls/winewayland.drv/wayland_surface.c
+index 604c7a3..bc097b4 100644
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -846,6 +846,18 @@ void wayland_surface_clear_role(struct wayland_surface *surface)
+ {
+     TRACE("surface=%p\n", surface);
+ 
++    /* Detach any buffer before destroying the role object so the compositor
++     * processes the unmap commit on the active role and releases the buffer.
++     * Once a wl_subsurface is destroyed, compositors (e.g. niri) ignore
++     * commits on the orphaned wl_surface and never send wl_buffer.release. */
++    if (surface->wl_surface && (surface->content_width || surface->content_height))
++    {
++        wl_surface_attach(surface->wl_surface, NULL, 0, 0);
++        wl_surface_commit(surface->wl_surface);
++        surface->content_width = 0;
++        surface->content_height = 0;
++    }
++
+     /* some objects are shared between several roles */
+ 
+     if (surface->wp_fractional_scale_v1)
+@@ -1308,18 +1320,18 @@ BOOL wayland_surface_reconfigure(struct wayland_surface *surface)
+     switch (surface->role)
+     {
+     case WAYLAND_SURFACE_ROLE_NONE:
+-        break;
++        return FALSE;
+     case WAYLAND_SURFACE_ROLE_TOPLEVEL:
+-        if (!surface->xdg_surface) break; /* surface role has been cleared */
++        if (!surface->xdg_surface) return FALSE; /* surface role has been cleared */
+         if (!wayland_surface_reconfigure_xdg(surface, rect)) return FALSE;
+         break;
+     case WAYLAND_SURFACE_ROLE_SUBSURFACE:
+-        if (!surface->wl_subsurface) break; /* surface role has been cleared */
++        if (!surface->wl_subsurface) return FALSE; /* surface role has been cleared */
+         wayland_surface_reconfigure_subsurface(surface);
+         break;
+     case WAYLAND_SURFACE_ROLE_LAYER:
+         if (surface->layer_pending) return FALSE; /* no layer surface until we know where to open */
+-        if (!surface->layer_surface) break; /* surface role has been cleared */
++        if (!surface->layer_surface) return FALSE; /* surface role has been cleared */
+         if (!wayland_surface_reconfigure_layer(surface, rect)) return FALSE;
+         break;
+     }
+diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
+index 4509295..3ddae4e 100644
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -532,7 +532,8 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+     HWND owner = NtUserGetAncestor(hwnd, GA_ROOT), popup_owner;
+     struct wayland_surface *owner_surface;
+     struct wayland_win_data *data, *owner_data;
+-    BOOL managed, fullscreen = swp_flags & WINE_SWP_FULLSCREEN, dragged = FALSE;
++    BOOL managed, fullscreen = swp_flags & WINE_SWP_FULLSCREEN, dragged = FALSE, expose = FALSE;
++    BOOL had_subsurface = FALSE;
+     uint32_t button_serial = 0;
+ 
+     TRACE("hwnd %p new_rects %s after %p flags %08x\n", hwnd, debugstr_window_rects(new_rects), insert_after, swp_flags);
+@@ -628,6 +629,9 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+     data->resizeable = !!(NtUserGetWindowLongW(hwnd, GWL_STYLE) &
+                           (WS_THICKFRAME | WS_MAXIMIZE | WS_MAXIMIZEBOX));
+     data->managed = managed;
++    had_subsurface = data->wayland_surface &&
++                     data->wayland_surface->role == WAYLAND_SURFACE_ROLE_SUBSURFACE &&
++                     data->wayland_surface->wl_subsurface != NULL;
+ 
+     if (!surface)
+     {
+@@ -640,11 +644,15 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+     else if (wayland_win_data_create_wayland_surface(data, owner_surface))
+     {
+         wayland_win_data_update_wayland_state(data);
++        expose = !had_subsurface && data->wayland_surface &&
++                 data->wayland_surface->role == WAYLAND_SURFACE_ROLE_SUBSURFACE &&
++                 data->wayland_surface->wl_subsurface && data->window_contents;
+     }
+ 
+     if (owner_data) wayland_win_data_release(owner_data);
+     wayland_win_data_release(data);
+ 
++    if (expose) NtUserExposeWindowSurface(hwnd, 0, NULL);
+     if (dragged) wayland_pointer_release_left_button(hwnd, button_serial);
+ }
+ 

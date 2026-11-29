@@ -24,6 +24,11 @@
 | [0015](#0015-winewayland-empty-window) | winewayland.drv | 크기 0인 창(Delphi `TApplication`)은 화면에 안 띄우기 |
 | [0016](#0016-winewayland-screen-clip) | winewayland.drv | 화면 전체를 덮는 `ClipCursor`는 가두지 않기 |
 | [0017](#0017-winewayland-popup-owner) | winewayland.drv | owner 없는 팝업(말풍선·로고)은 바로 아래 창에 붙이기 |
+| [0018](#0018-winewayland-app-drag-move) | winewayland.drv | 버튼을 누른 채 앱이 창을 옮기면 컴포지터 이동으로 넘기기 |
+| [0019](#0019-winewayland-popup-active-owner) | winewayland.drv | 활성 창 위에 뜬 비관리 팝업은 활성 창의 subsurface로 |
+| [0020](#0020-winewayland-unmapped-surface-commit) | winewayland.drv | 역할 없는 숨은 surface에 버퍼 커밋 방지, 역할 해제 전 버퍼 분리 (LINE 멈춤) |
+| [0021](#0021-winewayland-compositor-fullscreen) | winewayland.drv | 컴포지터 전체화면 유지·복원, 최대화 `rcWork` 클리핑·DPI 보정, 리사이즈 화면 안 보정 |
+| [0022](#0022-winewayland-resize-min-size-ack) | winewayland.drv | 최소 크기(`WM_GETMINMAXINFO`) 전달, 크기 불변 configure 즉시 ack, `SC_MOVE`/`SC_SIZE` 버튼 해제 |
 | [dxvk 0001](#dxvk-0001-d3d11-auto-generate-mips) | DXVK d3d11 | 큰 이미지를 작게 그릴 때 숨은 mipmap |
 
 ---
@@ -368,6 +373,63 @@ owner 대신 활성 창의 subsurface로 붙인다 (매번 다시 판정하므�
 owner가 곧 활성 창인 팝업(카카오톡 우클릭 메뉴 등)은 달라지지 않는다.
 
 **확인**: `WINEDEBUG=+waylanddrv`에서 드롭다운 hwnd가 `attaching the popup to <Settings hwnd>`.
+
+---
+
+## 0020 winewayland-unmapped-surface-commit
+
+**문제**: LINE에서 창 크기를 조절하거나 최대화·복원·전체화면 전환을 하면 UI 스레드가 영구적으로 멈춘다.
+
+**원인**: LINE은 메인 창 주변에 8개의 그림자 창(`WS_EX_LAYERED`, subsurface)을 두고 최대화/전체화면 때 숨긴다.
+- `wayland_surface_clear_role`이 `wl_subsurface`를 **먼저** 파괴한 뒤 `attach(NULL)` + `commit`을 보내서, 컴포지터(niri)가 부모를 잃은 고아 surface의 커밋을 무시해 기존 `wl_buffer`가 해제되지 않는다.
+- 그 상태에서 LINE이 숨은 그림자 창을 다시 그리면(`UpdateLayeredWindow`), `wayland_surface_reconfigure`가 역할이 비어 있는 surface(`WAYLAND_SURFACE_ROLE_NONE` 또는 `xdg_surface`/`wl_subsurface`/`layer_surface`가 NULL)에도 `TRUE`를 돌려주어 역할 없는 `wl_surface`에 SHM 버퍼를 계속 커밋한다.
+- 매핑되지 않은 surface는 컴포지터가 합성하지 않아 `wl_buffer.release`가 오지 않으므로, 버퍼 큐의 3개 버퍼가 모두 `busy`가 되고 4번째 flush의 `wayland_buffer_queue_get_free_buffer` → `wl_display_dispatch_queue`에서 영원히 블록된다.
+
+**수정** (`dlls/winewayland.drv/wayland_surface.c`, `window.c`)
+- `wayland_surface_clear_role`: 역할 객체(`wl_subsurface` 등)를 파괴하기 **전에** 붙어 있는 버퍼가 있으면 `wl_surface_attach(NULL)` + `wl_surface_commit`을 보내 컴포지터가 버퍼를 즉시 해제하게 한다.
+- `wayland_surface_reconfigure`: 활성 역할이 없는 surface는 `FALSE`를 반환해 숨은 surface에 버퍼를 커밋하지 않는다 (최신 픽셀은 `data->window_contents`에 유지).
+- `WAYLAND_WindowPosChanged`: 숨겨져 있던 창이 새로 `wl_subsurface`를 얻고 `data->window_contents`가 이미 있으면 `NtUserExposeWindowSurface`로 바로 flush한다.
+
+**확인**: `WINEDEBUG=+waylanddrv`에서 숨은 그림자 창 갱신 시 `Wayland surface not configured yet, not flushing`이 나오고, 최대화·복원·전체화면을 반복해도 `wayland_buffer_queue_get_free_buffer`에서 멈추지 않는다.
+
+---
+
+## 0021 winewayland-compositor-fullscreen
+
+**문제**
+- 컴포지터 단축키로 일반 창(`WS_CAPTION | WS_THICKFRAME`), 최대화 창(`WS_MAXIMIZE`), 테두리 없는 `WS_MAXIMIZEBOX` 창을 전체화면으로 만들면, 이후 `WindowPosChanged` 때 `xdg_toplevel_unset_fullscreen`이 나가 전체화면이 풀리거나 창 위치가 `SWP_NOMOVE` 때문에 화면 밖(`(1182,332)-(3102,1412)`)으로 밀린다.
+- 전체화면에서 빠져나올 때(`leaving_fullscreen`)도 기존 `SWP_NOSIZE` 가드가 걸려 창 크기가 바로 돌아오지 않고 이동 확정 뒤에야 줄어든다.
+- 플로팅 창을 크게 리사이즈하면 가상 화면 밖으로 삐져나가 오른쪽·아래쪽 클릭이 어긋난다.
+- 최대화 창의 `xdg_surface` geometry가 `rcWork` 대신 `rcMonitor`와 교집합을 구해 상단·좌측 바 아래 테두리가 노출되고 반대쪽 끝이 잘린다. 또 `wayland_learn_work_area`·`wayland_surface_get_rect_in_monitor`가 스레드 DPI 컨텍스트를 per-monitor aware로 바꾸지 않아 스케일 환경에서 좌표가 어긋날 수 있다.
+
+**수정** (`dlls/winewayland.drv/waylanddrv.h`, `wayland_surface.c`, `window.c`)
+- `compositor_fullscreen`과 `unfullscreen_rect`(원본 raw rect)로 컴포지터 전체화면을 추적한다. 창이 모니터를 덮는 동안 `wayland_win_data_get_config`가 `FULLSCREEN` 상태를 유지해 `unset_fullscreen`이 나가지 않게 하고, 전체화면/최대화 진입 시 모니터/작업 영역 원점으로 옮긴다.
+- `leaving_fullscreen` 때 `SWP_NOSIZE` 가드가 `(state & FULLSCREEN)`일 때만 동작하도록 고치고, 저장된 위치·크기(최대화 창이면 테두리 포함 최대화 rect 또는 `SC_RESTORE`)를 즉시 복원한다.
+- 리사이즈 결과가 모니터 밖으로 나가면 가상 화면 안으로 당겨 클릭 좌표가 잘리지 않게 한다.
+- `wayland_surface_get_rect_in_monitor`는 최대화(`!FULLSCREEN`)일 때 `mi.rcWork`와 교집합을 구하고, `wayland_learn_work_area`·`wayland_configure_window`와 함께 `NTUSER_DPI_PER_MONITOR_AWARE`로 모니터 정보를 조회한다. 제목줄이 있는 최대화 창도 `rcWork` 교집합 크기로 비교하되 첫 최대화의 `work_changed` refit이 우선하도록 한다.
+
+**확인**: `WINEDEBUG=+waylanddrv`에서 전체화면 진입 시 `window=(0,0)-(1920,1080),0x8`, 해제 시 즉시 이전 크기·위치로 복원, 최대화 시 `geometry=(4,4)-(1924,1049)`.
+
+---
+
+## 0022 winewayland-resize-min-size-ack
+
+**문제**
+- 가로·세로 중 한쪽이 앱의 최소 크기(예: LINE 364×490)에 도달한 채 드래그하면 크기 조절에 심한 렉이 걸린다.
+- 드래그 크기 조절이 끝나는 순간(`RESIZING` → `0`)의 최종 크기가 무시된다.
+- 일반 제목줄 이동(`SC_MOVE`)이나 테두리 크기 조절(`SC_SIZE`) 뒤 컴포지터 그랩이 버튼 뗌을 가져가 Win32 쪽 `VK_LBUTTON` 상태와 `button_serial`이 남는다.
+
+**원인**
+- 앱이 `WM_GETMINMAXINFO`로 최소 크기를 고정해 Win32 창 크기가 이전과 같으면 재그리기가 일어나지 않아 `set_window_surface_contents` → `xdg_surface_ack_configure`가 나가지 않고, 컴포지터(niri)가 ack를 기다리며 다음 resize configure를 지연시킨다. 또한 `xdg_toplevel_set_min_size`를 항상 `0×0`으로 보내 컴포지터가 최소 크기를 모른다.
+- `wayland_configure_window`가 `state == 0`이면 크기를 `0×0`으로 버려 `RESIZING` 종료 시점의 최종 크기도 무시한다.
+
+**수정** (`dlls/winewayland.drv/waylanddrv.h`, `wayland_surface.c`, `window.c`)
+- 크기 제한 캐시를 `min_width`/`min_height`와 `max_width`/`max_height`로 분리하고, 상태 전환 시 제한 해제는 `max` 제한이 걸린 경우에만 보낸다.
+- 최초 configure 및 `RESIZING` 시작(`needs_enter_size_move`) 시 `WM_GETMINMAXINFO`의 `ptMinTrackSize`를 읽어 `xdg_toplevel_set_min_size`로 전달한다.
+- `wayland_configure_window`에서 `surface->resizing`이 끝나며 `state == 0`이 되는 마지막 configure의 크기도 반영하고, `NtUserSetRawWindowPos` 뒤 창 크기가 변하지 않았는데 `processing`이 미-ack 상태이고 기존 버퍼 크기가 일치하면 즉시 `wayland_surface_reconfigure` + `wl_surface_commit`으로 ack한다.
+- `WAYLAND_SysCommand`에서 `xdg_toplevel_move`/`xdg_toplevel_resize`를 시작했을 때도 `wayland_pointer_release_left_button`으로 왼쪽 버튼 상태를 정리한다.
+
+**확인**: `WINEDEBUG=+waylanddrv`에서 `min_track_size=364x490`, 최소 크기에 닿은 채 드래그해도 끊김 없이 부드럽게 동작.
 
 ---
 
