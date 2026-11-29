@@ -1,0 +1,41 @@
+diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
+index dc4f563..bc3552d 100644
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -223,6 +223,13 @@ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *dat
+              wayland_systray_take_menu_pos(&layer_pos))
+         role = WAYLAND_SURFACE_ROLE_LAYER;
+     else if (owner_surface) role = WAYLAND_SURFACE_ROLE_SUBSURFACE;
++    /* Child/decoration windows (e.g. LINE's WS_POPUP | WS_CHILD shadows or
++     * click-through layered overlays) must never become standalone toplevels
++     * when their owner isn't mapped on screen. */
++    else if (!data->managed &&
++             ((style & WS_CHILD) ||
++              (exstyle & (WS_EX_LAYERED | WS_EX_TRANSPARENT)) == (WS_EX_LAYERED | WS_EX_TRANSPARENT)))
++        role = WAYLAND_SURFACE_ROLE_NONE;
+     else role = WAYLAND_SURFACE_ROLE_TOPLEVEL;
+ 
+     /* we can temporarily clear the role of a surface but cannot assign a different one after it's set */
+@@ -479,6 +486,13 @@ static BOOL is_window_managed(HWND hwnd, UINT swp_flags, BOOL fullscreen)
+     style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
+     if ((style & (WS_CHILD|WS_POPUP)) == WS_CHILD) return FALSE;
+     ex_style = NtUserGetWindowLongW(hwnd, GWL_EXSTYLE);
++    /* borderless WS_POPUP | WS_CHILD shadow/decoration windows and click-through
++     * layered overlays are never managed top-level windows */
++    if ((style & WS_CHILD) && (style & WS_CAPTION) != WS_CAPTION &&
++        !(style & (WS_THICKFRAME | WS_SYSMENU)) && !(ex_style & WS_EX_APPWINDOW))
++        return FALSE;
++    if ((ex_style & (WS_EX_LAYERED | WS_EX_TRANSPARENT)) == (WS_EX_LAYERED | WS_EX_TRANSPARENT))
++        return FALSE;
+     /* borderless topmost popups without a caption/sysmenu (e.g. LINE's custom
+      * context menus) are menus/overlays, not top-level app windows; even if
+      * activated or shown without SWP_NOACTIVATE, making them xdg_toplevel lets
+@@ -596,7 +610,7 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+      * the window it is shown over or next to instead. */
+     popup_owner = 0;
+     if (!managed && surface &&
+-        (NtUserGetWindowLongW(hwnd, GWL_STYLE) & (WS_POPUP | WS_VISIBLE)) == (WS_POPUP | WS_VISIBLE))
++        (NtUserGetWindowLongW(hwnd, GWL_STYLE) & (WS_POPUP | WS_CHILD | WS_VISIBLE)) == (WS_POPUP | WS_VISIBLE))
+     {
+         HWND active = get_active_window();
+ 

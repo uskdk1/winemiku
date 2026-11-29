@@ -32,6 +32,7 @@
 | [0023](#0023-winewayland-topmost-popup) | winewayland.drv | 테두리 없는 `WS_EX_TOPMOST` 팝업을 비관리(subsurface)로, 새 subsurface는 부모 커서 상속 |
 | [0024](#0024-winewayland-single-mode-pos) | winewayland.drv | 단일 모드 출력의 `DM_POSITION` 보존 (보조 모니터 `rcMonitor`/`rcWork` 붕괴 방지) |
 | [0025](#0025-winewayland-systray-menu-dismiss) | winewayland.drv | 트레이 메뉴 캐처에서 캡처 없는 팝업 닫기, 그림자 창 가로채기 방지, 전 출력 캐처·커서 유지 |
+| [0026](#0026-winewayland-shadow-decoration) | winewayland.drv | 그림자·장식 창(`WS_POPUP \| WS_CHILD` 등)이 독립 창으로 뜨거나 다른 창에 재부착되지 않게 |
 | [dxvk 0001](#dxvk-0001-d3d11-auto-generate-mips) | DXVK d3d11 | 큰 이미지를 작게 그릴 때 숨은 mipmap |
 
 ---
@@ -484,6 +485,26 @@ owner가 곧 활성 창인 팝업(카카오톡 우클릭 메뉴 등)은 달라�
 - `wayland_surface_catcher_enter`: 프로브 종료 시 다른 출력의 캐처를 지우지 않고 일반 `top` 레이어로 전환해 다중 모니터 어디를 클릭해도 메뉴가 닫히게 한다.
 
 **확인**: `WINEDEBUG=+cursor,+waylanddrv`에서 바깥 클릭 시 `no capture on catcher click ... dismissing menu`가 찍히고 메뉴가 즉시 닫힌다.
+
+---
+
+## 0026 winewayland-shadow-decoration
+
+**문제**
+- LINE에서 메인 창과 채팅방을 함께 띄우거나 포커스를 바꿀 때, 창 주변의 그림자 창(`11px` 테두리·모서리)이 제 주인 창을 잃고 다른 창 주변의 엉뚱한 위치에 붙거나 `11×11` 크기의 독립 창으로 뜬다.
+
+**원인**
+- LINE의 8개 그림자 창은 `WS_POPUP | WS_CHILD`(테두리·제목줄 없음) 스타일에 `GW_OWNER`로 자신의 주인 창을 가진다.
+- `is_window_managed`가 `(style & (WS_CHILD | WS_POPUP)) == WS_CHILD`만 비관리로 걸러서, `WS_POPUP | WS_CHILD` 그림자 창이 `SWP_NOACTIVATE` 없이 갱신되거나 클릭·활성화되면 `managed = TRUE`가 되어 `owner_hint`를 무시하고 독립 `xdg_toplevel` 창이 된다.
+- 비관리 상태일 때도 `0019`(`WAYLAND_WindowPosChanged`)가 `WS_POPUP | WS_VISIBLE`이기만 하면 `WS_CHILD`를 거르지 않아, 다른 활성 창(예: 채팅방)과 Win32 좌표가 겹치면 원래 `GW_OWNER`에서 떼어내 활성 창에 잘못 붙인다.
+- 주인 창이 숨겨졌거나 아직 매핑되지 않아 `owner_surface`가 없을 때도 `wayland_win_data_create_wayland_surface`가 `WAYLAND_SURFACE_ROLE_TOPLEVEL`로 폴백해 독립 창으로 띄운다.
+
+**수정** (`dlls/winewayland.drv/window.c`)
+- `is_window_managed`: 제목줄·테두리·`WS_EX_APPWINDOW`가 없는 `WS_CHILD` 창(`WS_POPUP | WS_CHILD` 그림자)과 클릭 통과 레이어드 창(`WS_EX_LAYERED | WS_EX_TRANSPARENT`)은 항상 비관리(`FALSE`)로 분류한다.
+- `WAYLAND_WindowPosChanged`: `0019`/`0017`의 `popup_owner` 탐색에서 `WS_CHILD` 창을 제외해 원래 `GW_OWNER`에만 붙도록 고정한다 (FL Studio 드롭다운·카톡 말풍선 등 일반 `WS_POPUP`은 그대로 유지).
+- `wayland_win_data_create_wayland_surface`: 비관리 `WS_CHILD` 창이나 `WS_EX_LAYERED | WS_EX_TRANSPARENT` 창은 `owner_surface`가 없을 때 `WAYLAND_SURFACE_ROLE_TOPLEVEL` 대신 `WAYLAND_SURFACE_ROLE_NONE`으로 두어 독립 창으로 뜨지 않게 한다 (FL Studio의 빈 `TApplication` 소유 창 `0015`는 영향 없음).
+
+**확인**: `niri msg windows`에 LINE 그림자(`11×11` 등) 독립 창이 생기지 않고, `WINEDEBUG=+waylanddrv`에서 그림자 `hwnd`가 다른 창으로 `attaching the popup` 되지 않는다.
 
 ---
 
