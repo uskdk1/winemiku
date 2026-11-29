@@ -1,0 +1,19 @@
+diff --git a/dlls/winewayland.drv/display.c b/dlls/winewayland.drv/display.c
+index fcdd0ab..fb37f7b 100644
+--- a/dlls/winewayland.drv/display.c
++++ b/dlls/winewayland.drv/display.c
+@@ -358,6 +358,14 @@ static void wayland_add_device_modes(const struct gdi_device_manager *device_man
+     {
+         DEVMODEW mode = {.dmSize = sizeof(mode)};
+         populate_devmode(output_mode, &mode);
++        /* win32u's add_modes uses *modes as the physical/current mode when a
++         * display reports only a single mode; preserve its desktop position so
++         * secondary monitors don't collapse to (0,0) with an empty rcWork. */
++        if (output_info->output->modes_count == 1)
++        {
++            mode.dmFields |= DM_POSITION;
++            mode.dmPosition = current.dmPosition;
++        }
+         modes[modes_count++] = mode;
+     }
+ 

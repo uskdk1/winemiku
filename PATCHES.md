@@ -29,6 +29,8 @@
 | [0020](#0020-winewayland-unmapped-surface-commit) | winewayland.drv | 역할 없는 숨은 surface에 버퍼 커밋 방지, 역할 해제 전 버퍼 분리 (LINE 멈춤) |
 | [0021](#0021-winewayland-compositor-fullscreen) | winewayland.drv | 컴포지터 전체화면 유지·복원, 최대화 `rcWork` 클리핑·DPI 보정, 리사이즈 화면 안 보정 |
 | [0022](#0022-winewayland-resize-min-size-ack) | winewayland.drv | 최소 크기(`WM_GETMINMAXINFO`) 전달, 크기 불변 configure 즉시 ack, `SC_MOVE`/`SC_SIZE` 버튼 해제 |
+| [0023](#0023-winewayland-topmost-popup) | winewayland.drv | 테두리 없는 `WS_EX_TOPMOST` 팝업을 비관리(subsurface)로, 새 subsurface는 부모 커서 상속 |
+| [0024](#0024-winewayland-single-mode-pos) | winewayland.drv | 단일 모드 출력의 `DM_POSITION` 보존 (보조 모니터 `rcMonitor`/`rcWork` 붕괴 방지) |
 | [dxvk 0001](#dxvk-0001-d3d11-auto-generate-mips) | DXVK d3d11 | 큰 이미지를 작게 그릴 때 숨은 mipmap |
 
 ---
@@ -430,6 +432,36 @@ owner가 곧 활성 창인 팝업(카카오톡 우클릭 메뉴 등)은 달라�
 - `WAYLAND_SysCommand`에서 `xdg_toplevel_move`/`xdg_toplevel_resize`를 시작했을 때도 `wayland_pointer_release_left_button`으로 왼쪽 버튼 상태를 정리한다.
 
 **확인**: `WINEDEBUG=+waylanddrv`에서 `min_track_size=364x490`, 최소 크기에 닿은 채 드래그해도 끊김 없이 부드럽게 동작.
+
+---
+
+## 0023 winewayland-topmost-popup
+
+**문제**
+- LINE에서 채팅창 우클릭 메뉴나 왼쪽 아래 점 3개 메뉴가 별도 창으로 엉뚱한 위치에 뜬다.
+- 메뉴가 커서 바로 아래에 subsurface로 뜰 때 마우스 커서가 잠깐 사라졌다가 다시 나타난다.
+
+**원인**
+- LINE(Qt6)의 커스텀 컨텍스트 메뉴는 `WS_POPUP | WS_EX_LAYERED | WS_EX_TOPMOST`이지만 `WS_EX_NOACTIVATE` 없이 생성되고 `SWP_NOACTIVATE` 없이 표시된다. `is_window_managed`가 이를 활성 관리 창(`xdg_toplevel`)으로 분류해 컴포지터가 임의 위치에 배치한다.
+- 새 subsurface가 커서 아래에 나타나 `wl_pointer.enter`를 받을 때 `surface->hcursor`가 아직 `NULL`이라 `wayland_set_cursor`가 커서를 숨겼다가 `WM_SETCURSOR` 뒤에 다시 그린다.
+
+**수정** (`dlls/winewayland.drv/window.c`, `wayland_surface.c`)
+- `is_window_managed`: 전체화면이 아니고 `WS_CAPTION`·`WS_THICKFRAME`·`WS_SYSMENU`·`WS_EX_APPWINDOW`가 모두 없는 `WS_POPUP` + `WS_EX_TOPMOST` 창은 `SWP_NOACTIVATE`나 활성 여부와 무관하게 비관리(subsurface)로 분류한다.
+- `wayland_surface_make_subsurface`: `surface->hcursor`가 비어 있으면 부모(`owner->hcursor`)의 커서를 초기값으로 물려받는다.
+
+**확인**: `WINEDEBUG=+waylanddrv`에서 메뉴 hwnd가 `wayland_surface_make_subsurface`로 붙고, 우클릭 시 커서가 깜빡이지 않는다.
+
+---
+
+## 0024 winewayland-single-mode-pos
+
+**문제**: 듀얼 모니터 환경에서 LINE(Qt6)의 우클릭·점 3개 메뉴가 세로는 맞는데 가로만 창 오른쪽 끝(`1919 - 너비`)으로 밀린다.
+
+**원인**: niri처럼 `wl_output`이 현재 모드 1개만 보고하는 컴포지터에서 보조 모니터(`HDMI-A-1`)의 `modes_count == 1`이 된다. `win32u/sysparams.c`의 `add_modes`는 `modes_count == 1`일 때 `physical = *modes`를 현재 모드로 쓰는데, `wayland_add_device_modes`가 `current`에만 `DM_POSITION`을 넣고 `modes[0]`에는 넣지 않아 보조 모니터 위치가 `(0,0)`으로 덮어쓰인다. 그 결과 `DISPLAY2`의 `rcMonitor`가 `(0,0)-(1920,1080)`으로 주 모니터와 겹치고 `rcWork`는 교집합이 비어버린 `(1920,0)-(1920,1080)`이 되어 Qt6 팝업 클램핑이 가로 좌표를 `1919 - 너비`로 밀어낸다.
+
+**수정** (`dlls/winewayland.drv/display.c`, `wayland_add_device_modes`): 출력의 모드가 1개뿐일 때(`modes_count == 1`) `modes[0]`에도 `DM_POSITION`과 `current.dmPosition`을 채워 보조 모니터 좌표가 보존되도록 한다.
+
+**확인**: `WINEDEBUG=+system`에서 보조 모니터가 `set_winstation_monitors ... virt (1920,0)-(3840,1080)`으로 등록되고, LINE 팝업 메뉴가 가로·세로 모두 클릭한 위치에 뜬다.
 
 ---
 
