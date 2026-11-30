@@ -1,0 +1,213 @@
+diff --git a/dlls/winewayland.drv/wayland_pointer.c b/dlls/winewayland.drv/wayland_pointer.c
+index 0c190a9..d741a1d 100644
+--- a/dlls/winewayland.drv/wayland_pointer.c
++++ b/dlls/winewayland.drv/wayland_pointer.c
+@@ -122,6 +122,41 @@ static HWND wayland_pointer_get_focused_hwnd(void)
+     return hwnd;
+ }
+ 
++static BOOL wayland_pointer_on_catcher(void)
++{
++    struct wayland_pointer *pointer = &process_wayland.pointer;
++    BOOL ret;
++
++    pthread_mutex_lock(&pointer->mutex);
++    ret = pointer->focused_catcher != NULL;
++    pthread_mutex_unlock(&pointer->mutex);
++
++    return ret;
++}
++
++/* A click on the tray menu click catcher: move the cursor far away from the
++ * menu (and its submenus), so that the click is outside of it. */
++static void move_cursor_out_of_menu(HWND hwnd)
++{
++    RECT screen = NtUserGetVirtualScreenRect(MDT_DEFAULT), rect;
++    struct wayland_win_data *data;
++    INPUT input = {0};
++
++    if (!(data = wayland_win_data_get(hwnd))) return;
++    rect = data->wayland_surface ? data->wayland_surface->window.rect : data->rects.window;
++    wayland_win_data_release(data);
++
++    input.type = INPUT_MOUSE;
++    input.mi.dx = (rect.left + rect.right) / 2 < (screen.left + screen.right) / 2 ?
++                  screen.right - 1 : screen.left;
++    input.mi.dy = (rect.top + rect.bottom) / 2 < (screen.top + screen.bottom) / 2 ?
++                  screen.bottom - 1 : screen.top;
++    input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
++    TRACE("hwnd=%p menu=%s click at %d,%d\n", hwnd, wine_dbgstr_rect(&rect),
++          (int)input.mi.dx, (int)input.mi.dy);
++    NtUserSendHardwareInput(hwnd, SEND_HWMSG_RAWINPUT, &input, 0);
++}
++
+ static void pointer_handle_motion_internal(wl_fixed_t sx, wl_fixed_t sy)
+ {
+     INPUT input = {0};
+@@ -132,6 +167,7 @@ static void pointer_handle_motion_internal(wl_fixed_t sx, wl_fixed_t sy)
+     struct wayland_win_data *data;
+ 
+     if (!(hwnd = wayland_pointer_get_focused_hwnd())) return;
++    if (wayland_pointer_on_catcher()) return; /* outside of the tray menu: no motion */
+     if (!(data = wayland_win_data_get(hwnd))) return;
+     if (!(surface = data->wayland_surface))
+     {
+@@ -183,6 +219,7 @@ static void pointer_handle_enter(void *data, struct wl_pointer *wl_pointer,
+                                  wl_fixed_t sx, wl_fixed_t sy)
+ {
+     struct wayland_pointer *pointer = &process_wayland.pointer;
++    BOOL catcher;
+     HWND hwnd;
+ 
+     InterlockedExchange(&process_wayland.input_serial, serial);
+@@ -191,14 +228,38 @@ static void pointer_handle_enter(void *data, struct wl_pointer *wl_pointer,
+     /* The wl_surface user data remains valid and immutable for the whole
+      * lifetime of the object, so it's safe to access without locking. */
+     hwnd = wl_surface_get_user_data(wl_surface);
++    catcher = wayland_surface_is_catcher(wl_surface);
+ 
+     TRACE("hwnd=%p\n", hwnd);
+ 
+     pthread_mutex_lock(&pointer->mutex);
+     pointer->focused_hwnd = hwnd;
++    pointer->focused_catcher = catcher ? wl_surface : NULL;
+     pointer->enter_serial = serial;
+     pthread_mutex_unlock(&pointer->mutex);
+ 
++    /* a tray menu whose position the bar didn't tell us opens where the
++     * pointer is (still over the clicked tray icon) */
++    if (catcher)
++    {
++        wayland_surface_catcher_enter(hwnd, wl_surface, wl_fixed_to_double(sx), wl_fixed_to_double(sy));
++        if (process_wayland.wp_cursor_shape_manager_v1)
++        {
++            pthread_mutex_lock(&pointer->mutex);
++            if (!pointer->wp_cursor_shape_device_v1)
++                pointer->wp_cursor_shape_device_v1 =
++                    wp_cursor_shape_manager_v1_get_pointer(
++                        process_wayland.wp_cursor_shape_manager_v1, pointer->wl_pointer);
++            if (pointer->wp_cursor_shape_device_v1)
++                wp_cursor_shape_device_v1_set_shape(pointer->wp_cursor_shape_device_v1,
++                                                    pointer->enter_serial,
++                                                    WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
++            pthread_mutex_unlock(&pointer->mutex);
++            wl_display_flush(process_wayland.wl_display);
++            return;
++        }
++    }
++
+     /* The cursor is undefined at every enter, so we set it again with
+      * the latest information we have. */
+     wayland_set_cursor(hwnd, NULL, FALSE);
+@@ -222,6 +283,7 @@ static void pointer_handle_leave(void *data, struct wl_pointer *wl_pointer,
+ 
+     pthread_mutex_lock(&pointer->mutex);
+     pointer->focused_hwnd = NULL;
++    pointer->focused_catcher = NULL;
+     pointer->enter_serial = 0;
+     pthread_mutex_unlock(&pointer->mutex);
+ }
+@@ -267,7 +329,44 @@ static void pointer_handle_button(void *data, struct wl_pointer *wl_pointer,
+ 
+     TRACE("hwnd=%p button=%#x state=%u\n", hwnd, button, state);
+ 
++    if (wayland_pointer_on_catcher())
++    {
++        move_cursor_out_of_menu(hwnd);
++        if (state == WL_POINTER_BUTTON_STATE_PRESSED)
++        {
++            GUITHREADINFO info = { .cbSize = sizeof(info) };
++            DWORD tid = NtUserGetWindowThread(hwnd, NULL);
++
++            if (!NtUserGetGUIThreadInfo(tid, &info) || !info.hwndCapture)
++            {
++                TRACE("hwnd=%p no capture on catcher click (active=%p fg=%p), dismissing menu\n",
++                      hwnd, info.hwndActive, NtUserGetForegroundWindow());
++                NtUserPostMessage(hwnd, WM_CANCELMODE, 0, 0);
++                if (NtUserGetForegroundWindow() == hwnd)
++                    NtUserSetForegroundWindow(NtUserGetDesktopWindow());
++            }
++        }
++    }
++    NtUserSendHardwareInput(hwnd, SEND_HWMSG_RAWINPUT, &input, 0);
++}
++
++/***********************************************************************
++ *           wayland_pointer_release_left_button
++ *
++ * Release the left button for Win32 after handing its press to an interactive
++ * move: the compositor's grab keeps the real release from us.
++ */
++void wayland_pointer_release_left_button(HWND hwnd, uint32_t button_serial)
++{
++    struct wayland_pointer *pointer = &process_wayland.pointer;
++    INPUT input = {.type = INPUT_MOUSE, .mi.dwFlags = MOUSEEVENTF_LEFTUP};
++
++    pthread_mutex_lock(&pointer->mutex);
++    if (pointer->button_serial == button_serial) pointer->button_serial = 0;
++    pthread_mutex_unlock(&pointer->mutex);
++
+     NtUserSendHardwareInput(hwnd, SEND_HWMSG_RAWINPUT, &input, 0);
++    wl_display_flush(process_wayland.wl_display);
+ }
+ 
+ static void pointer_handle_axis(void *data, struct wl_pointer *wl_pointer,
+@@ -852,6 +951,13 @@ static void wayland_surface_calc_confine(struct wayland_surface *surface,
+     *confine = map_rect_to_surface(surface, window_clip);
+ }
+ 
++/* pointer->mutex must be held */
++static BOOL wayland_pointer_cursor_is_visible(void)
++{
++    struct wayland_pointer *pointer = &process_wayland.pointer;
++    return pointer->cursor.wl_surface || pointer->wp_cursor_shape_device_v1;
++}
++
+ /***********************************************************************
+  *           wayland_pointer_update_constraint
+  *
+@@ -872,7 +978,7 @@ static void wayland_pointer_update_constraint(struct wl_surface *wl_surface,
+         return;
+     }
+ 
+-    is_visible = pointer->cursor.wl_surface || pointer->wp_cursor_shape_device_v1;
++    is_visible = wayland_pointer_cursor_is_visible();
+     needs_lock = wl_surface &&
+                  ((confine_rect && !is_visible) || force_lock) &&
+                  pointer->wl_pointer;
+@@ -1016,9 +1122,17 @@ BOOL WAYLAND_ClipCursor(const RECT *clip, BOOL reset)
+     struct wayland_win_data *data;
+     RECT confine_rect;
+     POINT cursor_pos, warp;
++    BOOL covers_screen = FALSE;
+ 
+     TRACE("clip=%s reset=%d\n", wine_dbgstr_rect(clip), reset);
+ 
++    if (clip)
++    {
++        RECT screen = NtUserGetVirtualScreenRect(MDT_RAW_DPI);
++        covers_screen = clip->left <= screen.left && clip->top <= screen.top &&
++                        clip->right >= screen.right && clip->bottom >= screen.bottom;
++    }
++
+     NtUserGetCursorPos(&cursor_pos);
+     hwnd = NtUserGetForegroundWindow();
+ 
+@@ -1071,6 +1185,17 @@ BOOL WAYLAND_ClipCursor(const RECT *clip, BOOL reset)
+         pthread_mutex_lock(&pointer->mutex);
+     }
+ 
++    /* A clip covering the whole virtual screen doesn't restrict anything, but
++     * here it would confine the pointer to the foreground window's surface
++     * (apps like FL Studio clip to the screen all the time), leaving the cursor
++     * position wrong over their other windows. With a hidden cursor it still
++     * means a pointer lock (relative mouse look in fullscreen games). */
++    if (covers_screen && wayland_pointer_cursor_is_visible())
++    {
++        TRACE("clip %s covers the virtual screen, not confining\n", wine_dbgstr_rect(clip));
++        clip = NULL;
++    }
++
+    /* Since we are running in the context of the foreground thread we know
+     * that the wl_surface of the foreground HWND will not be invalidated,
+     * so we can access it without having the win data lock. */

@@ -5,15 +5,15 @@
 
 | 크레이트 | Wine 모듈 | 관련 패치 | 한 줄 |
 |---|---|---|---|
-| [wpnapps-rs](#wpnapps-rs) | `dlls/wpnapps` (`wpnapps.so`) | 0027, 0028 | `org.freedesktop.Notifications`(D-Bus) 클라이언트를 `zbus`로 이식 (`libdbus` 제거) |
-| [winewayland-rs](#winewayland-rs) | `dlls/winewayland.drv` (`winewayland.so`) | 0004, 0029, 0030, 0031 | SNI 트레이(`zbus`) + 창 정책 + 크기·전체화면 상태 머신 이식 |
+| [wpnapps-rs](#wpnapps-rs) | `dlls/wpnapps` (`wpnapps.so`) | 0005 | `org.freedesktop.Notifications`(D-Bus) 클라이언트를 `zbus`로 이식 (`libdbus` 제거) |
+| [winewayland-rs](#winewayland-rs) | `dlls/winewayland.drv` (`winewayland.so`) | 0007, 0010 | SNI 트레이(`zbus`) + 창 정책 + 크기·전체화면 상태 머신 이식 |
 
 ---
 
 ## wpnapps-rs
 
-- **대상 모듈**: `dlls/wpnapps/unixlib.c`, `dlls/wpnapps/Makefile.in` (`patches/0028-wpnapps-rust-dbus.patch`)
-- **기존 구현**: `patches/0027-wpnapps-freedesktop-notifications.patch`의 `libdbus` C 구현(348줄)
+- **대상 모듈**: `dlls/wpnapps/unixlib.c`, `dlls/wpnapps/Makefile.in` (`patches/0005-wpnapps-freedesktop-notifications.patch`)
+- **기존 구현**: 구 `libdbus` C 구현(348줄) 대체
 - **FFI 경계**
   - C → Rust:
     - `winemiku_rs_set_logger(cb)`: `WINEDEBUG=+wpnapps` 로그 콜백 등록
@@ -33,17 +33,17 @@
 
 - **대상 모듈**: `dlls/winewayland.drv` (`winewayland.so`)
 - **완료된 이식**
-  1. **SNI 트레이 (`systray.rs`, `patches/0029-winewayland-rust-sni.patch`)**:
+  1. **SNI 트레이 (`systray.rs`, `patches/0007-winewayland-systray-sni.patch`)**:
      - 기존 `wayland_systray.c` 990줄의 `libdbus` C 구현을 `zbus 5` (`#[zbus::interface(name = "org.kde.StatusNotifierItem")]`)로 이식하고 C 어댑터 380줄로 축소.
      - 아이콘별 독립 세션 버스 연결(`org.kde.StatusNotifierItem-<pid>-<n>`), `StatusNotifierWatcher` 감시·자동 재등록, `ClickTracker`(50ms 중복 무시 + 더블클릭 승격) 포함.
      - 모든 `NtUser*` 호출(클릭 전달, 데스크톱 속성 기록, 창 생존 확인)은 TEB가 있는 Wine systray 스레드(`waylanddrv_unix_systray_run`)에서 실행하며, `winewayland_sni_poll_click`의 `Condvar::wait_timeout` 구간은 `catch_unwind` 바깥에서 실행.
      - **런타임 의존성 변화**: `winewayland.so`에서 `libdbus-1` 동적 의존성 제거.
      - **검증**: `wm-rust-test` (`click_tracker_*` 단위 테스트 3개 통과), `ldd override/lib/wine/x86_64-unix/winewayland.so`, `./prefix` LINE 트레이 아이콘·우클릭 메뉴·클릭/더블클릭 확인.
-  2. **창 관리 Phase 1 (`geom.rs`, `policy.rs`, `patches/0030-winewayland-rust-policy-grab.patch`)**:
-     - `is_window_managed` (`0003`, `0014`, `0023`, `0026`), `resizeable` (`0013`), 모니터 내 클램핑(`0021`)을 그림자 실행 불일치 0건 확인 후 Rust로 전환.
-     - `SC_MOVE`, `SC_SIZE`, 앱 드래그 이동(`0018`) 3곳의 컴포지터 그랩을 C 헬퍼 `wayland_start_compositor_grab()`으로 통합해 `release_left_button` 경로 일원화.
+  2. **창 관리 Phase 1 (`geom.rs`, `policy.rs`, `patches/0010-winewayland-window.patch`)**:
+     - `is_window_managed`, `resizeable`, 모니터 내 클램핑을 그림자 실행 불일치 0건 확인 후 Rust로 전환.
+     - `SC_MOVE`, `SC_SIZE`, 앱 드래그 이동 3곳의 컴포지터 그랩을 C 헬퍼 `wayland_start_compositor_grab()`으로 통합해 `release_left_button` 경로 일원화.
      - **검증**: `wm-rust-test` (`geom::tests` 3개, `policy::tests` 5개 통과), `./prefix` LINE 그림자 실행 0 mismatch 확인.
-  3. **크기·전체화면 상태 머신 Phase 2 (`window_state.rs`, `patches/0031-winewayland-rust-configure.patch`)**:
+  3. **크기·전체화면 상태 머신 Phase 2 (`window_state.rs`, `patches/0010-winewayland-window.patch`)**:
      - `wayland_configure_window()`의 전체화면 진입/이탈, 최대화 판정·refit, `SC_RESTORE` 우회, 모니터 내 클램핑, 크기 불변 즉시 ack/commit 판단을 `WinState` 상태 머신으로 통합 (`window.c`에서 268줄 축소).
      - `WinState`는 `wayland_win_data`가 소유하고 `win_data_mutex` 아래에서만 접근, `SetRawWindowPos`는 명령 배치 마지막의 배리어 명령으로 분리.
      - **검증**: `wm-rust-test` 6개 핵심 회귀 시나리오 통과 (`scenario_1`~`scenario_6`), `./prefix` LINE 그림자 실행 0 mismatch 확인 후 전환.

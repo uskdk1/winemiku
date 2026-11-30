@@ -1,0 +1,608 @@
+diff --git a/dlls/winewayland.drv/wayland_surface.c b/dlls/winewayland.drv/wayland_surface.c
+index 9b6bcb5..5715c98 100644
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -167,6 +167,198 @@ static const struct xdg_surface_listener xdg_surface_listener =
+     xdg_surface_handle_configure
+ };
+ 
++static void layer_surface_handle_configure(void *private, struct zwlr_layer_surface_v1 *layer_surface,
++                                           uint32_t serial, uint32_t width, uint32_t height)
++{
++    struct wayland_surface *surface;
++    struct wayland_win_data *data;
++    BOOL initial_configure = FALSE;
++    HWND hwnd = private;
++
++    TRACE("hwnd=%p serial=%u %ux%u\n", hwnd, serial, width, height);
++
++    if (!(data = wayland_win_data_get(hwnd))) return;
++    if ((surface = data->wayland_surface) && surface->role == WAYLAND_SURFACE_ROLE_LAYER &&
++        surface->layer_surface == layer_surface)
++    {
++        /* we choose the size ourselves, so there is nothing to process */
++        zwlr_layer_surface_v1_ack_configure(layer_surface, serial);
++        initial_configure = surface->current.serial == 0;
++        surface->current.serial = serial;
++    }
++    wayland_win_data_release(data);
++
++    if (initial_configure) NtUserExposeWindowSurface(hwnd, 0, NULL);
++}
++
++static void layer_surface_handle_closed(void *private, struct zwlr_layer_surface_v1 *layer_surface)
++{
++    TRACE("hwnd=%p\n", private);
++    NtUserPostMessage(private, WM_CANCELMODE, 0, 0);
++}
++
++static const struct zwlr_layer_surface_v1_listener layer_surface_listener =
++{
++    layer_surface_handle_configure,
++    layer_surface_handle_closed,
++};
++
++static const char *catcher_tag = "winewayland-tray-catcher";
++
++/* Transparent surface below a tray menu, catching the clicks outside of it.
++ * One per output while probing for the menu position, else one. */
++struct wayland_catcher
++{
++    struct wl_list link;
++    struct wl_surface *wl_surface;
++    struct zwlr_layer_surface_v1 *layer_surface;
++    struct wp_viewport *viewport;
++    struct wayland_shm_buffer *buffer;
++    struct wl_output *wl_output;
++    RECT output_rect;      /* logical rect of its output */
++};
++
++BOOL wayland_surface_is_catcher(struct wl_surface *wl_surface)
++{
++    return wl_proxy_get_tag((struct wl_proxy *)wl_surface) == &catcher_tag;
++}
++
++static struct wayland_catcher *find_catcher(struct wayland_surface *surface,
++                                            struct zwlr_layer_surface_v1 *layer_surface,
++                                            struct wl_surface *wl_surface)
++{
++    struct wayland_catcher *catcher;
++
++    if (!surface || surface->role != WAYLAND_SURFACE_ROLE_LAYER) return NULL;
++    wl_list_for_each(catcher, &surface->catchers, link)
++    {
++        if (layer_surface && catcher->layer_surface == layer_surface) return catcher;
++        if (wl_surface && catcher->wl_surface == wl_surface) return catcher;
++    }
++    return NULL;
++}
++
++static void catcher_handle_configure(void *private, struct zwlr_layer_surface_v1 *layer_surface,
++                                     uint32_t serial, uint32_t width, uint32_t height)
++{
++    struct wayland_catcher *catcher;
++    struct wayland_win_data *data;
++    HWND hwnd = private;
++
++    TRACE("hwnd=%p serial=%u %ux%u\n", hwnd, serial, width, height);
++
++    if (!(data = wayland_win_data_get(hwnd))) return;
++    if ((catcher = find_catcher(data->wayland_surface, layer_surface, NULL)))
++    {
++        zwlr_layer_surface_v1_ack_configure(layer_surface, serial);
++        if (width && height)
++        {
++            wp_viewport_set_destination(catcher->viewport, width, height);
++            wl_surface_attach(catcher->wl_surface, catcher->buffer->wl_buffer, 0, 0);
++            wl_surface_damage_buffer(catcher->wl_surface, 0, 0, 1, 1);
++        }
++        wl_surface_commit(catcher->wl_surface);
++        wl_display_flush(process_wayland.wl_display);
++    }
++    wayland_win_data_release(data);
++}
++
++static const struct zwlr_layer_surface_v1_listener catcher_listener =
++{
++    catcher_handle_configure,
++    layer_surface_handle_closed,
++};
++
++static void destroy_catcher(struct wayland_surface *surface, struct wayland_catcher *catcher)
++{
++    struct wayland_pointer *pointer = &process_wayland.pointer;
++
++    /* the compositor won't send a leave for a destroyed surface */
++    pthread_mutex_lock(&pointer->mutex);
++    if (pointer->focused_catcher == catcher->wl_surface && pointer->focused_hwnd == surface->hwnd)
++    {
++        pointer->focused_hwnd = NULL;
++        pointer->focused_catcher = NULL;
++        pointer->enter_serial = 0;
++    }
++    pthread_mutex_unlock(&pointer->mutex);
++
++    if (catcher->layer_surface) zwlr_layer_surface_v1_destroy(catcher->layer_surface);
++    if (catcher->viewport) wp_viewport_destroy(catcher->viewport);
++    if (catcher->wl_surface) wl_surface_destroy(catcher->wl_surface);
++    if (catcher->buffer) wayland_shm_buffer_unref(catcher->buffer);
++    wl_list_remove(&catcher->link);
++    free(catcher);
++}
++
++static void destroy_catchers(struct wayland_surface *surface)
++{
++    struct wayland_catcher *catcher, *next;
++
++    wl_list_for_each_safe(catcher, next, &surface->catchers, link)
++        destroy_catcher(surface, catcher);
++}
++
++/* A probing catcher covers the whole output, bars included, on the overlay
++ * layer, so that the pointer (still over the clicked tray icon) enters it.
++ * A plain one leaves the bars alone and stays below the menu. */
++static void catcher_set_probe(struct wayland_catcher *catcher, BOOL probe)
++{
++    if (zwlr_layer_surface_v1_get_version(catcher->layer_surface) >=
++        ZWLR_LAYER_SURFACE_V1_SET_LAYER_SINCE_VERSION)
++        zwlr_layer_surface_v1_set_layer(catcher->layer_surface,
++                                        probe ? ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY
++                                              : ZWLR_LAYER_SHELL_V1_LAYER_TOP);
++    zwlr_layer_surface_v1_set_exclusive_zone(catcher->layer_surface, probe ? -1 : 0);
++}
++
++/* Clicks outside of a tray menu never reach us on Wayland, so cover the
++ * output (except the bars) with a transparent surface below the menu. Its
++ * clicks are sent to the menu as clicks outside of it, which closes it. */
++static BOOL create_catcher(struct wayland_surface *surface, struct wl_output *wl_output,
++                           const RECT *output_rect, BOOL probe)
++{
++    struct wayland_catcher *catcher;
++
++    if (!process_wayland.wp_viewporter) return FALSE;
++    if (!(catcher = calloc(1, sizeof(*catcher)))) return FALSE;
++    wl_list_insert(&surface->catchers, &catcher->link);
++    catcher->wl_output = wl_output;
++    catcher->output_rect = *output_rect;
++
++    if (!(catcher->buffer = wayland_shm_buffer_create(1, 1, WL_SHM_FORMAT_ARGB8888)) ||
++        !(catcher->wl_surface = wl_compositor_create_surface(process_wayland.wl_compositor)))
++        goto failed;
++    wl_surface_set_user_data(catcher->wl_surface, surface->hwnd);
++    wl_proxy_set_tag((struct wl_proxy *)catcher->wl_surface, &catcher_tag);
++    memset(catcher->buffer->map_data, 0, catcher->buffer->map_size);
++
++    if (!(catcher->viewport = wp_viewporter_get_viewport(process_wayland.wp_viewporter,
++                                                         catcher->wl_surface)))
++        goto failed;
++    /* the top layer is below the menu (overlay) but above the windows */
++    if (!(catcher->layer_surface =
++          zwlr_layer_shell_v1_get_layer_surface(process_wayland.zwlr_layer_shell_v1,
++                                                catcher->wl_surface, wl_output,
++                                                probe ? ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY
++                                                      : ZWLR_LAYER_SHELL_V1_LAYER_TOP,
++                                                "wine-tray-menu-catcher")))
++        goto failed;
++    zwlr_layer_surface_v1_add_listener(catcher->layer_surface, &catcher_listener, surface->hwnd);
++    zwlr_layer_surface_v1_set_anchor(catcher->layer_surface,
++                                     ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
++                                     ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
++    zwlr_layer_surface_v1_set_size(catcher->layer_surface, 0, 0);
++    catcher_set_probe(catcher, probe);
++    wl_surface_commit(catcher->wl_surface);
++    return TRUE;
++
++failed:
++    ERR("failed to create the tray menu click catcher\n");
++    destroy_catcher(surface, catcher);
++    return FALSE;
++}
++
+ static void xdg_toplevel_handle_configure(void *private,
+                                           struct xdg_toplevel *xdg_toplevel,
+                                           int32_t width, int32_t height,
+@@ -266,6 +458,8 @@ static const struct wp_fractional_scale_v1_listener wp_fractional_scale_listener
+     wp_fractional_scale_handle_scale
+ };
+ 
++static UINT next_surface_id;
++
+ /**********************************************************************
+  *          wayland_surface_create
+  *
+@@ -285,6 +479,7 @@ struct wayland_surface *wayland_surface_create(HWND hwnd)
+     TRACE("surface=%p\n", surface);
+ 
+     surface->hwnd = hwnd;
++    surface->id = __atomic_add_fetch(&next_surface_id, 1, __ATOMIC_RELAXED);
+     surface->wl_surface = wl_compositor_create_surface(process_wayland.wl_compositor);
+     if (!surface->wl_surface)
+     {
+@@ -432,6 +627,10 @@ void wayland_surface_make_toplevel(struct wayland_surface *surface)
+     xdg_surface_add_listener(surface->xdg_surface, &xdg_surface_listener, surface->hwnd);
+ 
+     surface->xdg_toplevel = xdg_surface_get_toplevel(surface->xdg_surface);
++    surface->min_width = surface->min_height = -1;
++    surface->max_width = surface->max_height = -1;
++    memset(&surface->min_track_size, 0, sizeof(surface->min_track_size));
++    surface->min_track_queried = FALSE;
+     if (!surface->xdg_toplevel) goto err;
+     xdg_toplevel_add_listener(surface->xdg_toplevel, &xdg_toplevel_listener, surface->hwnd);
+ 
+@@ -465,7 +664,7 @@ void wayland_surface_make_subsurface(struct wayland_surface *surface,
+                                      struct wayland_surface *owner)
+ {
+     assert(!surface->role || surface->role == WAYLAND_SURFACE_ROLE_SUBSURFACE);
+-    if (surface->wl_subsurface && surface->owner_hwnd == owner->hwnd) return;
++    if (surface->wl_subsurface && surface->owner_id == owner->id) return;
+ 
+     wayland_surface_clear_role(surface);
+     surface->role = WAYLAND_SURFACE_ROLE_SUBSURFACE;
+@@ -486,6 +685,8 @@ void wayland_surface_make_subsurface(struct wayland_surface *surface,
+ 
+     surface->role = WAYLAND_SURFACE_ROLE_SUBSURFACE;
+     surface->owner_hwnd = owner->hwnd;
++    surface->owner_id = owner->id;
++    if (!surface->hcursor) surface->hcursor = owner->hcursor;
+ 
+     /* Present contents independently of the owner surface. */
+     wl_subsurface_set_desync(surface->wl_subsurface);
+@@ -499,6 +700,146 @@ err:
+     ERR("Failed to assign subsurface role to wayland surface\n");
+ }
+ 
++/* Creates the menu's layer surface on the output, to open at pos (output-local). */
++static void layer_surface_create(struct wayland_surface *surface, struct wl_output *wl_output,
++                                 const RECT *output_rect, POINT pos)
++{
++    TRACE("surface=%p pos=%s output=%s\n", surface, wine_dbgstr_point(&pos),
++          wine_dbgstr_rect(output_rect));
++
++    surface->layer_surface =
++        zwlr_layer_shell_v1_get_layer_surface(process_wayland.zwlr_layer_shell_v1,
++                                              surface->wl_surface, wl_output,
++                                              ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY,
++                                              "wine-tray-menu");
++    if (!surface->layer_surface)
++    {
++        wayland_surface_clear_role(surface);
++        ERR("Failed to assign layer surface role to wayland surface\n");
++        return;
++    }
++    zwlr_layer_surface_v1_add_listener(surface->layer_surface, &layer_surface_listener,
++                                       surface->hwnd);
++    if (zwlr_layer_surface_v1_get_version(surface->layer_surface) >=
++        ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND_SINCE_VERSION)
++        zwlr_layer_surface_v1_set_keyboard_interactivity(
++            surface->layer_surface, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND);
++    /* avoid the bar's exclusive zone, i.e. open just below/above it */
++    zwlr_layer_surface_v1_set_exclusive_zone(surface->layer_surface, 0);
++
++    surface->layer_pos = pos;
++    surface->layer_output = *output_rect;
++    surface->layer_width = surface->layer_height = 0;
++    surface->layer_committed = FALSE;
++    /* the initial commit needs a size, done in wayland_surface_reconfigure_layer */
++}
++
++/**********************************************************************
++ *          wayland_surface_make_layer
++ *
++ * Gives the layer surface role to a plain wayland surface, placed at the
++ * given compositor (logical, global) position. Used for tray menus, which
++ * must appear next to the bar on Wayland where clients can't position
++ * their toplevels.
++ */
++void wayland_surface_make_layer(struct wayland_surface *surface, POINT pos)
++{
++    struct wayland_output *output;
++    struct wl_output *wl_output = NULL;
++    RECT output_rect = {0};
++    /* Some bars (wayle) always report the click at 0,0. Then find the
++     * position with probing catchers instead: see wayland_surface_catcher_enter. */
++    BOOL probe = !pos.x && !pos.y;
++
++    assert(!surface->role || surface->role == WAYLAND_SURFACE_ROLE_LAYER);
++    if (surface->role == WAYLAND_SURFACE_ROLE_LAYER &&
++        (surface->layer_surface || surface->layer_pending)) return;
++
++    wayland_surface_clear_role(surface);
++    surface->role = WAYLAND_SURFACE_ROLE_LAYER;
++    surface->layer_surface = NULL;
++    surface->layer_pending = FALSE;
++    wl_list_init(&surface->catchers);
++
++    pthread_mutex_lock(&process_wayland.output_mutex);
++    wl_list_for_each(output, &process_wayland.output_list, link)
++    {
++        RECT rect;
++        BOOL inside;
++
++        SetRect(&rect, output->current.logical_x, output->current.logical_y,
++                output->current.logical_x + output->current.logical_w,
++                output->current.logical_y + output->current.logical_h);
++        if (probe)
++        {
++            create_catcher(surface, output->wl_output, &rect, TRUE);
++            continue;
++        }
++        inside = pos.x >= rect.left && pos.x < rect.right && pos.y >= rect.top && pos.y < rect.bottom;
++        /* the output that was clicked, or else the first one */
++        if (!wl_output || inside)
++        {
++            wl_output = output->wl_output;
++            output_rect = rect;
++        }
++        if (inside) break;
++    }
++    pthread_mutex_unlock(&process_wayland.output_mutex);
++
++    wayland_surface_init_fractional_scale(surface, 1.0);
++
++    if (probe && !wl_list_empty(&surface->catchers))
++    {
++        TRACE("surface=%p position unknown, probing on %d outputs\n", surface,
++              wl_list_length(&surface->catchers));
++        surface->layer_pending = TRUE;
++        return;
++    }
++    if (probe) WARN("surface=%p cannot probe for the tray menu position\n", surface);
++
++    pos.x -= output_rect.left;
++    pos.y -= output_rect.top;
++    layer_surface_create(surface, wl_output, &output_rect, pos);
++    if (!surface->layer_surface) return;
++    create_catcher(surface, wl_output, &output_rect, FALSE);
++}
++
++/**********************************************************************
++ *          wayland_surface_catcher_enter
++ *
++ * The pointer entered a tray menu click catcher. If the menu is waiting for
++ * its position (the bar didn't tell us where the tray was clicked), that is
++ * where the pointer is now: open the menu there and drop the other probes.
++ */
++void wayland_surface_catcher_enter(HWND hwnd, struct wl_surface *wl_surface, double x, double y)
++{
++    struct wayland_catcher *catcher, *other, *next;
++    struct wayland_win_data *data;
++    struct wayland_surface *surface;
++    POINT pos = { x, y };
++
++    if (!(data = wayland_win_data_get(hwnd))) return;
++    if ((surface = data->wayland_surface) && surface->layer_pending &&
++        (catcher = find_catcher(surface, NULL, wl_surface)))
++    {
++        TRACE("hwnd=%p tray menu at %s in output %s\n", hwnd, wine_dbgstr_point(&pos),
++              wine_dbgstr_rect(&catcher->output_rect));
++
++        wl_list_for_each_safe(other, next, &surface->catchers, link)
++        {
++            catcher_set_probe(other, FALSE);
++            wl_surface_commit(other->wl_surface);
++        }
++
++        surface->layer_pending = FALSE;
++        layer_surface_create(surface, catcher->wl_output, &catcher->output_rect, pos);
++        /* the window is already shown: do the initial commit now */
++        if (surface->layer_surface) wayland_surface_reconfigure(surface);
++        wl_display_flush(process_wayland.wl_display);
++    }
++    wayland_win_data_release(data);
++}
++
+ /**********************************************************************
+  *          wayland_surface_clear_role
+  *
+@@ -510,6 +851,18 @@ void wayland_surface_clear_role(struct wayland_surface *surface)
+ {
+     TRACE("surface=%p\n", surface);
+ 
++    /* Detach any buffer before destroying the role object so the compositor
++     * processes the unmap commit on the active role and releases the buffer.
++     * Once a wl_subsurface is destroyed, compositors (e.g. niri) ignore
++     * commits on the orphaned wl_surface and never send wl_buffer.release. */
++    if (surface->wl_surface && (surface->content_width || surface->content_height))
++    {
++        wl_surface_attach(surface->wl_surface, NULL, 0, 0);
++        wl_surface_commit(surface->wl_surface);
++        surface->content_width = 0;
++        surface->content_height = 0;
++    }
++
+     /* some objects are shared between several roles */
+ 
+     if (surface->wp_fractional_scale_v1)
+@@ -554,6 +907,18 @@ void wayland_surface_clear_role(struct wayland_surface *surface)
+         }
+ 
+         surface->owner_hwnd = NULL;
++        surface->owner_id = 0;
++        break;
++
++    case WAYLAND_SURFACE_ROLE_LAYER:
++        destroy_catchers(surface);
++        if (surface->layer_surface)
++        {
++            zwlr_layer_surface_v1_destroy(surface->layer_surface);
++            surface->layer_surface = NULL;
++        }
++        surface->layer_pending = FALSE;
++        surface->layer_committed = FALSE;
+         break;
+     }
+ 
+@@ -561,6 +926,8 @@ void wayland_surface_clear_role(struct wayland_surface *surface)
+     memset(&surface->requested, 0, sizeof(surface->requested));
+     memset(&surface->processing, 0, sizeof(surface->processing));
+     memset(&surface->current, 0, sizeof(surface->current));
++    SetRectEmpty(&surface->unfullscreen_rect);
++    surface->compositor_fullscreen = FALSE;
+ 
+     /* Ensure no buffer is attached, otherwise future role assignments may fail. */
+     wl_surface_attach(surface->wl_surface, NULL, 0, 0);
+@@ -677,18 +1044,29 @@ BOOL wayland_surface_config_is_compatible(struct wayland_surface_config *conf, R
+ static void wayland_surface_get_rect_in_monitor(struct wayland_surface *surface,
+                                                 RECT *rect)
+ {
++    UINT context = NtUserSetThreadDpiAwarenessContext(NTUSER_DPI_PER_MONITOR_AWARE);
+     HMONITOR hmonitor;
+     MONITORINFO mi;
++    const RECT *bounds;
+ 
+     mi.cbSize = sizeof(mi);
+     if (!(hmonitor = NtUserMonitorFromRect(&surface->window.rect, 0)) ||
+         !NtUserGetMonitorInfo(hmonitor, (MONITORINFO *)&mi))
+     {
++        NtUserSetThreadDpiAwarenessContext(context);
+         SetRectEmpty(rect);
+         return;
+     }
++    NtUserSetThreadDpiAwarenessContext(context);
+ 
+-    intersect_rect(rect, &mi.rcMonitor, &surface->window.rect);
++    /* A maximized window extends its frame outside the work area, not just the
++     * monitor: intersect with rcWork so top/left borders below a panel are
++     * clipped out of the xdg window geometry too. */
++    bounds = ((surface->current.state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED) &&
++              !(surface->current.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN)) ?
++             &mi.rcWork : &mi.rcMonitor;
++
++    intersect_rect(rect, bounds, &surface->window.rect);
+     OffsetRect(rect, -surface->window.rect.left, -surface->window.rect.top);
+ }
+ 
+@@ -737,18 +1115,28 @@ static void wayland_surface_reconfigure_geometry(struct wayland_surface *surface
+     if (!IsRectEmpty(&rect))
+     {
+         int width = rect.right - rect.left, height = rect.bottom - rect.top;
++        int min_width = surface->window.resizeable ? surface->min_track_size.cx : width;
++        int min_height = surface->window.resizeable ? surface->min_track_size.cy : height;
++        int max_width = surface->window.resizeable ? 0 : width;
++        int max_height = surface->window.resizeable ? 0 : height;
++
+         xdg_surface_set_window_geometry(surface->xdg_surface,
+                                         rect.left, rect.top,
+                                         width, height);
+-        if (surface->window.resizeable)
++
++        /* Only send changes: some compositors (niri) answer every min/max size
++         * request with a configure, which comes back here and loops. */
++        if (min_width != surface->min_width || min_height != surface->min_height)
+         {
+-            xdg_toplevel_set_min_size(surface->xdg_toplevel, 0, 0);
+-            xdg_toplevel_set_max_size(surface->xdg_toplevel, 0, 0);
++            xdg_toplevel_set_min_size(surface->xdg_toplevel, min_width, min_height);
++            surface->min_width = min_width;
++            surface->min_height = min_height;
+         }
+-        else
++        if (max_width != surface->max_width || max_height != surface->max_height)
+         {
+-            xdg_toplevel_set_min_size(surface->xdg_toplevel, width, height);
+-            xdg_toplevel_set_max_size(surface->xdg_toplevel, width, height);
++            xdg_toplevel_set_max_size(surface->xdg_toplevel, max_width, max_height);
++            surface->max_width = max_width;
++            surface->max_height = max_height;
+         }
+     }
+ }
+@@ -859,6 +1247,20 @@ static void wayland_surface_reconfigure_subsurface(struct wayland_surface *surfa
+     {
+         RECT rect = surface->window.rect;
+ 
++        /* The owner's wayland surface was recreated (e.g. on a role change), destroying
++         * the parent of our wl_subsurface: reattach to the new one, place_above with a
++         * surface that is neither sibling nor parent is a fatal protocol error. */
++        if (surface->owner_id != owner_surface->id)
++        {
++            TRACE("hwnd=%p reattaching to new owner surface %p\n", surface->hwnd, owner_surface);
++            wayland_surface_make_subsurface(surface, owner_surface);
++            if (!surface->wl_subsurface)
++            {
++                wayland_win_data_release(owner_data);
++                return;
++            }
++        }
++
+         OffsetRect(&rect, -owner_surface->window.rect.left, -owner_surface->window.rect.top);
+         rect = map_rect_to_surface(surface, rect);
+ 
+@@ -877,6 +1279,53 @@ static void wayland_surface_reconfigure_subsurface(struct wayland_surface *surfa
+     wayland_win_data_release(owner_data);
+ }
+ 
++/**********************************************************************
++ *          wayland_surface_reconfigure_layer
++ *
++ * Sizes and places the layer surface. Returns whether it can show contents.
++ */
++static BOOL wayland_surface_reconfigure_layer(struct wayland_surface *surface, RECT rect)
++{
++    int width = rect.right - rect.left, height = rect.bottom - rect.top;
++    int output_w = surface->layer_output.right - surface->layer_output.left;
++    int output_h = surface->layer_output.bottom - surface->layer_output.top;
++    uint32_t anchor = ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT;
++    int left;
++
++    if (width <= 0 || height <= 0) return FALSE;
++
++    if (width != surface->layer_width || height != surface->layer_height ||
++        !surface->layer_committed)
++    {
++        /* open at the click, but keep the menu inside the output */
++        left = surface->layer_pos.x;
++        if (output_w > 0 && left + width > output_w) left = output_w - width;
++        if (left < 0) left = 0;
++        /* a bar at the bottom: open upwards */
++        if (output_h > 0 && surface->layer_pos.y > output_h / 2)
++            anchor |= ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM;
++        else
++            anchor |= ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP;
++
++        TRACE("hwnd=%p size=%dx%d left=%d anchor=%#x\n", surface->hwnd, width, height, left, anchor);
++
++        zwlr_layer_surface_v1_set_size(surface->layer_surface, width, height);
++        zwlr_layer_surface_v1_set_anchor(surface->layer_surface, anchor);
++        zwlr_layer_surface_v1_set_margin(surface->layer_surface, 0, 0, 0, left);
++        surface->layer_width = width;
++        surface->layer_height = height;
++
++        if (!surface->layer_committed)
++        {
++            wl_surface_commit(surface->wl_surface);
++            wl_display_flush(process_wayland.wl_display);
++            surface->layer_committed = TRUE;
++        }
++    }
++
++    return surface->current.serial != 0;
++}
++
+ /**********************************************************************
+  *          wayland_surface_reconfigure
+  *
+@@ -896,15 +1345,20 @@ BOOL wayland_surface_reconfigure(struct wayland_surface *surface)
+     switch (surface->role)
+     {
+     case WAYLAND_SURFACE_ROLE_NONE:
+-        break;
++        return FALSE;
+     case WAYLAND_SURFACE_ROLE_TOPLEVEL:
+-        if (!surface->xdg_surface) break; /* surface role has been cleared */
++        if (!surface->xdg_surface) return FALSE; /* surface role has been cleared */
+         if (!wayland_surface_reconfigure_xdg(surface, rect)) return FALSE;
+         break;
+     case WAYLAND_SURFACE_ROLE_SUBSURFACE:
+-        if (!surface->wl_subsurface) break; /* surface role has been cleared */
++        if (!surface->wl_subsurface) return FALSE; /* surface role has been cleared */
+         wayland_surface_reconfigure_subsurface(surface);
+         break;
++    case WAYLAND_SURFACE_ROLE_LAYER:
++        if (surface->layer_pending) return FALSE; /* no layer surface until we know where to open */
++        if (!surface->layer_surface) return FALSE; /* surface role has been cleared */
++        if (!wayland_surface_reconfigure_layer(surface, rect)) return FALSE;
++        break;
+     }
+ 
+     wayland_surface_reconfigure_size(surface, rect.right - rect.left, rect.bottom - rect.top);

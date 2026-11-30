@@ -1,16 +1,3 @@
-Subject: [PATCH] 일반 실행(Limited 토큰)을 앱에 관리자가 아닌 것으로 보고
-
-Wine 은 일반 실행 프로세스에도 Administrators 그룹(enabled)과 High 무결성을
-보고해서, 관리자 여부를 검사하는 앱이 "관리자 권한으로 실행됨" 경고를 띄운다.
-
-- server: Limited 토큰의 TokenGroups 에서 Administrators 를 deny-only 로 보고
-  (접근 검사용 실제 그룹은 유지: 레지스트리 기본 ACL 이 Administrators 에게만 쓰기를 줌)
-- ntdll: TokenIntegrityLevel 을 Limited=Medium, 그 외 High 로 보고 (원래 항상 High)
-- shell32: IsUserAnAdmin 이 deny-only/비활성 그룹을 무시하도록 수정
-
-관리자 요청(runas, requireAdministrator manifest)은 기존처럼 Full 토큰으로 관리자.
----
-
 diff --git a/dlls/ntdll/unix/security.c b/dlls/ntdll/unix/security.c
 index c49f15b..7e6083a 100644
 --- a/dlls/ntdll/unix/security.c

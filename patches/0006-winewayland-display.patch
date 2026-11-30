@@ -1,0 +1,147 @@
+diff --git a/dlls/winewayland.drv/display.c b/dlls/winewayland.drv/display.c
+index 1d46d64..fb37f7b 100644
+--- a/dlls/winewayland.drv/display.c
++++ b/dlls/winewayland.drv/display.c
+@@ -185,6 +185,85 @@ static void output_info_array_arrange_physical_coords(struct wl_array *output_in
+           output_info_cmp_primary_x_y);
+ }
+ 
++/**********************************************************************
++ *          Work areas
++ *
++ * Wayland has no request for the work area (the output minus the bars), but
++ * xdg-shell tells a toplevel what matters about it: the size it gets when
++ * maximized (xdg_toplevel.configure with the maximized state). Win32 needs
++ * it: the client area of a maximized window is the work area, and apps that
++ * insist on that (Qt) fight the compositor forever if its maximized size is
++ * different. So until a window has been maximized on a monitor, its work
++ * area is the whole monitor. (xdg_toplevel.configure_bounds is no use: it
++ * is the work area for some compositors, but the output or the work area
++ * minus gaps for others, changing with the window's state.)
++ *
++ * The toplevels' processes report these sizes to the desktop process (the
++ * only one updating the display devices) with WM_WAYLAND_SET_WORK_AREA.
++ * They are kept by monitor origin, in the monitor's physical pixels.
++ */
++struct work_area
++{
++    int x, y, width, height;
++};
++
++static pthread_mutex_t work_area_mutex = PTHREAD_MUTEX_INITIALIZER;
++static struct work_area work_areas[16];
++static unsigned int work_area_count;
++
++/* Returns whether the work area changed. */
++BOOL wayland_set_work_area(int x, int y, int width, int height)
++{
++    struct work_area *area = NULL;
++    BOOL changed = FALSE;
++    unsigned int i;
++
++    if (width <= 0 || height <= 0) return FALSE;
++
++    pthread_mutex_lock(&work_area_mutex);
++    for (i = 0; i < work_area_count; i++)
++        if (work_areas[i].x == x && work_areas[i].y == y) area = &work_areas[i];
++    if (!area && work_area_count < ARRAY_SIZE(work_areas))
++    {
++        area = &work_areas[work_area_count++];
++        memset(area, 0, sizeof(*area));
++        area->x = x;
++        area->y = y;
++    }
++    if (area && (area->width != width || area->height != height))
++    {
++        area->width = width;
++        area->height = height;
++        changed = TRUE;
++    }
++    pthread_mutex_unlock(&work_area_mutex);
++
++    TRACE("monitor=%d,%d work area %dx%d%s\n", x, y, width, height, changed ? " (changed)" : "");
++    return changed;
++}
++
++static BOOL get_work_area_size(const RECT *monitor, SIZE *size)
++{
++    BOOL ret = FALSE;
++    unsigned int i;
++
++    pthread_mutex_lock(&work_area_mutex);
++    for (i = 0; i < work_area_count; i++)
++    {
++        const struct work_area *area = &work_areas[i];
++        if (area->x != monitor->left || area->y != monitor->top) continue;
++        /* stale (the output changed) or from a window that is really
++         * on another output than Win32 thinks */
++        if (area->width > monitor->right - monitor->left ||
++            area->height > monitor->bottom - monitor->top) continue;
++        size->cx = area->width;
++        size->cy = area->height;
++        ret = TRUE;
++    }
++    pthread_mutex_unlock(&work_area_mutex);
++    return ret;
++}
++
+ static void wayland_add_device_gpu(const struct gdi_device_manager *device_manager,
+                                    void *param)
+ {
+@@ -209,17 +288,38 @@ static void wayland_add_device_monitor(const struct gdi_device_manager *device_m
+                                        struct output_info *primary)
+ {
+     struct gdi_monitor monitor = {0};
++    SIZE work;
+ 
+     SetRect(&monitor.rc_monitor, output_info->x, output_info->y,
+             output_info->x + output_info->output->current_mode->width,
+             output_info->y + output_info->output->current_mode->height);
+     OffsetRect(&monitor.rc_monitor, -primary->x, -primary->y);
+ 
+-    /* We don't have a direct way to get the work area in Wayland. */
+     monitor.rc_work = monitor.rc_monitor;
+ 
+-    TRACE("name=%s rc_monitor=rc_work=%s\n",
+-          output_info->output->name, wine_dbgstr_rect(&monitor.rc_monitor));
++    /* The work area is learned from the toplevels (see wayland_set_work_area),
++     * which only gives its size. Assume the bars are at the top and left,
++     * unless the tray was last clicked in the bottom half. */
++    if (get_work_area_size(&monitor.rc_monitor, &work))
++    {
++        const struct wayland_output_state *state = output_info->output;
++        int dx = monitor.rc_monitor.right - monitor.rc_monitor.left - work.cx;
++        int dy = monitor.rc_monitor.bottom - monitor.rc_monitor.top - work.cy;
++        POINT click;
++        BOOL bottom = process_wayland.initialized && wayland_systray_last_click(&click) &&
++                      click.x >= state->logical_x && click.x < state->logical_x + state->logical_w &&
++                      click.y - state->logical_y > state->logical_h / 2;
++
++        if (dx > 0) monitor.rc_work.left += dx;
++        if (dy > 0)
++        {
++            if (bottom) monitor.rc_work.bottom -= dy;
++            else monitor.rc_work.top += dy;
++        }
++    }
++
++    TRACE("name=%s rc_monitor=%s rc_work=%s\n", output_info->output->name,
++          wine_dbgstr_rect(&monitor.rc_monitor), wine_dbgstr_rect(&monitor.rc_work));
+ 
+     device_manager->add_monitor(&monitor, param);
+ }
+@@ -258,6 +358,14 @@ static void wayland_add_device_modes(const struct gdi_device_manager *device_man
+     {
+         DEVMODEW mode = {.dmSize = sizeof(mode)};
+         populate_devmode(output_mode, &mode);
++        /* win32u's add_modes uses *modes as the physical/current mode when a
++         * display reports only a single mode; preserve its desktop position so
++         * secondary monitors don't collapse to (0,0) with an empty rcWork. */
++        if (output_info->output->modes_count == 1)
++        {
++            mode.dmFields |= DM_POSITION;
++            mode.dmPosition = current.dmPosition;
++        }
+         modes[modes_count++] = mode;
+     }
+ 
