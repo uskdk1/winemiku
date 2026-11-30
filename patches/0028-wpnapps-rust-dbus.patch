@@ -8,7 +8,7 @@ index 8181057..c1a5424 100644
  IMPORTS   = combase advapi32 user32
 -UNIX_CFLAGS = $(DBUS_CFLAGS)
 -UNIX_LIBS = $(DBUS_LIBS) $(PTHREAD_LIBS)
-+UNIX_LIBS = $(WINEMIKU_RUST_LIBDIR)/libwpnapps_rs.a $(PTHREAD_LIBS) -ldl -lm
++UNIX_LIBS = -lwpnapps_rs $(PTHREAD_LIBS) -ldl -lm
  
  SOURCES = \
  	classes.idl \

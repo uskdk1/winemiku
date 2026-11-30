@@ -81,7 +81,7 @@ wm-build() {
             # Wine Makefile 은 UNIX_LIBS 의 .a 변경을 .so 의존성으로 추적하지 않으므로 재링크 강제
             rm -f "$tree/$top/$d/${base}.so"
         fi
-        make -C "$tree" -j"$(nproc)" WINEMIKU_RUST_LIBDIR="$WINEMIKU_RUST_LIBDIR" "$top/$d/all" || return 1
+        make -C "$tree" -j"$(nproc)" LDFLAGS="-L$WINEMIKU_RUST_LIBDIR" "$top/$d/all" || return 1
         local mod="$d"; [[ "$mod" == *.* ]] || mod="$mod.$ext"
         local so="${mod%.*}.so" arch f copied=0
         for arch in x86_64-windows i386-windows; do

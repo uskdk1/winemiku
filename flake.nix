@@ -109,7 +109,8 @@
         patches = wiku.lib.patchesIn ./patches;
         dxvkPatches = wiku.lib.patchesIn ./patches/dxvk;
       } // lib.optionalAttrs (lib.functionArgs wiku.lib.mkWine ? moduleAttrs) {
-        moduleAttrs = _: {
+        moduleAttrs = o: {
+          buildInputs = (o.buildInputs or [ ]) ++ [ winemiku-rust-libs ];
           WINEMIKU_RUST_LIBDIR = "${winemiku-rust-libs}/lib";
         };
       });
