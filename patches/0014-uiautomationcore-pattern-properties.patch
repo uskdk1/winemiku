@@ -1,0 +1,169 @@
+diff --git a/dlls/uiautomationcore/uia_client.c b/dlls/uiautomationcore/uia_client.c
+index 6027e23..7449b39 100644
+--- a/dlls/uiautomationcore/uia_client.c
++++ b/dlls/uiautomationcore/uia_client.c
+@@ -1703,6 +1703,28 @@ static HRESULT uia_provider_get_pattern_prop_val(struct uia_provider *prov,
+         break;
+     }
+ 
++    case UIA_ValueValuePropertyId:
++    {
++        BSTR val = NULL;
++
++        hr = IValueProvider_get_Value((IValueProvider *)pattern_prov, &val);
++        if (SUCCEEDED(hr))
++        {
++            BSTR bstr = val ? val : SysAllocString(L"");
++            if (bstr)
++            {
++                V_VT(ret_val) = VT_BSTR;
++                V_BSTR(ret_val) = bstr;
++            }
++        }
++        break;
++    }
++
++    case UIA_IsValuePatternAvailablePropertyId:
++    case UIA_IsTextPatternAvailablePropertyId:
++        variant_init_bool(ret_val, TRUE);
++        break;
++
+     case UIA_LegacyIAccessibleChildIdPropertyId:
+     {
+         int val;
+@@ -1723,6 +1745,45 @@ static HRESULT uia_provider_get_pattern_prop_val(struct uia_provider *prov,
+         break;
+     }
+ 
++    case UIA_LegacyIAccessibleNamePropertyId:
++    {
++        BSTR val = NULL;
++
++        hr = ILegacyIAccessibleProvider_get_Name((ILegacyIAccessibleProvider *)pattern_prov, &val);
++        if (SUCCEEDED(hr) && val)
++        {
++            V_VT(ret_val) = VT_BSTR;
++            V_BSTR(ret_val) = val;
++        }
++        break;
++    }
++
++    case UIA_LegacyIAccessibleValuePropertyId:
++    {
++        BSTR val = NULL;
++
++        hr = ILegacyIAccessibleProvider_get_Value((ILegacyIAccessibleProvider *)pattern_prov, &val);
++        if (SUCCEEDED(hr) && val)
++        {
++            V_VT(ret_val) = VT_BSTR;
++            V_BSTR(ret_val) = val;
++        }
++        break;
++    }
++
++    case UIA_LegacyIAccessibleDescriptionPropertyId:
++    {
++        BSTR val = NULL;
++
++        hr = ILegacyIAccessibleProvider_get_Description((ILegacyIAccessibleProvider *)pattern_prov, &val);
++        if (SUCCEEDED(hr) && val)
++        {
++            V_VT(ret_val) = VT_BSTR;
++            V_BSTR(ret_val) = val;
++        }
++        break;
++    }
++
+     default:
+         break;
+     }
+diff --git a/dlls/uiautomationcore/uia_com_client.c b/dlls/uiautomationcore/uia_com_client.c
+index 43b16db..5bc8eb7 100644
+--- a/dlls/uiautomationcore/uia_com_client.c
++++ b/dlls/uiautomationcore/uia_com_client.c
+@@ -1941,11 +1941,13 @@ static HRESULT WINAPI uia_element_BuildUpdatedCache(IUIAutomationElement9 *iface
+     return S_OK;
+ }
+ 
++static HRESULT WINAPI uia_element_GetCurrentPropertyValueEx(IUIAutomationElement9 *iface, PROPERTYID prop_id,
++        BOOL ignore_default, VARIANT *ret_val);
++
+ static HRESULT WINAPI uia_element_GetCurrentPropertyValue(IUIAutomationElement9 *iface, PROPERTYID prop_id,
+         VARIANT *ret_val)
+ {
+-    FIXME("%p: stub\n", iface);
+-    return E_NOTIMPL;
++    return uia_element_GetCurrentPropertyValueEx(iface, prop_id, FALSE, ret_val);
+ }
+ 
+ static HRESULT create_uia_element(IUIAutomationElement **iface, BOOL from_cui8, HUIANODE node);
+diff --git a/dlls/uiautomationcore/uia_ids.c b/dlls/uiautomationcore/uia_ids.c
+index 434494a..b0d577c 100644
+--- a/dlls/uiautomationcore/uia_ids.c
++++ b/dlls/uiautomationcore/uia_ids.c
+@@ -69,7 +69,9 @@ static const struct uia_prop_info default_uia_properties[] = {
+     { &ClassName_Property_GUID,                          UIA_ClassNamePropertyId,
+       PROP_TYPE_ELEM_PROP,                               UIAutomationType_String, },
+     { &Transform2_ZoomMinimum_Property_GUID,             UIA_Transform2ZoomMinimumPropertyId, },
+-    { &LegacyIAccessible_Description_Property_GUID,      UIA_LegacyIAccessibleDescriptionPropertyId, },
++    { &LegacyIAccessible_Description_Property_GUID,      UIA_LegacyIAccessibleDescriptionPropertyId,
++      PROP_TYPE_PATTERN_PROP,                            UIAutomationType_String,
++      UIA_LegacyIAccessiblePatternId, },
+     { &Transform2_ZoomLevel_Property_GUID,               UIA_Transform2ZoomLevelPropertyId, },
+     { &Name_Property_GUID,                               UIA_NamePropertyId,
+       PROP_TYPE_ELEM_PROP,                               UIAutomationType_String, },
+@@ -119,7 +121,9 @@ static const struct uia_prop_info default_uia_properties[] = {
+       PROP_TYPE_ELEM_PROP,                               UIAutomationType_Int, },
+     { &SizeOfSet_Property_GUID,                          UIA_SizeOfSetPropertyId,
+       PROP_TYPE_ELEM_PROP,                               UIAutomationType_Int, },
+-    { &LegacyIAccessible_Name_Property_GUID,             UIA_LegacyIAccessibleNamePropertyId, },
++    { &LegacyIAccessible_Name_Property_GUID,             UIA_LegacyIAccessibleNamePropertyId,
++      PROP_TYPE_PATTERN_PROP,                            UIAutomationType_String,
++      UIA_LegacyIAccessiblePatternId, },
+     { &Window_CanMaximize_Property_GUID,                 UIA_WindowCanMaximizePropertyId, },
+     { &Scroll_HorizontallyScrollable_Property_GUID,      UIA_ScrollHorizontallyScrollablePropertyId, },
+     { &ExpandCollapse_ExpandCollapseState_Property_GUID, UIA_ExpandCollapseExpandCollapseStatePropertyId, },
+@@ -164,7 +168,9 @@ static const struct uia_prop_info default_uia_properties[] = {
+     { &Annotation_Author_Property_GUID,                  UIA_AnnotationAuthorPropertyId, },
+     { &Orientation_Property_GUID,                        UIA_OrientationPropertyId,
+       PROP_TYPE_ELEM_PROP,                               UIAutomationType_Int, },
+-    { &Value_Value_Property_GUID,                        UIA_ValueValuePropertyId, },
++    { &Value_Value_Property_GUID,                        UIA_ValueValuePropertyId,
++      PROP_TYPE_PATTERN_PROP,                            UIAutomationType_String,
++      UIA_ValuePatternId, },
+     { &VisualEffects_Property_GUID,                      UIA_VisualEffectsPropertyId,
+       PROP_TYPE_ELEM_PROP,                               UIAutomationType_Int, },
+     { &Selection2_FirstSelectedItem_Property_GUID,       UIA_Selection2FirstSelectedItemPropertyId, },
+@@ -218,7 +224,9 @@ static const struct uia_prop_info default_uia_properties[] = {
+     { &IsObjectModelPatternAvailable_Property_GUID,      UIA_IsObjectModelPatternAvailablePropertyId, },
+     { &IsDialog_Property_GUID,                           UIA_IsDialogPropertyId,
+       PROP_TYPE_ELEM_PROP,                               UIAutomationType_Bool, },
+-    { &IsTextPatternAvailable_Property_GUID,             UIA_IsTextPatternAvailablePropertyId, },
++    { &IsTextPatternAvailable_Property_GUID,             UIA_IsTextPatternAvailablePropertyId,
++      PROP_TYPE_PATTERN_PROP,                            UIAutomationType_Bool,
++      UIA_TextPatternId, },
+     { &LegacyIAccessible_Role_Property_GUID,             UIA_LegacyIAccessibleRolePropertyId,
+       PROP_TYPE_PATTERN_PROP,                            UIAutomationType_Int,
+       UIA_LegacyIAccessiblePatternId, },
+@@ -230,7 +238,9 @@ static const struct uia_prop_info default_uia_properties[] = {
+     { &Window_WindowInteractionState_Property_GUID,      UIA_WindowWindowInteractionStatePropertyId, },
+     { &Selection_CanSelectMultiple_Property_GUID,        UIA_SelectionCanSelectMultiplePropertyId, },
+     { &Transform_CanResize_Property_GUID,                UIA_TransformCanResizePropertyId, },
+-    { &IsValuePatternAvailable_Property_GUID,            UIA_IsValuePatternAvailablePropertyId, },
++    { &IsValuePatternAvailable_Property_GUID,            UIA_IsValuePatternAvailablePropertyId,
++      PROP_TYPE_PATTERN_PROP,                            UIAutomationType_Bool,
++      UIA_ValuePatternId, },
+     { &IsItemContainerPatternAvailable_Property_GUID,    UIA_IsItemContainerPatternAvailablePropertyId, },
+     { &IsContentElement_Property_GUID,                   UIA_IsContentElementPropertyId,
+       PROP_TYPE_ELEM_PROP,                               UIAutomationType_Bool, },
+@@ -241,7 +251,9 @@ static const struct uia_prop_info default_uia_properties[] = {
+     { &RangeValue_Minimum_Property_GUID,                 UIA_RangeValueMinimumPropertyId, },
+     { &BoundingRectangle_Property_GUID,                  UIA_BoundingRectanglePropertyId,
+       PROP_TYPE_SPECIAL,                                 UIAutomationType_Rect, },
+-    { &LegacyIAccessible_Value_Property_GUID,            UIA_LegacyIAccessibleValuePropertyId, },
++    { &LegacyIAccessible_Value_Property_GUID,            UIA_LegacyIAccessibleValuePropertyId,
++      PROP_TYPE_PATTERN_PROP,                            UIAutomationType_String,
++      UIA_LegacyIAccessiblePatternId, },
+     { &IsDragPatternAvailable_Property_GUID,             UIA_IsDragPatternAvailablePropertyId, },
+     { &DescribedBy_Property_GUID,                        UIA_DescribedByPropertyId,
+       PROP_TYPE_ELEM_PROP,                               UIAutomationType_ElementArray, },

@@ -21,6 +21,7 @@
 | [0011](#0011-win32u-window-from-point-iconic-client) | win32u (`window.c`) | `WindowFromPoint` 데스크톱 폴백 NULL 반환, 최소화(`WS_MINIMIZE`) 창 client rect 비움 |
 | [0012](#0012-win32u-vulkan-empty-surface-present) | win32u (`vulkan.c`) | 빈/최소화 창 Vulkan acquire·present 조기 `OUT_OF_DATE` 반환 및 present fence 시그널 |
 | [0013](#0013-winewayland-overlay-and-minimized-unmap) | winewayland.drv (`wayland_surface.c`, `window.c`, `waylanddrv.h`) | 독립 알림 팝업 `wlr-layer-shell` 오버레이, 최소화 창 미매핑 유지, subsurface 분리 전 버퍼 해제 |
+| [0014](#0014-uiautomationcore-pattern-properties) | uiautomationcore (`uia_client.c`, `uia_com_client.c`, `uia_ids.c`) | `ValuePattern`·`LegacyIAccessible` 문자열 프로퍼티 및 `GetCurrentPropertyValue` 지원 |
 | [dxvk 0001](#dxvk-0001-d3d11-auto-generate-mips) | DXVK d3d11 | 큰 이미지를 작게 그릴 때 숨은 mipmap |
 
 ---
@@ -182,6 +183,23 @@ Windows의 UAC는 일반 실행 토큰에서 Administrators를 deny-only로 바�
 - `wayland_client_surface_attach`에서 `wl_subsurface` 파괴 전 `wl_surface_attach(NULL)` + `commit`으로 마지막 Vulkan/GL 버퍼 해제를 보장한다.
 
 **확인**: `WINEDEBUG=+waylanddrv`에서 `using overlay layer`, `skipping map for minimized window` 로그로 확인.
+
+---
+
+## 0014 uiautomationcore-pattern-properties
+
+**문제**: Qt6(카카오톡 등) UI Automation 프로바이더의 `Edit`/`TextArea` 컨트롤에서 `UIA_ValueValuePropertyId` 등 패턴 기반 문자열 프로퍼티를 읽을 수 없다.
+
+**원인**
+- `uia_ids.c`에 `UIA_ValueValuePropertyId`, `UIA_IsValuePatternAvailablePropertyId`, `UIA_IsTextPatternAvailablePropertyId`, `UIA_LegacyIAccessible{Name,Value,Description}PropertyId`의 패턴 메타데이터(`PROP_TYPE_PATTERN_PROP`, 타입, 패턴 ID)가 비어 있었다.
+- `uia_client.c`의 `uia_provider_get_pattern_prop_val()`에 `IValueProvider_get_Value` 및 `ILegacyIAccessibleProvider` 문자열 조회 케이스가 빠져 있었고, `uia_com_client.c`의 `GetCurrentPropertyValue`가 `E_NOTIMPL` 스텁이었다.
+
+**수정** (`dlls/uiautomationcore/{uia_ids.c, uia_client.c, uia_com_client.c}`)
+- `uia_ids.c`: 위 6개 프로퍼티에 `PROP_TYPE_PATTERN_PROP`, 반환 타입, 패턴 ID를 등록한다.
+- `uia_client.c`: `uia_provider_get_pattern_prop_val()`에 `IValueProvider_get_Value`, 패턴 가용성(`TRUE`), `ILegacyIAccessibleProvider_get_{Name,Value,Description}` 조회를 추가한다.
+- `uia_com_client.c`: `uia_element_GetCurrentPropertyValue()`를 `uia_element_GetCurrentPropertyValueEx(..., FALSE, ...)`로 위임한다.
+
+**확인**: `WINEDEBUG=+uiautomation` 및 `IUIAutomationElement::GetCurrentPropertyValue(UIA_ValueValuePropertyId, ...)`로 Qt6 `TextArea` 본문 텍스트 조회 확인.
 
 ---
 
