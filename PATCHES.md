@@ -18,6 +18,9 @@
 | [0008](#0008-winewayland-surface) | winewayland.drv (`wayland_surface.c`) | layer-shell 트레이 메뉴/캐처, subsurface 재부착·커서 상속, 미매핑 커밋 방지, geometry/size-limits |
 | [0009](#0009-winewayland-pointer) | winewayland.drv (`wayland_pointer.c`) | 전체 화면 `ClipCursor` 완화, 컴포지터 그랩 버튼 해제, 트레이 메뉴 캐처 포인터 처리 |
 | [0010](#0010-winewayland-window) | winewayland.drv (`window.c`, `waylanddrv.h`) | `winewayland-rs` 창 정책·configure 상태 머신 어댑터, 그랩 헬퍼, 빈 창·팝업 owner 처리 |
+| [0011](#0011-win32u-window-from-point-iconic-client) | win32u (`window.c`) | `WindowFromPoint` 데스크톱 폴백 NULL 반환, 최소화(`WS_MINIMIZE`) 창 client rect 비움 |
+| [0012](#0012-win32u-vulkan-empty-surface-present) | win32u (`vulkan.c`) | 빈/최소화 창 Vulkan acquire·present 조기 `OUT_OF_DATE` 반환 및 present fence 시그널 |
+| [0013](#0013-winewayland-overlay-and-minimized-unmap) | winewayland.drv (`wayland_surface.c`, `window.c`, `waylanddrv.h`) | 독립 알림 팝업 `wlr-layer-shell` 오버레이, 최소화 창 미매핑 유지, subsurface 분리 전 버퍼 해제 |
 | [dxvk 0001](#dxvk-0001-d3d11-auto-generate-mips) | DXVK d3d11 | 큰 이미지를 작게 그릴 때 숨은 mipmap |
 
 ---
@@ -128,6 +131,57 @@ Windows의 UAC는 일반 실행 토큰에서 Administrators를 deny-only로 바�
 - `managed`/`resizeable`/모니터 클램핑과 `wayland_configure_window` 상태 머신을 `winewayland-rs`로 위임한다 (`WinState`는 `wayland_win_data`가 소유).
 - `SC_MOVE`/`SC_SIZE`/앱 드래그 이동을 `wayland_start_compositor_grab()` 헬퍼로 통합한다.
 - 0×0 빈 창 매핑 방지, owner 없는 팝업의 활성/근접 toplevel 부착, 트레이 메뉴 클릭 직후 layer-shell 전환을 수행한다.
+
+---
+
+## 0011 win32u-window-from-point-iconic-client
+
+**문제**
+- 카카오톡 "전체화면에서 알림받기"를 끈 상태에서 화면 전체를 덮는 창이 없는데도 알림 팝업·알림음이 울리지 않는다.
+- 트레이로 숨긴 창에 `SW_SHOWMINNOACTIVE`가 호출될 때 최소화(`WS_MINIMIZE`) 상태인데도 non-empty client rect가 남아 DXVK가 숨은 창에 계속 present를 시도한다.
+
+**원인**
+- `NtUserWindowFromPoint`가 빈 데스크톱 좌표에서 `NULL` 대신 데스크톱 HWND를 반환해, 앱이 화면 네 모서리를 검사할 때 데스크톱 창을 전체화면 창으로 오판한다(MSDN 명세상 창이 없으면 `NULL`).
+- Windows에서는 최소화(`WS_MINIMIZE`) 창의 `GetClientRect`가 빈 `0×0` 사각형이지만, Wine `calc_ncsize`는 `WM_NCCALCSIZE` 결과를 그대로 유지한다.
+
+**수정** (`dlls/win32u/window.c`)
+- `NtUserWindowFromPoint`: `window_from_point()`가 데스크톱 창으로 폴백하면 `0`(`NULL`)을 반환한다.
+- `calc_ncsize`: `is_iconic(winpos->hwnd)`이면 `new_rects->client`를 `{left, top, left, top}`(`0×0`)으로 설정한다.
+
+---
+
+## 0012 win32u-vulkan-empty-surface-present
+
+**문제**: 최소화(`0×0`)·숨김 상태 창에서 DXVK(`VK_KHR_swapchain_maintenance1`)가 스왑체인 acquire/present를 시도할 때 present fence가 시그널되지 않아, 이후 트레이에서 창을 다시 열면 렌더 스레드가 `vkWaitForFences`에서 영원히 멈춘다.
+
+**원인**: `win32u_vkAcquireNextImage(2)KHR` / `win32u_vkQueuePresentKHR`가 빈 창에 호스트 present를 보내거나, 조기 `VK_ERROR_OUT_OF_DATE_KHR` 반환 시 `VkSwapchainPresentFenceInfoKHR`의 fence를 시그널하지 않고 `VK_NULL_HANDLE`로 submit하면 DXVK가 스왑체인 재생성 시 그 fence를 무한 대기한다.
+
+**수정** (`dlls/win32u/vulkan.c`)
+- `win32u_vkAcquireNextImage2KHR` / `win32u_vkAcquireNextImageKHR`: 창 client rect가 없거나 비어 있으면 `VK_ERROR_OUT_OF_DATE_KHR`를 반환한다.
+- `win32u_vkQueuePresentKHR`: 단일 스왑체인 대상 창의 client rect가 비어 있으면 호스트 present를 생략하되, wait semaphore 소비와 함께 `VkSwapchainPresentFenceInfoKHR` fence를 `vkQueueSubmit`으로 시그널하고 `VK_ERROR_OUT_OF_DATE_KHR`를 반환한다.
+
+**확인**: `WINEDEBUG=+vulkan`에서 `skipping present to empty window ..., signaling fence 0x...` 로그로 확인.
+
+---
+
+## 0013 winewayland-overlay-and-minimized-unmap
+
+**문제**
+- 카카오톡 알림 팝업이 타일링 컴포지터(niri)에 일반 창으로 타일링되거나 키보드 포커스를 뺏고, 여러 알림이 겹칠 때 이전 알림에 subsurface로 잘못 붙어 멈춘다.
+- 트레이로 숨긴 메인 창에 알림이 오며 `SW_SHOWMINNOACTIVE`가 호출될 때 niri에 빈 창이 다시 튀어나오거나, GDI flush가 무한 반복되고 숨김 시 Vulkan subsurface 버퍼가 해제되지 않아 fence가 안 풀린다.
+
+**원인**
+- owner 없는 최상위 도구 팝업(`WS_EX_TOPMOST | WS_EX_TOOLWINDOW`)이 일반 `xdg_toplevel`로 매핑되거나 unmanaged 팝업에 재부착됐다.
+- 숨은 창에 `WS_VISIBLE | WS_MINIMIZE`가 설정될 때 역할 없는 상태를 유지하지 않고 toplevel을 다시 만들었고, 역할 없는 surface의 GDI flush에서 `committed = FALSE`를 돌려 dirty 영역이 비워지지 않았다.
+- `wayland_client_surface_attach(client, NULL, NULL)`이 `wl_surface_attach(NULL)` + `commit` 없이 `wl_subsurface_destroy`를 호출해 컴포지터가 `wl_buffer.release`를 보내지 않았다.
+
+**수정** (`dlls/winewayland.drv/{wayland_surface.c, window.c, waylanddrv.h}`, `rust/crates/winewayland-rs/src/{policy.rs, geom.rs}`)
+- `winewayland-rs`에 `can_attach_popup_to_toplevel`, `is_standalone_overlay_popup`, `should_skip_minimized_map`, `compute_overlay_layer_layout` 정책·배치 함수를 추가하고 `window.c`에 연결한다.
+- `wayland_surface.c`에 포커스를 뺏지 않고 지정 모니터 위치에 배치하는 `wlr-layer-shell` 오버레이 역할(`wayland_surface_make_overlay_layer`)을 추가한다.
+- 의도적으로 미매핑된 창(`!has_role_obj`)의 `set_window_surface_contents`는 최신 버퍼만 보관하고 `committed = TRUE`를 반환해 flush 스핀을 막는다.
+- `wayland_client_surface_attach`에서 `wl_subsurface` 파괴 전 `wl_surface_attach(NULL)` + `commit`으로 마지막 Vulkan/GL 버퍼 해제를 보장한다.
+
+**확인**: `WINEDEBUG=+waylanddrv`에서 `using overlay layer`, `skipping map for minimized window` 로그로 확인.
 
 ---
 

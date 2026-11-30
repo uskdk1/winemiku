@@ -6,7 +6,7 @@
 | 크레이트 | Wine 모듈 | 관련 패치 | 한 줄 |
 |---|---|---|---|
 | [wpnapps-rs](#wpnapps-rs) | `dlls/wpnapps` (`wpnapps.so`) | 0005 | `org.freedesktop.Notifications`(D-Bus) 클라이언트를 `zbus`로 이식 (`libdbus` 제거) |
-| [winewayland-rs](#winewayland-rs) | `dlls/winewayland.drv` (`winewayland.so`) | 0007, 0010 | SNI 트레이(`zbus`) + 창 정책 + 크기·전체화면 상태 머신 이식 |
+| [winewayland-rs](#winewayland-rs) | `dlls/winewayland.drv` (`winewayland.so`) | 0007, 0010, 0013 | SNI 트레이(`zbus`) + 창·오버레이·최소화 정책 + 크기·전체화면 상태 머신 이식 |
 
 ---
 
@@ -47,6 +47,9 @@
      - `wayland_configure_window()`의 전체화면 진입/이탈, 최대화 판정·refit, `SC_RESTORE` 우회, 모니터 내 클램핑, 크기 불변 즉시 ack/commit 판단을 `WinState` 상태 머신으로 통합 (`window.c`에서 268줄 축소).
      - `WinState`는 `wayland_win_data`가 소유하고 `win_data_mutex` 아래에서만 접근, `SetRawWindowPos`는 명령 배치 마지막의 배리어 명령으로 분리.
      - **검증**: `wm-rust-test` 6개 핵심 회귀 시나리오 통과 (`scenario_1`~`scenario_6`), `./prefix` LINE 그림자 실행 0 mismatch 확인 후 전환.
+  4. **오버레이 팝업·최소화 매핑 정책 (`geom.rs`, `policy.rs`, `patches/0013-winewayland-overlay-and-minimized-unmap.patch`)**:
+     - `can_attach_popup_to_toplevel`(unmanaged 팝업 재부착 방지), `is_standalone_overlay_popup`(독립 알림 팝업 판정), `should_skip_minimized_map`(최소화 미매핑 유지), `compute_overlay_layer_layout`(모니터별 `wlr-layer-shell` 앵커·마진 계산) 추가.
+     - **검증**: `wm-rust-test` 전체 28개 단위 테스트 통과, 카카오톡 알림 팝업 배치·중첩 및 트레이 숨김/복귀 확인.
 - **다음 개선·검토 메모**
   - `compositor_fullscreen`이 앱의 일시적 크기 변경으로 조기 해제되는 현상(`window.c` 기존 동작)과 `wayland_learn_work_area()`의 `rcWork` 바 위치 추측 한계는 별도 커밋으로 개선 예정.
   - 배포(CI/Cachix) 연결 시 `wiku/lib/mkWine.nix`에 `moduleAttrs ? (_: { })` 옵션 추가 필요.

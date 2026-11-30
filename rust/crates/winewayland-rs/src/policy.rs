@@ -4,11 +4,16 @@
 //! C의 `is_window_managed` 및 `data->resizeable` 계산과 1:1 동일 동작을 유지하며,
 //! 그림자 실행(shadow mode)으로 불일치 여부를 먼저 검증한다.
 
+use crate::geom::RawRect;
 use wine_ffi::ffi_guard;
+
+/// 비관리 팝업이 인접 toplevel에 붙을 수 있는 최대 여유 거리 (px).
+pub const POPUP_OWNER_SLACK: i32 = 16;
 
 // Win32 GWL_STYLE 상수 (Windows ABI 고정값)
 pub const WS_POPUP: u32 = 0x8000_0000;
 pub const WS_CHILD: u32 = 0x4000_0000;
+pub const WS_MINIMIZE: u32 = 0x2000_0000;
 pub const WS_VISIBLE: u32 = 0x1000_0000;
 pub const WS_MAXIMIZE: u32 = 0x0100_0000;
 pub const WS_CAPTION: u32 = 0x00C0_0000;
@@ -19,6 +24,7 @@ pub const WS_MAXIMIZEBOX: u32 = 0x0001_0000;
 // Win32 GWL_EXSTYLE 상수
 pub const WS_EX_TOPMOST: u32 = 0x0000_0008;
 pub const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
+pub const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
 pub const WS_EX_APPWINDOW: u32 = 0x0004_0000;
 pub const WS_EX_LAYERED: u32 = 0x0008_0000;
 pub const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
@@ -121,6 +127,37 @@ pub fn decide_window_resizeable(style: u32) -> bool {
     (style & (WS_THICKFRAME | WS_MAXIMIZE | WS_MAXIMIZEBOX)) != 0
 }
 
+/// 비관리 팝업을 후보 toplevel의 subsurface로 부착해도 되는지 판정한다.
+///
+/// 임시 비관리 팝업(`!owner_managed`, 예: 알림 토스트)이 폴백 toplevel로 떠 있는 경우,
+/// 그 위에 겹쳐 뜬 다른 알림창을 subsurface로 붙이면 앞 알림이 닫힐 때 뒤 알림이 고아가 되어
+/// DXVK 스왑체인 `Present()`에서 멈춘다. 따라서 반드시 관리 창(`owner_managed`)만
+/// `popup_owner` 후보로 허용한다.
+pub fn can_attach_popup_to_toplevel(
+    owner_managed: bool,
+    owner_is_toplevel: bool,
+    owner_rect: RawRect,
+    popup_rect: RawRect,
+) -> bool {
+    if !owner_managed || !owner_is_toplevel {
+        return false;
+    }
+    if owner_rect.left >= owner_rect.right || owner_rect.top >= owner_rect.bottom {
+        return false;
+    }
+    let near_left = popup_rect.left.saturating_sub(POPUP_OWNER_SLACK);
+    let near_top = popup_rect.top.saturating_sub(POPUP_OWNER_SLACK);
+    let near_right = popup_rect.right.saturating_add(POPUP_OWNER_SLACK);
+    let near_bottom = popup_rect.bottom.saturating_add(POPUP_OWNER_SLACK);
+    if near_left >= near_right || near_top >= near_bottom {
+        return false;
+    }
+    owner_rect.left < near_right
+        && owner_rect.right > near_left
+        && owner_rect.top < near_bottom
+        && owner_rect.bottom > near_top
+}
+
 #[no_mangle]
 pub extern "C" fn winewayland_policy_is_managed(input: ManagedInput) -> i32 {
     ffi_guard("winewayland_policy_is_managed", 0, || {
@@ -132,6 +169,83 @@ pub extern "C" fn winewayland_policy_is_managed(input: ManagedInput) -> i32 {
 pub extern "C" fn winewayland_policy_is_resizeable(style: u32) -> i32 {
     ffi_guard("winewayland_policy_is_resizeable", 0, || {
         if decide_window_resizeable(style) { 1 } else { 0 }
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn winewayland_policy_can_attach_popup(
+    owner_managed: i32,
+    owner_is_toplevel: i32,
+    owner_rect: RawRect,
+    popup_rect: RawRect,
+) -> i32 {
+    ffi_guard("winewayland_policy_can_attach_popup", 0, || {
+        if can_attach_popup_to_toplevel(
+            owner_managed != 0,
+            owner_is_toplevel != 0,
+            owner_rect,
+            popup_rect,
+        ) {
+            1
+        } else {
+            0
+        }
+    })
+}
+
+/// owner 없는 독립 최상위 팝업(예: 카카오톡 알림 토스트)을 `wlr-layer-shell`
+/// 오버레이로 배치할지 판정한다.
+///
+/// 일반 `xdg_toplevel`로 띄우면 타일링 컴포지터(niri 등)가 임의 위치에 배치하고
+/// 키보드 포커스를 빼앗는다. `WS_EX_TOPMOST` + (`WS_EX_TOOLWINDOW` 또는 `WS_EX_NOACTIVATE`)
+/// 조합의 비관리·무소유자 팝업을 오버레이 레이어로 분류해 앱이 요청한 모니터 모서리에 띄운다.
+pub fn is_standalone_overlay_popup(
+    managed: bool,
+    has_owner_surface: bool,
+    style: u32,
+    ex_style: u32,
+) -> bool {
+    !managed
+        && !has_owner_surface
+        && (style & (WS_POPUP | WS_CHILD)) == WS_POPUP
+        && (ex_style & WS_EX_TRANSPARENT) == 0
+        && (ex_style & WS_EX_TOPMOST) != 0
+        && (ex_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) != 0
+}
+
+#[no_mangle]
+pub extern "C" fn winewayland_policy_is_overlay_popup(
+    managed: i32,
+    has_owner_surface: i32,
+    style: u32,
+    ex_style: u32,
+) -> i32 {
+    ffi_guard("winewayland_policy_is_overlay_popup", 0, || {
+        if is_standalone_overlay_popup(managed != 0, has_owner_surface != 0, style, ex_style) {
+            1
+        } else {
+            0
+        }
+    })
+}
+
+/// 아직 화면에 매핑되지 않은 창(`!has_active_role`)이 `WS_MINIMIZE` 상태로 표시될 때
+/// (예: 트레이에 숨은 창에 `SW_SHOWMINNOACTIVE` 호출) Wayland toplevel 생성을 건너뛸지 판정한다.
+pub fn should_skip_minimized_map(style: u32, has_active_role: bool) -> bool {
+    (style & WS_MINIMIZE) != 0 && !has_active_role
+}
+
+#[no_mangle]
+pub extern "C" fn winewayland_policy_should_skip_minimized_map(
+    style: u32,
+    has_active_role: i32,
+) -> i32 {
+    ffi_guard("winewayland_policy_should_skip_minimized_map", 0, || {
+        if should_skip_minimized_map(style, has_active_role != 0) {
+            1
+        } else {
+            0
+        }
     })
 }
 
@@ -198,5 +312,110 @@ mod tests {
         assert!(decide_window_resizeable(WS_POPUP | WS_MAXIMIZEBOX));
         assert!(decide_window_resizeable(WS_POPUP | WS_MAXIMIZE));
         assert!(!decide_window_resizeable(WS_POPUP | WS_CAPTION));
+    }
+
+    #[test]
+    fn unmanaged_toast_toplevel_cannot_own_stacked_popup() {
+        // 카카오톡 알림 토스트(비관리 폴백 toplevel) 위에 겹쳐 뜬 두 번째 알림창은
+        // 앞 알림의 subsurface로 붙으면 안 된다.
+        let first_toast = RawRect {
+            left: 1600,
+            top: 924,
+            right: 1924,
+            bottom: 1081,
+        };
+        let second_toast = RawRect {
+            left: 1600,
+            top: 823,
+            right: 1924,
+            bottom: 933,
+        };
+        assert!(!can_attach_popup_to_toplevel(
+            false,
+            true,
+            first_toast,
+            second_toast
+        ));
+    }
+
+    #[test]
+    fn managed_toplevel_near_popup_can_own_popup() {
+        // 카카오톡 채팅창(관리 toplevel) 옆의 날짜 말풍선 팝업은 정상 부착 허용
+        let chat_win = RawRect {
+            left: 1208,
+            top: 238,
+            right: 1588,
+            bottom: 878,
+        };
+        let date_bubble = RawRect {
+            left: 1590,
+            top: 556,
+            right: 1646,
+            bottom: 579,
+        };
+        assert!(can_attach_popup_to_toplevel(
+            true,
+            true,
+            chat_win,
+            date_bubble
+        ));
+
+        let far_popup = RawRect {
+            left: 1650,
+            top: 556,
+            right: 1700,
+            bottom: 579,
+        };
+        assert!(!can_attach_popup_to_toplevel(
+            true,
+            true,
+            chat_win,
+            far_popup
+        ));
+    }
+
+    #[test]
+    fn kakaotalk_toast_is_standalone_overlay_popup() {
+        // 카카오톡 알림창: WS_POPUP | WS_VISIBLE, WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST
+        assert!(is_standalone_overlay_popup(
+            false,
+            false,
+            WS_POPUP | WS_VISIBLE,
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST
+        ));
+        // owner가 있으면 subsurface로 가므로 오버레이 아님
+        assert!(!is_standalone_overlay_popup(
+            false,
+            true,
+            WS_POPUP | WS_VISIBLE,
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST
+        ));
+        // 클릭 통과 오버레이는 제외
+        assert!(!is_standalone_overlay_popup(
+            false,
+            false,
+            WS_POPUP | WS_VISIBLE,
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_TOPMOST
+        ));
+        // 관리 창은 제외
+        assert!(!is_standalone_overlay_popup(
+            true,
+            false,
+            WS_POPUP | WS_VISIBLE,
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST
+        ));
+    }
+
+    #[test]
+    fn hidden_window_shown_minimized_skips_mapping() {
+        assert!(should_skip_minimized_map(
+            WS_POPUP | WS_VISIBLE | WS_MINIMIZE,
+            false
+        ));
+        assert!(!should_skip_minimized_map(
+            WS_POPUP | WS_VISIBLE | WS_MINIMIZE,
+            true
+        ));
+        assert!(!should_skip_minimized_map(WS_POPUP | WS_VISIBLE, false));
     }
 }

@@ -1,0 +1,28 @@
+diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
+index 101e33c..3b804d5 100644
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -2910,7 +2910,9 @@ HWND WINAPI NtUserWindowFromPoint( LONG x, LONG y )
+ {
+     POINT pt = { .x = x, .y = y };
+     INT hittest;
+-    return window_from_point( 0, pt, &hittest, TRUE );
++    HWND ret = window_from_point( 0, pt, &hittest, TRUE );
++    if (ret == get_desktop_window()) return 0;
++    return ret;
+ }
+ 
+ /*******************************************************************
+@@ -3896,7 +3898,11 @@ static UINT calc_ncsize( WINDOWPOS *winpos, const struct window_rects *old_rects
+ 
+         wvr_flags |= send_message( winpos->hwnd, WM_NCCALCSIZE, TRUE, (LPARAM)&params );
+ 
+-        new_rects->client = params.rgrc[0];
++        if (is_iconic( winpos->hwnd ))
++            SetRect( &new_rects->client, new_rects->window.left, new_rects->window.top,
++                     new_rects->window.left, new_rects->window.top );
++        else
++            new_rects->client = params.rgrc[0];
+ 
+         TRACE( "hwnd %p old win %s old client %s new win %s new client %s\n", winpos->hwnd,
+                wine_dbgstr_rect(&old_rects->window), wine_dbgstr_rect(&old_rects->client),

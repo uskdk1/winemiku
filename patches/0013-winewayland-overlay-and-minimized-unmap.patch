@@ -1,0 +1,366 @@
+diff --git a/dlls/winewayland.drv/wayland_surface.c b/dlls/winewayland.drv/wayland_surface.c
+index 5715c98..5e7b837 100644
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -34,6 +34,27 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(waylanddrv);
+ 
++struct wayland_rs_raw_rect
++{
++    int32_t left;
++    int32_t top;
++    int32_t right;
++    int32_t bottom;
++};
++
++struct wayland_rs_overlay_layout
++{
++    uint32_t anchor;
++    int32_t margin_top;
++    int32_t margin_right;
++    int32_t margin_bottom;
++    int32_t margin_left;
++};
++
++extern int32_t winewayland_geom_overlay_layer_layout(struct wayland_rs_raw_rect win_rect,
++                                                     struct wayland_rs_raw_rect output_rect,
++                                                     struct wayland_rs_overlay_layout *out_layout);
++
+ static struct wp_image_description_v1 *scrgb_desc;
+ static struct wp_image_description_v1 *bt2100_desc;
+ static BOOL color_manager_initialized;
+@@ -759,6 +780,7 @@ void wayland_surface_make_layer(struct wayland_surface *surface, POINT pos)
+     surface->role = WAYLAND_SURFACE_ROLE_LAYER;
+     surface->layer_surface = NULL;
+     surface->layer_pending = FALSE;
++    surface->layer_overlay = FALSE;
+     wl_list_init(&surface->catchers);
+ 
+     pthread_mutex_lock(&process_wayland.output_mutex);
+@@ -804,6 +826,80 @@ void wayland_surface_make_layer(struct wayland_surface *surface, POINT pos)
+     create_catcher(surface, wl_output, &output_rect, FALSE);
+ }
+ 
++/**********************************************************************
++ *          wayland_surface_make_overlay_layer
++ *
++ * Gives a standalone overlay layer-surface role (no click catcher, no
++ * keyboard focus steal) positioned at the window's requested monitor corner.
++ * Used for ownerless topmost popups such as notification toasts.
++ */
++void wayland_surface_make_overlay_layer(struct wayland_surface *surface, const RECT *win_rect)
++{
++    struct wayland_output *output;
++    struct wl_output *wl_output = NULL;
++    RECT output_rect = {0};
++    int cx = (win_rect->left + win_rect->right) / 2;
++    int cy = (win_rect->top + win_rect->bottom) / 2;
++
++    assert(!surface->role || surface->role == WAYLAND_SURFACE_ROLE_LAYER);
++    if (surface->role == WAYLAND_SURFACE_ROLE_LAYER && surface->layer_surface) return;
++
++    wayland_surface_clear_role(surface);
++    surface->role = WAYLAND_SURFACE_ROLE_LAYER;
++    surface->layer_surface = NULL;
++    surface->layer_pending = FALSE;
++    surface->layer_overlay = TRUE;
++    wl_list_init(&surface->catchers);
++
++    pthread_mutex_lock(&process_wayland.output_mutex);
++    wl_list_for_each(output, &process_wayland.output_list, link)
++    {
++        RECT rect;
++        BOOL inside;
++
++        SetRect(&rect, output->current.logical_x, output->current.logical_y,
++                output->current.logical_x + output->current.logical_w,
++                output->current.logical_y + output->current.logical_h);
++        inside = cx >= rect.left && cx < rect.right && cy >= rect.top && cy < rect.bottom;
++        if (!wl_output || inside)
++        {
++            wl_output = output->wl_output;
++            output_rect = rect;
++        }
++        if (inside) break;
++    }
++    pthread_mutex_unlock(&process_wayland.output_mutex);
++
++    wayland_surface_init_fractional_scale(surface, 1.0);
++
++    TRACE("surface=%p rect=%s output=%s\n", surface, wine_dbgstr_rect(win_rect),
++          wine_dbgstr_rect(&output_rect));
++
++    surface->layer_surface =
++        zwlr_layer_shell_v1_get_layer_surface(process_wayland.zwlr_layer_shell_v1,
++                                              surface->wl_surface, wl_output,
++                                              ZWLR_LAYER_SHELL_V1_LAYER_TOP,
++                                              "wine-overlay");
++    if (!surface->layer_surface)
++    {
++        wayland_surface_clear_role(surface);
++        ERR("Failed to assign overlay layer surface role to wayland surface\n");
++        return;
++    }
++    zwlr_layer_surface_v1_add_listener(surface->layer_surface, &layer_surface_listener,
++                                       surface->hwnd);
++    zwlr_layer_surface_v1_set_keyboard_interactivity(
++        surface->layer_surface, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
++    zwlr_layer_surface_v1_set_exclusive_zone(surface->layer_surface, 0);
++
++    surface->layer_output = output_rect;
++    surface->layer_width = surface->layer_height = 0;
++    surface->layer_anchor = 0;
++    surface->layer_margin_top = surface->layer_margin_right = 0;
++    surface->layer_margin_bottom = surface->layer_margin_left = 0;
++    surface->layer_committed = FALSE;
++}
++
+ /**********************************************************************
+  *          wayland_surface_catcher_enter
+  *
+@@ -1294,6 +1390,49 @@ static BOOL wayland_surface_reconfigure_layer(struct wayland_surface *surface, R
+ 
+     if (width <= 0 || height <= 0) return FALSE;
+ 
++    if (surface->layer_overlay)
++    {
++        struct wayland_rs_raw_rect wr = { rect.left, rect.top, rect.right, rect.bottom };
++        struct wayland_rs_raw_rect or = {
++            surface->layer_output.left, surface->layer_output.top,
++            surface->layer_output.right, surface->layer_output.bottom
++        };
++        struct wayland_rs_overlay_layout layout = {0};
++
++        winewayland_geom_overlay_layer_layout(wr, or, &layout);
++        if (width != surface->layer_width || height != surface->layer_height ||
++            layout.anchor != surface->layer_anchor ||
++            layout.margin_top != surface->layer_margin_top ||
++            layout.margin_right != surface->layer_margin_right ||
++            layout.margin_bottom != surface->layer_margin_bottom ||
++            layout.margin_left != surface->layer_margin_left ||
++            !surface->layer_committed)
++        {
++            TRACE("hwnd=%p overlay size=%dx%d anchor=%#x margin=(%d,%d,%d,%d)\n",
++                  surface->hwnd, width, height, layout.anchor,
++                  layout.margin_top, layout.margin_right,
++                  layout.margin_bottom, layout.margin_left);
++
++            zwlr_layer_surface_v1_set_size(surface->layer_surface, width, height);
++            zwlr_layer_surface_v1_set_anchor(surface->layer_surface, layout.anchor);
++            zwlr_layer_surface_v1_set_margin(surface->layer_surface,
++                                             layout.margin_top, layout.margin_right,
++                                             layout.margin_bottom, layout.margin_left);
++            surface->layer_width = width;
++            surface->layer_height = height;
++            surface->layer_anchor = layout.anchor;
++            surface->layer_margin_top = layout.margin_top;
++            surface->layer_margin_right = layout.margin_right;
++            surface->layer_margin_bottom = layout.margin_bottom;
++            surface->layer_margin_left = layout.margin_left;
++
++            wl_surface_commit(surface->wl_surface);
++            wl_display_flush(process_wayland.wl_display);
++            surface->layer_committed = TRUE;
++        }
++        return surface->current.serial != 0;
++    }
++
+     if (width != surface->layer_width || height != surface->layer_height ||
+         !surface->layer_committed)
+     {
+@@ -1872,6 +2011,11 @@ void wayland_client_surface_attach(struct wayland_client_surface *client, HWND t
+     {
+         if (client->wl_subsurface)
+         {
++            /* Unmap while the subsurface role is still alive so the compositor
++             * releases the last Vulkan/GL buffer; otherwise the WSI never gets
++             * wl_buffer.release and its present fences stay unsignaled. */
++            wl_surface_attach(client->wl_surface, NULL, 0, 0);
++            wl_surface_commit(client->wl_surface);
+             wl_subsurface_destroy(client->wl_subsurface);
+             client->wl_subsurface = NULL;
+         }
+diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
+index 61a2e3d..7d06a5d 100644
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -317,9 +317,12 @@ struct wayland_surface
+         {
+             struct zwlr_layer_surface_v1 *layer_surface;
+             BOOL layer_pending;    /* position unknown: waiting for the pointer to enter a catcher */
++            BOOL layer_overlay;    /* standalone overlay popup (no catcher, no focus steal) */
+             POINT layer_pos;       /* requested position, output-local logical coords */
+             RECT layer_output;     /* logical rect of the output */
+             int layer_width, layer_height;
++            uint32_t layer_anchor;
++            int layer_margin_top, layer_margin_right, layer_margin_bottom, layer_margin_left;
+             BOOL layer_committed;  /* initial commit done */
+             /* transparent surfaces below the menu, catching clicks outside of it */
+             struct wl_list catchers;
+@@ -364,6 +367,7 @@ struct wayland_surface *wayland_surface_create(HWND hwnd);
+ void wayland_surface_destroy(struct wayland_surface *surface);
+ void wayland_surface_make_toplevel(struct wayland_surface *surface);
+ void wayland_surface_make_layer(struct wayland_surface *surface, POINT pos);
++void wayland_surface_make_overlay_layer(struct wayland_surface *surface, const RECT *rect);
+ void wayland_surface_catcher_enter(HWND hwnd, struct wl_surface *wl_surface, double x, double y);
+ BOOL wayland_surface_is_catcher(struct wl_surface *wl_surface);
+ void wayland_surface_make_subsurface(struct wayland_surface *surface,
+diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
+index 241130e..60419ae 100644
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -57,6 +57,16 @@ struct wayland_rs_managed_input
+ 
+ extern int32_t winewayland_policy_is_managed(struct wayland_rs_managed_input input);
+ extern int32_t winewayland_policy_is_resizeable(uint32_t style);
++extern int32_t winewayland_policy_can_attach_popup(int32_t owner_managed,
++                                                   int32_t owner_is_toplevel,
++                                                   struct wayland_rs_rect owner_rect,
++                                                   struct wayland_rs_rect popup_rect);
++extern int32_t winewayland_policy_is_overlay_popup(int32_t managed,
++                                                   int32_t has_owner_surface,
++                                                   uint32_t style,
++                                                   uint32_t ex_style);
++extern int32_t winewayland_policy_should_skip_minimized_map(uint32_t style,
++                                                            int32_t has_active_role);
+ extern int32_t winewayland_geom_clamp_to_monitor(struct wayland_rs_rect rect,
+                                                  struct wayland_rs_rect monitor,
+                                                  struct wayland_rs_rect *out_rect);
+@@ -303,7 +313,7 @@ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *dat
+     struct wayland_surface *surface;
+     enum wayland_surface_role role;
+     POINT layer_pos = {0};
+-    BOOL visible;
++    BOOL visible, is_overlay_layer = FALSE, has_active_role;
+     DWORD style = NtUserGetWindowLongW(data->hwnd, GWL_STYLE);
+     DWORD exstyle = NtUserGetWindowLongW(data->hwnd, GWL_EXSTYLE);
+     struct wl_region *input_region;
+@@ -312,21 +322,47 @@ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *dat
+ 
+     visible = ((style & WS_VISIBLE) == WS_VISIBLE) &&
+                (!(exstyle & WS_EX_LAYERED) || data->layered_attribs_set);
++    has_active_role = data->wayland_surface &&
++        (wayland_surface_is_toplevel(data->wayland_surface) ||
++         (data->wayland_surface->role == WAYLAND_SURFACE_ROLE_SUBSURFACE &&
++          data->wayland_surface->wl_subsurface) ||
++         (data->wayland_surface->role == WAYLAND_SURFACE_ROLE_LAYER &&
++          (data->wayland_surface->layer_surface || data->wayland_surface->layer_pending)));
+ 
+     /* an empty window has nothing to show, and as a toplevel the compositor
+-     * would give it a size (Delphi's 0x0 TApplication window) */
+-    if (!visible || IsRectEmpty(&data->rects.window)) role = WAYLAND_SURFACE_ROLE_NONE;
++     * would give it a size (Delphi's 0x0 TApplication window); likewise, a
++     * hidden window shown already minimized (SW_SHOWMINNOACTIVE) must not map
++     * a toplevel on compositors that ignore xdg_toplevel_set_minimized */
++    if (!visible || IsRectEmpty(&data->rects.window))
++        role = WAYLAND_SURFACE_ROLE_NONE;
++    else if (winewayland_policy_should_skip_minimized_map(style, has_active_role ? 1 : 0))
++    {
++        TRACE("hwnd=%p skipping map for minimized window style=%#x\n", data->hwnd, style);
++        role = WAYLAND_SURFACE_ROLE_NONE;
++    }
+     /* the first popup shown right after a tray icon click (the tray menu) is
+      * placed where the tray was clicked, as a layer surface */
+     else if (data->wayland_surface && data->wayland_surface->role == WAYLAND_SURFACE_ROLE_LAYER &&
+              (data->wayland_surface->layer_surface || data->wayland_surface->layer_pending))
++    {
+         role = WAYLAND_SURFACE_ROLE_LAYER;
++        is_overlay_layer = data->wayland_surface->layer_overlay;
++    }
+     else if (!data->managed && process_wayland.zwlr_layer_shell_v1 &&
+              (style & (WS_POPUP | WS_CHILD)) == WS_POPUP &&
+              !(exstyle & WS_EX_TRANSPARENT) &&
+              wayland_systray_take_menu_pos(&layer_pos))
+         role = WAYLAND_SURFACE_ROLE_LAYER;
+     else if (owner_surface) role = WAYLAND_SURFACE_ROLE_SUBSURFACE;
++    /* ownerless topmost popups (e.g. KakaoTalk notification toasts) use a
++     * positioned layer-shell overlay so the compositor doesn't tile or focus them */
++    else if (process_wayland.zwlr_layer_shell_v1 &&
++             winewayland_policy_is_overlay_popup(data->managed ? 1 : 0, 0, style, exstyle))
++    {
++        TRACE("hwnd=%p using overlay layer style=%#x exstyle=%#x\n", data->hwnd, style, exstyle);
++        role = WAYLAND_SURFACE_ROLE_LAYER;
++        is_overlay_layer = TRUE;
++    }
+     /* Child/decoration windows (e.g. LINE's WS_POPUP | WS_CHILD shadows or
+      * click-through layered overlays) must never become standalone toplevels
+      * when their owner isn't mapped on screen. */
+@@ -372,7 +408,10 @@ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *dat
+         wayland_surface_make_subsurface(surface, owner_surface);
+         break;
+     case WAYLAND_SURFACE_ROLE_LAYER:
+-        wayland_surface_make_layer(surface, layer_pos);
++        if (is_overlay_layer)
++            wayland_surface_make_overlay_layer(surface, &data->rects.window);
++        else
++            wayland_surface_make_layer(surface, layer_pos);
+         break;
+     }
+ 
+@@ -473,6 +512,8 @@ static void wayland_win_data_update_wayland_state(struct wayland_win_data *data)
+         surface->processing.processed = TRUE;
+         break;
+     case WAYLAND_SURFACE_ROLE_LAYER:
++        if (surface->layer_overlay && surface->layer_surface)
++            wayland_surface_reconfigure(surface);
+         break;
+     }
+ 
+@@ -522,9 +563,6 @@ static BOOL has_owned_popups(HWND hwnd)
+     return ret;
+ }
+ 
+-/* how far a popup may be from the window it belongs to, see find_popup_owner */
+-#define POPUP_OWNER_SLACK 16
+-
+ /***********************************************************************
+  *		find_popup_owner
+  *
+@@ -537,13 +575,22 @@ static BOOL has_owned_popups(HWND hwnd)
+ static BOOL is_popup_near_toplevel(HWND toplevel, const RECT *rect)
+ {
+     struct wayland_win_data *data;
+-    RECT near = *rect, tmp;
++    struct wayland_rs_rect owner_rect, popup_rect;
+     BOOL ret;
+ 
+-    InflateRect(&near, POPUP_OWNER_SLACK, POPUP_OWNER_SLACK);
+     if (!(data = wayland_win_data_get(toplevel))) return FALSE;
+-    ret = data->wayland_surface && wayland_surface_is_toplevel(data->wayland_surface) &&
+-          intersect_rect(&tmp, &data->rects.window, &near);
++    owner_rect.left = data->rects.window.left;
++    owner_rect.top = data->rects.window.top;
++    owner_rect.right = data->rects.window.right;
++    owner_rect.bottom = data->rects.window.bottom;
++    popup_rect.left = rect->left;
++    popup_rect.top = rect->top;
++    popup_rect.right = rect->right;
++    popup_rect.bottom = rect->bottom;
++    ret = !!winewayland_policy_can_attach_popup(
++        data->managed ? 1 : 0,
++        (data->wayland_surface && wayland_surface_is_toplevel(data->wayland_surface)) ? 1 : 0,
++        owner_rect, popup_rect);
+     wayland_win_data_release(data);
+     return ret;
+ }
+@@ -1216,7 +1263,18 @@ BOOL set_window_surface_contents(HWND hwnd, struct wayland_shm_buffer *shm_buffe
+ 
+     if ((wayland_surface = data->wayland_surface))
+     {
+-        if (wayland_surface_reconfigure(wayland_surface))
++        BOOL has_role_obj = wayland_surface_is_toplevel(wayland_surface) ||
++            (wayland_surface->role == WAYLAND_SURFACE_ROLE_SUBSURFACE && wayland_surface->wl_subsurface) ||
++            (wayland_surface->role == WAYLAND_SURFACE_ROLE_LAYER &&
++             (wayland_surface->layer_surface || wayland_surface->layer_pending));
++        if (!has_role_obj)
++        {
++            /* Intentionally unmapped (empty or minimized-before-map): keep the
++             * latest buffer in data->window_contents and clear dirty bounds so
++             * win32u does not repeatedly re-flush it. */
++            committed = TRUE;
++        }
++        else if (wayland_surface_reconfigure(wayland_surface))
+         {
+             wayland_surface_attach_shm(wayland_surface, shm_buffer, damage_region);
+             wl_surface_commit(wayland_surface->wl_surface);

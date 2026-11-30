@@ -1,0 +1,87 @@
+diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
+index 3265d74..03a1ed7 100644
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -1965,6 +1965,10 @@ static VkResult win32u_vkAcquireNextImage2KHR( VkDevice client_device, const VkA
+     RECT client_rect;
+     VkResult res;
+ 
++    if (!get_surface_rect( surface->hwnd, &client_rect, get_dpi_for_window( surface->hwnd ) ) ||
++        IsRectEmpty( &client_rect ))
++        return VK_ERROR_OUT_OF_DATE_KHR;
++
+     acquire_info_host.swapchain = swapchain->obj.host.swapchain;
+     acquire_info_host.semaphore = semaphore ? semaphore->host.semaphore : 0;
+     acquire_info_host.fence = fence ? fence->host.fence : 0;
+@@ -1992,6 +1996,10 @@ static VkResult win32u_vkAcquireNextImageKHR( VkDevice client_device, VkSwapchai
+     RECT client_rect;
+     VkResult res;
+ 
++    if (!get_surface_rect( surface->hwnd, &client_rect, get_dpi_for_window( surface->hwnd ) ) ||
++        IsRectEmpty( &client_rect ))
++        return VK_ERROR_OUT_OF_DATE_KHR;
++
+     res = device->p_vkAcquireNextImageKHR( device->host.device, swapchain->obj.host.swapchain, timeout,
+                                               semaphore ? semaphore->host.semaphore : 0, fence ? fence->host.fence : 0,
+                                               image_index );
+@@ -2045,6 +2053,47 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
+         client_surface_update( surface->client );
+     }
+ 
++    if (present_info->swapchainCount == 1)
++    {
++        struct swapchain *swapchain = swapchain_from_handle( client_swapchains[0] );
++        struct surface *surface = swapchain->surface;
++        RECT client_rect;
++
++        if (!get_surface_rect( surface->hwnd, &client_rect, get_dpi_for_window( surface->hwnd ) ) ||
++            IsRectEmpty( &client_rect ))
++        {
++            /* Don't present to a hidden/minimized (empty) window, but still consume the
++             * wait semaphores and signal any VK_KHR_swapchain_maintenance1 present fence:
++             * the spec treats an OUT_OF_DATE present as enqueued, and DXVK waits on that
++             * fence before recreating the swapchain. */
++            const VkSwapchainPresentFenceInfoKHR *fence_info =
++                find_vk_struct( (void *)present_info->pNext, VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR );
++            VkFence present_fence = fence_info && fence_info->pFences ? fence_info->pFences[0] : VK_NULL_HANDLE;
++
++            if (present_info->waitSemaphoreCount || present_fence)
++            {
++                VkPipelineStageFlags stage_buf[16], *stages = stage_buf;
++                if (present_info->waitSemaphoreCount <= ARRAY_SIZE(stage_buf) ||
++                    (stages = malloc( present_info->waitSemaphoreCount * sizeof(*stages) )))
++                {
++                    VkSubmitInfo submit = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO };
++                    for (uint32_t i = 0; i < present_info->waitSemaphoreCount; i++)
++                        stages[i] = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
++                    submit.waitSemaphoreCount = present_info->waitSemaphoreCount;
++                    submit.pWaitSemaphores = present_info->pWaitSemaphores;
++                    submit.pWaitDstStageMask = stages;
++                    TRACE( "skipping present to empty window %p, signaling fence 0x%s\n", surface->hwnd,
++                           wine_dbgstr_longlong( present_fence ) );
++                    device->p_vkQueueSubmit( queue->host.queue, 1, &submit, present_fence );
++                    if (stages != stage_buf) free( stages );
++                }
++            }
++            if (present_info->pResults) present_info->pResults[0] = VK_ERROR_OUT_OF_DATE_KHR;
++            if (swapchains != swapchains_buffer) free( swapchains );
++            return VK_ERROR_OUT_OF_DATE_KHR;
++        }
++    }
++
+     res = device->p_vkQueuePresentKHR( queue->host.queue, present_info );
+ 
+     for (uint32_t i = 0; i < present_info->swapchainCount; i++)
+@@ -2057,9 +2106,10 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
+         client_surface_present( surface->client );
+ 
+         if (swapchain_res < VK_SUCCESS) continue;
+-        if (!get_surface_rect( surface->hwnd, &client_rect, get_dpi_for_window( surface->hwnd ) ))
++        if (!get_surface_rect( surface->hwnd, &client_rect, get_dpi_for_window( surface->hwnd ) ) ||
++            IsRectEmpty( &client_rect ))
+         {
+-            WARN( "Swapchain window %p is invalid, returning VK_ERROR_OUT_OF_DATE_KHR\n", surface->hwnd );
++            WARN( "Swapchain window %p is invalid or empty, returning VK_ERROR_OUT_OF_DATE_KHR\n", surface->hwnd );
+             if (present_info->pResults) present_info->pResults[i] = VK_ERROR_OUT_OF_DATE_KHR;
+             if (res >= VK_SUCCESS) res = VK_ERROR_OUT_OF_DATE_KHR;
+         }
