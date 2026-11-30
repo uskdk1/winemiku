@@ -2,8 +2,8 @@
 
 nixpkgs의 wine-staging(`wineWow64Packages.stagingFull`)에 패치를 얹은 Wine. 카카오톡·LINE 같은 한국 앱을 Wayland에서 쓰기 위한 것이다.
 
-- Wayland 전용, 한국어 로캘·폰트, DXVK, 트레이 아이콘을 바(waybar 등)에 표시
-- 패치 내용은 [PATCHES.md](PATCHES.md)
+- Wayland 전용, 한국어 로캘·폰트, DXVK, 트레이 아이콘(SNI)·데스크톱 알림
+- 패치 내용은 [PATCHES.md](PATCHES.md), Rust 모듈 규약·이식 현황은 [rust/README.md](rust/README.md) · [rust/PATCHES.md](rust/PATCHES.md)
 
 **Nix 전용이고, 단독으로 배포하지 않는다.** [wiku](https://github.com/uskdk1/wiku)(여러 Wine 변형과 prefix 관리)의 변형 `miku`로 쓴다.
 이 저장소는 패치와 prefix 설정, 그리고 그것을 개발하는 환경이다.
@@ -60,6 +60,7 @@ NixOS가 아니면 `/etc/nix/nix.conf`에 같은 내용을(`extra-substituters`,
 | `winemiku` (기본) | 변형 `miku`: 실행기(wiku) + 캐시의 Wine + 패치된 모듈 + 패치된 DXVK + 폰트·레지스트리 |
 | `winemiku-unpatched` | 변형 `miku-unpatched`: 캐시의 Wine(패치 없음) + 같은 DXVK·폰트·레지스트리 |
 | `wine-miku-modules` | 패치가 건드리는 모듈만 빌드한 결과 (dll·so·wineserver) |
+| `winemiku-rust-libs` | `rust/crates/*-rs` 정적 라이브러리 (`lib*_rs.a`, Wine 모듈에 링크) |
 | `wine-miku` | 패치된 Wine 전체 (약 1시간, 확인용) |
 | `winemiku-reg`, `winemiku-fonts`, `winemiku-cjk-fonts` | prefix 레지스트리와 폰트 ([PATCHES.md](PATCHES.md#prefix-레지스트리폰트)) |
 
@@ -68,10 +69,13 @@ NixOS가 아니면 `/etc/nix/nix.conf`에 같은 내용을(`extra-substituters`,
 시스템에 Wine을 설치하지 않는다. 모든 것이 이 폴더와 `/nix/store` 안에만 있다.
 
 ```bash
-nix develop          # 빌드 의존성 + 패치된 Wine(캐시) + 아래 명령
+nix develop          # 빌드 의존성 + Rust 툴체인 + 패치된 Wine(캐시) + 아래 명령
+nix develop .#rust   # 경량 셸 (patches/ 수정 시 wine-miku-modules 재빌드 없이 즉시 진입)
 wm-prepare           # src/ 에 같은 버전 소스 풀기, 패치 적용, configure (최초 1회)
-# src/wine-*/dlls/<dll>/ 수정
-wm-build <dll>       # 그 모듈만 빌드해서 override/ 에 복사 (예: d3d11, winewayland.drv, server, programs/winemenubuilder)
+# src/wine-*/dlls/<dll>/ 또는 rust/crates/<모듈>-rs/ 수정
+wm-rust-test         # Rust 워크스페이스 단위 테스트
+wm-rust-build [이름] # Rust 정적 라이브러리(lib*_rs.a) 빌드
+wm-build <dll>       # 대응하는 rust/crates/<모듈>-rs 자동 빌드 후 모듈 빌드·override/ 복사
 wm-run app.exe       # 실행 (prefix 는 ./prefix)
 wm-patch <이름>      # 수정사항을 patches/NNNN-<이름>.patch 로 저장
 wm-clean [app.exe]   # prefix 초기화 (+ 바로 실행)
@@ -116,8 +120,9 @@ WINEDEBUG=+loaddll wm-run app.exe                         # 어떤 DLL 이 로�
 - `scripts/gen-prefix-reg.py`·`gen-fonts.py`를 고쳤으면 `nix develop`을 다시 한다. 다음 실행 때 prefix에 자동으로 다시 적용된다.
 - DXVK: `src/dxvk-<버전>/`에 소스를 풀고 git 기준점을 만든 뒤 고치고 `git diff > patches/dxvk/NNNN-<이름>.patch`.
 - wiku를 고쳤으면: 로컬에서 바로 `nix develop --override-input wiku path:/경로/wiku`, 푸시 후 `nix flake update wiku`.
+- `rust/`의 크레이트(`wpnapps-rs`, `winewayland-rs` 등)는 `lib*_rs.a` 정적 라이브러리로 빌드되어 Wine 모듈(`.so`)에 링크된다 (`libdbus` 동적 의존성 없음). 새 크레이트나 의존성을 바꾼 뒤에는 `rust/Cargo.lock`도 함께 커밋한다.
 - 소스를 처음부터: `rm -rf src && wm-prepare`.
 
 ## 라이선스
 
-Wine은 LGPL-2.1-or-later. 바이너리(Cachix 포함)를 배포하므로 수정 소스인 `patches/`를 함께 공개한다.
+Wine은 LGPL-2.1-or-later. 바이너리(Cachix 포함)를 배포하므로 수정 소스인 `patches/`와 `rust/`를 함께 공개한다.
