@@ -31,6 +31,10 @@ wiku kakao --kill                 # 이 prefix 의 Wine 프로세스 종료
 ```
 
 - prefix는 `~/.local/share/wiku/<이름>`.
+- Wine 로그는 실행마다 `~/.local/state/wiku/logs/<이름>/`에 남는다 (`WIKU_LOG=1`, 최근 10개).
+- 앱이 멈추면 끄기 전에 `scripts/wm-freeze-dump kakao`: 스레드 상태·CPU, 메모리 맵, 최근 로그, (sudo로) gdb 전체 스레드 스택을
+  `~/.cache/winemiku-freeze/<시각>-kakao/`에 모은다. 앱은 잠깐 멈췄다 그대로 계속 돈다.
+  winedbg로 붙지 말 것: 카톡처럼 디버거 부착을 막은 앱은 크래시 처리기가 프로세스를 끈다.
 - Wayland·DXVK·로캘은 wiku 토글이라 prefix마다 바꿀 수 있다 (기본값: `flake.nix`의 `defaults`).
 - `winemiku-unpatched`는 nixpkgs 캐시의 Wine을 그대로 쓴다. 빌드 없이 바로 받지만 Wine 패치가 빠진다 (DXVK·폰트·레지스트리는 같다).
 

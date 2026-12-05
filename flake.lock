@@ -29,11 +29,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1795999377,
-        "narHash": "sha256-K+9Fjqh8DPSZ9Ky5mrhhaAowzVDyUQPBPCmNqAfbGvI=",
+        "lastModified": 1796442582,
+        "narHash": "sha256-bfHdyk5y6HBys+C9yvJBe1ClmbvkXmr8MlCL+9YUlLw=",
         "owner": "uskdk1",
         "repo": "wiku",
-        "rev": "d109b5dfe695e6e6cbc467140b4fafd581916c38",
+        "rev": "7b304704cce5c8260354914e66cf26d764ad644c",
         "type": "github"
       },
       "original": {

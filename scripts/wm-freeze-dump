@@ -1,0 +1,175 @@
+#!/usr/bin/env bash
+# 멈춘 Wine 앱의 상태를 프로세스를 죽이지 않고 모은다 (실사용 중 멈췄을 때 실행).
+#
+#   scripts/wm-freeze-dump [prefix 이름|경로] [--gdb|--no-gdb]     (기본 prefix: kakao)
+#
+# 모으는 것 (~/.cache/winemiku-freeze/<시각>-<prefix>/):
+#   processes.txt   prefix 의 Wine 프로세스 목록 (wineserver 포함)
+#   threads.txt     스레드별 상태·대기 위치(wchan)·1초간 CPU 사용량 (CPU 쓰는 스레드가 위)
+#   maps-<pid>.txt  메모리 맵 (PE 모듈 주소 -> DLL+오프셋 변환용)
+#   gdb-<pid>.txt   (sudo) 모든 스레드의 스택, gdb-<pid>.annotated.txt 는 ?? 주소에 DLL+오프셋을 붙인 것
+#   log-*.txt       wiku 로그(~/.local/state/wiku/logs/<prefix>/)의 최근 부분
+#
+# 주의: winedbg 로 붙지 말 것. 카톡처럼 디버거 부착 지점을 막아 둔 앱은 부착 스레드가 page fault 를
+# 내고 앱의 크래시 처리기가 프로세스를 끈다. gdb(리눅스 ptrace)는 잠깐 멈췄다가 detach 하면 그대로 계속 돈다.
+# ptrace_scope=1 이라 다른 프로세스에 붙으려면 root 가 필요해서 gdb 단계만 sudo 를 묻는다.
+set -u
+
+prefix_arg=kakao
+gdb_mode=ask
+for a in "$@"; do
+    case "$a" in
+        --gdb) gdb_mode=yes ;;
+        --no-gdb) gdb_mode=no ;;
+        -h|--help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        *) prefix_arg="$a" ;;
+    esac
+done
+
+if [ -d "$prefix_arg" ]; then
+    prefix=$(realpath "$prefix_arg")
+else
+    prefix="${XDG_DATA_HOME:-$HOME/.local/share}/wiku/$prefix_arg"
+fi
+[ -d "$prefix" ] || { echo "prefix 가 없음: $prefix" >&2; exit 1; }
+name=$(basename "$prefix")
+
+out="${XDG_CACHE_HOME:-$HOME/.cache}/winemiku-freeze/$(date +%Y%m%d-%H%M%S)-$name"
+mkdir -p "$out" || exit 1
+
+# 이 prefix 의 Wine 프로세스 (환경의 WINEPREFIX 로 찾는다)
+pids=()
+for d in /proc/[0-9]*; do
+    pid=${d#/proc/}
+    [ -O "$d" ] || continue   # 남의 프로세스 environ 은 읽을 수 없음
+    p=$({ tr '\0' '\n' < "$d/environ"; } 2>/dev/null | sed -n 's/^WINEPREFIX=//p' | head -n1) || continue
+    [ -n "$p" ] || continue
+    [ "$(realpath -m "$p")" = "$prefix" ] || continue
+    exe=$(readlink "$d/exe" 2>/dev/null) || continue
+    case "$exe" in
+        */wine-preloader|*/wine64-preloader|*/wine|*/wine64|*/wineserver) pids+=("$pid") ;;
+    esac
+done
+[ ${#pids[@]} -gt 0 ] || { echo "$prefix 의 Wine 프로세스가 없음" >&2; exit 1; }
+
+cmdline() { tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null | cut -c1-200; }
+
+{
+    echo "# $(date '+%F %T')  prefix=$prefix"
+    printf '%-8s %-6s %-10s %s\n' PID STAT ELAPSED CMD
+    for pid in "${pids[@]}"; do
+        printf '%-8s %-6s %-10s %s\n' "$pid" "$(ps -o stat= -p "$pid")" "$(ps -o etime= -p "$pid" | tr -d ' ')" "$(cmdline "$pid")"
+    done
+} > "$out/processes.txt"
+
+# 스레드별 CPU 를 1초 간격으로 두 번 재서 바쁜 스레드를 찾는다 (프로세스에는 손대지 않음)
+declare -A t0
+sample() {
+    local pid tid st
+    for pid in "${pids[@]}"; do
+        for st in /proc/"$pid"/task/*/stat; do
+            tid=${st%/stat}; tid=${tid##*/}
+            # comm 에 공백이 있을 수 있으므로 마지막 ')' 뒤에서 필드를 센다
+            t0["$pid/$tid"]=$(sed 's/.*) //' "$st" 2>/dev/null | awk '{print $12+$13}')
+        done
+    done
+}
+sample
+declare -A first
+for k in "${!t0[@]}"; do first[$k]=${t0[$k]}; done
+sleep 1
+sample
+{
+    printf '%-8s %-8s %-5s %-6s %-28s %s\n' PID TID STATE CPU1s WCHAN COMM
+    for k in "${!t0[@]}"; do
+        pid=${k%/*}; tid=${k#*/}
+        d=$(( ${t0[$k]:-0} - ${first[$k]:-0} ))
+        state=$(sed 's/.*) //' "/proc/$pid/task/$tid/stat" 2>/dev/null | awk '{print $1}')
+        wchan=$(cat "/proc/$pid/task/$tid/wchan" 2>/dev/null)
+        comm=$(cat "/proc/$pid/task/$tid/comm" 2>/dev/null)
+        printf '%-8s %-8s %-5s %-6s %-28s %s\n' "$pid" "$tid" "$state" "$d" "${wchan:-?}" "$comm"
+    done | sort -k4,4nr -k1,1n
+} > "$out/threads.txt"
+
+for pid in "${pids[@]}"; do cp "/proc/$pid/maps" "$out/maps-$pid.txt" 2>/dev/null; done
+
+# wiku 로그의 최근 부분
+logdir="${XDG_STATE_HOME:-$HOME/.local/state}/wiku/logs/$name"
+if [ -d "$logdir" ]; then
+    i=0
+    while IFS= read -r f; do
+        i=$((i + 1))
+        { echo "# $f"; tail -n 3000 "$f"; } > "$out/log-$i.txt"
+        [ $i -ge 3 ] && break
+    done < <(ls -1t "$logdir"/*.log 2>/dev/null)
+fi
+
+# gdb: 앱 프로세스와 explorer.exe (트레이·알림을 맡음) 만. 서비스 프로세스는 건너뜀
+gdb_targets=()
+for pid in "${pids[@]}"; do
+    c=$(cmdline "$pid")
+    case "$c" in
+        *wineserver*) ;;
+        C:\\windows\\system32\\explorer.exe*) gdb_targets+=("$pid") ;;
+        C:\\windows\\system32\\*|C:\\windows\\syswow64\\*) ;;
+        *) gdb_targets+=("$pid") ;;
+    esac
+done
+
+if [ "$gdb_mode" = ask ] && [ -t 0 ]; then
+    echo "gdb 로 모든 스레드의 스택도 뜰까요? (sudo 비밀번호 필요, 앱은 잠깐 멈췄다 그대로 계속 돎)"
+    echo "  대상: $(for p in "${gdb_targets[@]}"; do printf '%s(%s) ' "$p" "$(cmdline "$p" | sed 's/.*\\//; s/ .*//')"; done)"
+    read -r -p "[y/N] " yn
+    case "$yn" in y|Y|yes) gdb_mode=yes ;; *) gdb_mode=no ;; esac
+fi
+
+annotate() {  # gdb 출력의 ?? 프레임 주소에 모듈+오프셋(모듈 첫 매핑 기준, winedbg 의 +0x.. 와 같은 꼴)을 붙인다
+    # Wine 은 PE 의 코드 섹션을 경로 없는 익명 매핑으로 올리므로, 같은 파일의 첫 매핑~마지막 매핑을 모듈 범위로 본다
+    gawk -v maps="$1" '
+        BEGIN {
+            while ((getline line < maps) > 0) {
+                split(line, f, " "); split(f[1], r, "-")
+                path = f[6]; if (path == "" || path ~ /^\[/) continue
+                s = strtonum("0x" r[1]); e = strtonum("0x" r[2])
+                if (!(path in lo) || s < lo[path]) lo[path] = s
+                if (!(path in hi) || e > hi[path]) hi[path] = e
+            }
+        }
+        {
+            if ($0 ~ /\?\? \(\)/ && match($0, /0x[0-9a-f]+/)) {
+                a = strtonum(substr($0, RSTART, RLENGTH)); best = ""
+                for (p in lo) if (a >= lo[p] && a < hi[p] && (best == "" || lo[p] > lo[best])) best = p
+                if (best != "") {
+                    m = best; sub(/.*\//, "", m)
+                    printf "%s    [%s+0x%x]\n", $0, m, a - lo[best]; next
+                }
+            }
+            print
+        }'
+}
+
+if [ "$gdb_mode" = yes ] && [ ${#gdb_targets[@]} -gt 0 ]; then
+    gdb=$(command -v gdb 2>/dev/null)
+    if [ -z "$gdb" ]; then
+        echo "gdb 받는 중 (nixpkgs#gdb)..."
+        gdbdir=$(nix build --no-link --print-out-paths nixpkgs#gdb 2>/dev/null | head -n1)
+        [ -n "$gdbdir" ] && gdb="$gdbdir/bin/gdb"
+    fi
+    if [ -z "$gdb" ] || [ ! -x "$gdb" ]; then
+        echo "gdb 를 못 구함: 스택은 건너뜀" >&2
+    elif sudo -v; then
+        for pid in "${gdb_targets[@]}"; do
+            echo "gdb: $pid $(cmdline "$pid" | cut -c1-80)"
+            sudo timeout 90 "$gdb" -p "$pid" -batch -nx \
+                -ex 'set pagination off' -ex 'set print thread-events off' \
+                -ex 'info threads' -ex 'thread apply all bt 40' -ex detach \
+                > "$out/gdb-$pid.txt" 2>&1
+            annotate "$out/maps-$pid.txt" < "$out/gdb-$pid.txt" > "$out/gdb-$pid.annotated.txt"
+            sudo chown "$(id -u):$(id -g)" "$out/gdb-$pid.txt" 2>/dev/null
+        done
+    fi
+fi
+
+echo "저장됨: $out"
+echo "  바쁜 스레드 (1초 CPU 순):"
+head -n 6 "$out/threads.txt" | sed 's/^/    /'

@@ -97,8 +97,13 @@
         # 내장 Tahoma/Arial 빼기: Wine 이 만든 대체품이라 작은 글씨가 깨진다. prefix.reg 의
         # Replacements 로 DejaVu Sans / Arimo 에 연결하는데, 같은 이름의 폰트가 있으면 무시된다
         runtimeHook = "rm -f $out/share/wine/fonts/{tahoma,tahomabd,arial}.ttf";
-        # patches/0005: prefix 에 넣은 DXVK DLL 도 "서명된" 것으로 본다 (LINE 설치기)
-        env = { dxvk, ... }: { WINEMIKU_SIGNED_DLL_DIRS = "${dxvk.x64}:${dxvk.x32}"; };
+        # patches/0002: prefix 에 넣은 DXVK DLL 도 "서명된" 것으로 본다 (LINE 설치기)
+        # WIKU_LOG: 실사용 중 멈춤·크래시가 어디서 날지 모르므로 Wine 로그를 늘 남긴다
+        #   (~/.local/state/wiku/logs/<prefix>/, 멈췄을 때는 scripts/wm-freeze-dump 가 함께 모은다)
+        env = { dxvk, ... }: {
+          WINEMIKU_SIGNED_DLL_DIRS = "${dxvk.x64}:${dxvk.x32}";
+          WIKU_LOG = "1";
+        };
         defaults = { locale = "ko_KR.UTF-8"; wayland = true; dxvk = true; };
       };
 
