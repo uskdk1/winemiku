@@ -15,16 +15,12 @@
 | [0005](#0005-wpnapps-freedesktop-notifications) | wpnapps | WinRT Toast 알림(`XmlDocument`·`ToastNotification`) + `wpnapps-rs` D-Bus(`zbus`) 어댑터 |
 | [0006](#0006-winewayland-display) | winewayland.drv (`display.c`) | 최대화 크기에서 작업 영역(`rcWork`) 학습, 단일 모드 출력 `DM_POSITION` 보존 |
 | [0007](#0007-winewayland-systray-sni) | winewayland.drv (`wayland_systray.c` 등) | 트레이 아이콘 SNI(`winewayland-rs` `zbus`) 어댑터 및 `wlr-layer-shell` 등록 |
-| [0008](#0008-winewayland-surface) | winewayland.drv (`wayland_surface.c`) | layer-shell 트레이 메뉴/캐처, subsurface 재부착·커서 상속, 미매핑 커밋 방지, geometry/size-limits |
+| [0008](#0008-winewayland-surface) | winewayland.drv (`wayland_surface.c`) | layer-shell 트레이 메뉴/캐처, 알림 팝업 오버레이 레이어, subsurface 재부착·커서 상속, 미매핑 커밋 방지, geometry, size-limits·호환성 판정은 `winewayland-rs` 호출 |
 | [0009](#0009-winewayland-pointer) | winewayland.drv (`wayland_pointer.c`) | 전체 화면 `ClipCursor` 완화, 컴포지터 그랩 버튼 해제, 트레이 메뉴 캐처 포인터 처리 |
-| [0010](#0010-winewayland-window) | winewayland.drv (`window.c`, `waylanddrv.h`) | `winewayland-rs` 창 정책·configure 상태 머신 어댑터, 그랩 헬퍼, 빈 창·팝업 owner 처리 |
+| [0010](#0010-winewayland-window) | winewayland.drv (`window.c`, `waylanddrv.h`) | `winewayland-rs` 창 정책·configure 상태 머신·크기 제한 어댑터(역할 해제 동기화 `role_generation`), 그랩 헬퍼, 빈 창·팝업 owner, 알림 팝업 오버레이·최소화 창 미매핑 |
 | [0011](#0011-win32u-window-from-point-iconic-client) | win32u (`window.c`) | `WindowFromPoint` 데스크톱 폴백 NULL 반환, 최소화(`WS_MINIMIZE`) 창 client rect 비움 |
-| [0012](#0012-win32u-vulkan-empty-surface-present) | win32u (`vulkan.c`) | 빈/최소화 창 Vulkan acquire·present 조기 `OUT_OF_DATE` 반환 및 present fence 시그널 |
-| [0013](#0013-winewayland-overlay-and-minimized-unmap) | winewayland.drv (`wayland_surface.c`, `window.c`, `waylanddrv.h`) | 독립 알림 팝업 `wlr-layer-shell` 오버레이, 최소화 창 미매핑 유지, subsurface 분리 전 버퍼 해제 |
-| [0014](#0014-uiautomationcore-pattern-properties) | uiautomationcore (`uia_client.c`, `uia_com_client.c`, `uia_ids.c`) | `ValuePattern`·`LegacyIAccessible` 문자열 프로퍼티 및 `GetCurrentPropertyValue` 지원 |
-| [0015](#0015-winewayland-rs-role-reset-configure-fallback) | winewayland.drv (`window.c`, `wayland_surface.c`, `waylanddrv.h`) | 역할 해제 시 `winewayland-rs` 상태 동기화(`role_generation`), configure 실패 시에도 ack, 배리어 ack serial 확인 |
-| [0016](#0016-winewayland-rs-size-limits) | winewayland.drv (`wayland_surface.c`, `window.c`, `waylanddrv.h`) | xdg 최소/최대 크기 캐시·제한 해제·최소 추적 크기를 `winewayland-rs`로 이전 |
-| [0017](#0017-win32u-present-unmap-sync) | win32u (`window.c`, `vulkan.c`) | 창을 숨기기 전 진행 중인 Vulkan present 대기, 숨긴 창 present 생략 (DXVK FIFO 멈춤 방지) |
+| [0012](#0012-win32u-vulkan-present) | win32u (`vulkan.c`, `window.c`) | 빈/숨긴 창 Vulkan present 생략(fence 시그널), 숨기기 전 진행 중 present 대기 (DXVK FIFO 멈춤 방지) |
+| [0013](#0013-uiautomationcore-pattern-properties) | uiautomationcore (`uia_client.c`, `uia_com_client.c`, `uia_ids.c`) | `ValuePattern`·`LegacyIAccessible` 문자열 프로퍼티 및 `GetCurrentPropertyValue` 지원 |
 | [dxvk 0001](#dxvk-0001-d3d11-auto-generate-mips) | DXVK d3d11 | 큰 이미지를 작게 그릴 때 숨은 mipmap |
 
 ---
@@ -112,7 +108,12 @@ Windows의 UAC는 일반 실행 토큰에서 Administrators를 deny-only로 바�
 **수정** (`dlls/winewayland.drv/wayland_surface.c`)
 - 트레이 메뉴용 `wlr-layer-shell` 오버레이 및 전 출력 클릭 캐처(wayle 등 좌표 `0,0` 바 프로브 포함) 구현.
 - owner 재생성 시 subsurface 재부착 및 부모 커서 상속, 역할 없는 surface 커밋 방지·역할 해제 전 버퍼 분리.
-- 최대화 창 geometry를 `rcWork`로 클리핑하고 `xdg_toplevel_set_min/max_size`는 바뀔 때만 전송.
+- 최대화 창 geometry를 `rcWork`로 클리핑한다. `xdg_toplevel_set_min/max_size`에 보낼 값과 "바뀔 때만 전송"(niri configure 루프 방지) 판단은 `winewayland-rs`(`winewayland_win_state_size_limits`)가 하고, C는 결과만 보낸다. `wayland_surface_config_is_compatible`도 상태 머신과 같은 규칙을 쓰도록 `winewayland_config_is_compatible`를 부른다.
+- owner 없는 최상위 도구 팝업(카카오톡 알림 등)용 포커스를 뺏지 않는 `wlr-layer-shell` 오버레이 역할(`wayland_surface_make_overlay_layer`). 앵커·마진은 `winewayland-rs` `compute_overlay_layer_layout`.
+- 의도적으로 미매핑된 창의 `set_window_surface_contents`는 최신 버퍼만 보관하고 `committed = TRUE`(flush 스핀 방지), `wayland_client_surface_attach`는 `wl_subsurface` 파괴 전 `wl_surface_attach(NULL)`+`commit`으로 마지막 Vulkan 버퍼 해제를 보장한다.
+- `wayland_surface_clear_role`이 `role_generation`을 올린다: `winewayland-rs`가 C와 같이 상태(컴포지터 전체화면, 크기 제한 캐시, 최소 추적 크기)를 초기화하는 신호다.
+
+**확인**: `WINEDEBUG=+waylanddrv`에서 `using overlay layer`, `skipping map for minimized window` 로그.
 
 ---
 
@@ -129,12 +130,16 @@ Windows의 UAC는 일반 실행 토큰에서 Administrators를 deny-only로 바�
 
 ## 0010 winewayland-window
 
-**문제**: 팝업/그림자/장식 창의 managed 오판, 0×0 빈 창(Delphi `TApplication`) 매핑, owner 없는 팝업의 독립 창화, 앱 자체 드래그 이동, 그리고 크기·전체화면·최대화·리사이즈 configure 상태 전이 충돌.
+**문제**: 팝업/그림자/장식 창의 managed 오판, 0×0 빈 창(Delphi `TApplication`) 매핑, owner 없는 팝업의 독립 창화, 앱 자체 드래그 이동, 크기·전체화면·최대화·리사이즈 configure 상태 전이 충돌, 카카오톡 알림 팝업의 타일링·포커스 탈취와 겹친 알림의 잘못된 부착, 트레이로 숨긴 창이 `SW_SHOWMINNOACTIVE`로 다시 튀어나옴, 트레이에서 다시 연 창의 최소 크기 소실.
 
 **수정** (`dlls/winewayland.drv/window.c`, `waylanddrv.h`, `rust/crates/winewayland-rs/src/{geom,policy,window_state}.rs` — 상세는 [rust/PATCHES.md](rust/PATCHES.md#winewayland-rs) 참고)
-- `managed`/`resizeable`/모니터 클램핑과 `wayland_configure_window` 상태 머신을 `winewayland-rs`로 위임한다 (`WinState`는 `wayland_win_data`가 소유).
+- `managed`/`resizeable`, 팝업 부착(`can_attach_popup_to_toplevel`: 관리 창에만), 독립 오버레이 팝업 판정, 최소화 창 미매핑(`should_skip_minimized_map`)은 `winewayland-rs` 정책 함수를 부른다.
+- `wayland_configure_window`는 입력을 모아 `WinState` 상태 머신(`winewayland_win_state_on_configure`)의 결정을 적용한다. 컴포지터 전체화면·최소 추적 크기·크기 제한 캐시의 원본은 `WinState`(`wayland_win_data` 소유, `wayland_surface`는 `rs_state`를 빌려 씀)이고 C에는 복사본을 두지 않는다. 결정 실패 시에도 configure 크기로 리사이즈 후 ack, 배리어 이후 크기 불변 ack는 C의 현재 `processing.serial`이 같을 때만.
+- `ConfigureInput`/각 FFI에 `role_generation`을 넘겨 역할 해제(창 숨김·재매핑) 시 Rust 상태도 초기화된다.
 - `SC_MOVE`/`SC_SIZE`/앱 드래그 이동을 `wayland_start_compositor_grab()` 헬퍼로 통합한다.
 - 0×0 빈 창 매핑 방지, owner 없는 팝업의 활성/근접 toplevel 부착, 트레이 메뉴 클릭 직후 layer-shell 전환을 수행한다.
+
+**확인**: `wm-rust-test` (`scenario_*`, `role_cleared_by_c_resets_state_on_next_configure`, `size_limits_ffi_resets_cache_for_new_toplevel` 등).
 
 ---
 
@@ -154,42 +159,26 @@ Windows의 UAC는 일반 실행 토큰에서 Administrators를 deny-only로 바�
 
 ---
 
-## 0012 win32u-vulkan-empty-surface-present
-
-**문제**: 최소화(`0×0`)·숨김 상태 창에서 DXVK(`VK_KHR_swapchain_maintenance1`)가 스왑체인 acquire/present를 시도할 때 present fence가 시그널되지 않아, 이후 트레이에서 창을 다시 열면 렌더 스레드가 `vkWaitForFences`에서 영원히 멈춘다.
-
-**원인**: `win32u_vkAcquireNextImage(2)KHR` / `win32u_vkQueuePresentKHR`가 빈 창에 호스트 present를 보내거나, 조기 `VK_ERROR_OUT_OF_DATE_KHR` 반환 시 `VkSwapchainPresentFenceInfoKHR`의 fence를 시그널하지 않고 `VK_NULL_HANDLE`로 submit하면 DXVK가 스왑체인 재생성 시 그 fence를 무한 대기한다.
-
-**수정** (`dlls/win32u/vulkan.c`)
-- `win32u_vkAcquireNextImage2KHR` / `win32u_vkAcquireNextImageKHR`: 창 client rect가 없거나 비어 있으면 `VK_ERROR_OUT_OF_DATE_KHR`를 반환한다.
-- `win32u_vkQueuePresentKHR`: 단일 스왑체인 대상 창의 client rect가 비어 있으면 호스트 present를 생략하되, wait semaphore 소비와 함께 `VkSwapchainPresentFenceInfoKHR` fence를 `vkQueueSubmit`으로 시그널하고 `VK_ERROR_OUT_OF_DATE_KHR`를 반환한다.
-
-**확인**: `WINEDEBUG=+vulkan`에서 `skipping present to empty window ..., signaling fence 0x...` 로그로 확인.
-
----
-
-## 0013 winewayland-overlay-and-minimized-unmap
+## 0012 win32u-vulkan-present
 
 **문제**
-- 카카오톡 알림 팝업이 타일링 컴포지터(niri)에 일반 창으로 타일링되거나 키보드 포커스를 뺏고, 여러 알림이 겹칠 때 이전 알림에 subsurface로 잘못 붙어 멈춘다.
-- 트레이로 숨긴 메인 창에 알림이 오며 `SW_SHOWMINNOACTIVE`가 호출될 때 niri에 빈 창이 다시 튀어나오거나, GDI flush가 무한 반복되고 숨김 시 Vulkan subsurface 버퍼가 해제되지 않아 fence가 안 풀린다.
+- 최소화(`0×0`) 창에서 DXVK(`VK_KHR_swapchain_maintenance1`)가 present할 때 present fence가 시그널되지 않아, 트레이에서 다시 열면 렌더 스레드가 `vkWaitForFences`에서 멈춘다.
+- 카카오톡 알림 팝업이 사라지는 순간(또는 창을 트레이로 숨기는 순간) 앱 전체가 멈춘다.
 
 **원인**
-- owner 없는 최상위 도구 팝업(`WS_EX_TOPMOST | WS_EX_TOOLWINDOW`)이 일반 `xdg_toplevel`로 매핑되거나 unmanaged 팝업에 재부착됐다.
-- 숨은 창에 `WS_VISIBLE | WS_MINIMIZE`가 설정될 때 역할 없는 상태를 유지하지 않고 toplevel을 다시 만들었고, 역할 없는 surface의 GDI flush에서 `committed = FALSE`를 돌려 dirty 영역이 비워지지 않았다.
-- `wayland_client_surface_attach(client, NULL, NULL)`이 `wl_surface_attach(NULL)` + `commit` 없이 `wl_subsurface_destroy`를 호출해 컴포지터가 `wl_buffer.release`를 보내지 않았다.
+- 빈 창에 호스트 present를 보내거나, 조기 `VK_ERROR_OUT_OF_DATE_KHR` 반환 시 `VkSwapchainPresentFenceInfoKHR` fence를 시그널하지 않으면 DXVK가 스왑체인 재생성 시 그 fence를 무한 대기한다.
+- 창을 숨기면 winewayland가 Wayland 표면을 내리는데, 그때 Qt 렌더 스레드의 present가 진행 중이면 Mesa(FIFO)가 이전 프레임의 `wl_surface.frame` 콜백을 기다린다. 화면에서 빠진 표면에는 컴포지터가 콜백을 보내지 않아 `dxvk-submit`이 `wl_display_poll`에서 영원히 멈추고, 렌더 스레드와(창을 숨길 때 렌더 스레드를 기다리는) 메인 스레드가 연쇄로 멈춘다.
 
-**수정** (`dlls/winewayland.drv/{wayland_surface.c, window.c, waylanddrv.h}`, `rust/crates/winewayland-rs/src/{policy.rs, geom.rs}`)
-- `winewayland-rs`에 `can_attach_popup_to_toplevel`, `is_standalone_overlay_popup`, `should_skip_minimized_map`, `compute_overlay_layer_layout` 정책·배치 함수를 추가하고 `window.c`에 연결한다.
-- `wayland_surface.c`에 포커스를 뺏지 않고 지정 모니터 위치에 배치하는 `wlr-layer-shell` 오버레이 역할(`wayland_surface_make_overlay_layer`)을 추가한다.
-- 의도적으로 미매핑된 창(`!has_role_obj`)의 `set_window_surface_contents`는 최신 버퍼만 보관하고 `committed = TRUE`를 반환해 flush 스핀을 막는다.
-- `wayland_client_surface_attach`에서 `wl_subsurface` 파괴 전 `wl_surface_attach(NULL)` + `commit`으로 마지막 Vulkan/GL 버퍼 해제를 보장한다.
+**수정** (`dlls/win32u/{vulkan.c, window.c, win32u_private.h}`)
+- acquire: 창 client rect가 없거나 비었거나, 숨기는 중·숨긴 창이거나, 스왑체인을 만든 뒤 숨겼다 보였으면(`unmap_serial` 불일치) `VK_ERROR_OUT_OF_DATE_KHR`.
+- present: 같은 조건이면 호스트 present를 생략하되 wait semaphore 소비와 함께 present fence를 `vkQueueSubmit`으로 시그널하고 `VK_ERROR_OUT_OF_DATE_KHR`.
+- toplevel별 present 상태(진행 중 present 수, 숨기는 중, `unmap_serial`)를 두고, `apply_window_pos`에서 숨김·최소화 전환이면 driver `WindowPosChanged` 전에 진행 중 present가 끝나길 최대 1.5초 기다린다 (niri는 가려진 표면에도 1Hz로 콜백을 보내므로 매핑된 동안에는 끝난다). 창 파괴(`detach_client_surfaces`)도 같다.
 
-**확인**: `WINEDEBUG=+waylanddrv`에서 `using overlay layer`, `skipping map for minimized window` 로그로 확인.
+**확인**: `WINEDEBUG=+vulkan`의 `skipping present to empty/hidden window ..., signaling fence`, `WINEDEBUG=warn+win`에서 `timed out waiting for in-flight present`가 없어야 한다. 멈춤 조사 시 `scripts/wm-freeze-dump` 스택의 `wsi_wl_swapchain_queue_present > wl_display_poll`이 이 증상이다.
 
 ---
 
-## 0014 uiautomationcore-pattern-properties
+## 0013 uiautomationcore-pattern-properties
 
 **문제**: Qt6(카카오톡 등) UI Automation 프로바이더의 `Edit`/`TextArea` 컨트롤에서 `UIA_ValueValuePropertyId` 등 패턴 기반 문자열 프로퍼티를 읽을 수 없다.
 
@@ -203,48 +192,6 @@ Windows의 UAC는 일반 실행 토큰에서 Administrators를 deny-only로 바�
 - `uia_com_client.c`: `uia_element_GetCurrentPropertyValue()`를 `uia_element_GetCurrentPropertyValueEx(..., FALSE, ...)`로 위임한다.
 
 **확인**: `WINEDEBUG=+uiautomation` 및 `IUIAutomationElement::GetCurrentPropertyValue(UIA_ValueValuePropertyId, ...)`로 Qt6 `TextArea` 본문 텍스트 조회 확인.
-
----
-
-## 0015 winewayland-rs-role-reset-configure-fallback
-
-**문제**: 트레이로 숨겼다 다시 연 창이 앱 최소 크기보다 작게 줄어들고, 컴포지터 전체화면 상태에서 숨겼다 열면 예전 위치로 튄다.
-
-**원인**: C `wayland_surface_clear_role`/`make_toplevel`은 `compositor_fullscreen`·`min_track_queried` 등을 초기화하는데, `winewayland-rs`의 `WinState`는 표면이 파괴될 때만 초기화돼 남은 값으로 판단했다. 또 `on_configure`가 실패하면 configure를 ack하지 않고 돌아갔다.
-
-**수정** (`dlls/winewayland.drv/{window.c, wayland_surface.c, waylanddrv.h}`, `rust/crates/winewayland-rs/src/window_state.rs`)
-- `wayland_surface_clear_role`이 `role_generation`을 올리고 FFI로 넘겨, 바뀌면 Rust도 `RoleCleared`로 초기화한다.
-- `on_configure` 실패 시 configure 크기로 기본 리사이즈 후 ack.
-- 배리어 이후 크기 불변 ack는 C의 현재 `processing.serial`이 배리어를 낸 configure와 같을 때만 (앱이 메시지 루프를 돌아 끼어든 configure를 잘못 ack하지 않게).
-
-**확인**: `wm-rust-test` (`role_cleared_by_c_resets_state_on_next_configure` 등).
-
----
-
-## 0016 winewayland-rs-size-limits
-
-**문제·원인**: 이식 작업. `wayland_surface_reconfigure_geometry`의 xdg min/max 크기 결정과 캐시가 C에 남아 있었다.
-
-**수정** (`dlls/winewayland.drv/{wayland_surface.c, window.c, waylanddrv.h}`, `rust/crates/winewayland-rs/src/window_state.rs`)
-- min/max 결정·"바뀐 값만 보내기"(niri configure 루프 방지), 상태 전환 전 제한 해제, `WM_GETMINMAXINFO` 최소 추적 크기를 `WinState`로 옮기고 C는 결과만 `xdg_toplevel_set_min/max_size`로 보낸다.
-- C `wayland_surface`의 `min/max_width`·`min_track_size`·`min_track_queried`를 지우고 `win_data` 소유 `rs_state`를 빌려 쓴다.
-
-**확인**: `wm-rust-test` (`scenario_5`, `fixed_size_window_limits_and_lift_on_state_change`, `size_limits_ffi_resets_cache_for_new_toplevel`).
-
----
-
-## 0017 win32u-present-unmap-sync
-
-**문제**: 카카오톡 알림 팝업이 시간이 지나 사라지는 순간(또는 창을 트레이로 숨기는 순간) 앱 전체가 멈춘다.
-
-**원인**: 창을 숨기면 winewayland가 Wayland 표면을 내리는데, 그때 Qt 렌더 스레드의 DXVK present가 진행 중이면 Mesa(FIFO)가 이전 프레임의 `wl_surface.frame` 콜백을 기다린다. 화면에서 빠진 표면에는 컴포지터가 콜백을 보내지 않아 `dxvk-submit`이 `wl_display_poll`에서 영원히 멈추고, 렌더 스레드와(창을 숨길 때 렌더 스레드를 기다리는) 메인 스레드가 연쇄로 멈춘다. 0012는 client rect가 빈 창만 막았다.
-
-**수정** (`dlls/win32u/{window.c, vulkan.c, win32u_private.h}`)
-- toplevel별 present 상태(진행 중 present 수, 숨기는 중, `unmap_serial`)를 둔다.
-- `apply_window_pos`에서 숨김·최소화 전환이면 driver `WindowPosChanged` 전에 진행 중 present가 끝나길 최대 1.5초 기다린다 (niri는 가려진 표면에도 1Hz로 콜백을 보내므로 매핑된 동안에는 끝난다). 창 파괴(`detach_client_surfaces`)도 같다.
-- 숨기는 중이거나 숨긴 창의 present는 0012와 같은 방식으로 생략(fence 시그널, `OUT_OF_DATE`)하고, acquire도 `OUT_OF_DATE`. 다시 보이면 `unmap_serial`이 달라져 DXVK가 스왑체인을 새로 만든다.
-
-**확인**: `WINEDEBUG=warn+win`에서 `timed out waiting for in-flight present`가 없어야 한다. 멈춤 조사 시 `scripts/wm-freeze-dump`의 스택에서 `wsi_wl_swapchain_queue_present > wl_display_poll`이 이 증상이다.
 
 ---
 

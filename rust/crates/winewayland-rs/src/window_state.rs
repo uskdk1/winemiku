@@ -85,12 +85,12 @@ pub struct WinState {
     pub min_track: (i32, i32),
     pub min_track_queried: bool,
 
-    // 마지막으로 xdg_toplevel에 보낸 min/max 크기 캐시 (niri configure 루프 방지, 0013)
+    // 마지막으로 xdg_toplevel에 보낸 min/max 크기 캐시 (niri configure 루프 방지)
     // `None` = 이 toplevel에 아직 보낸 적 없음 (C의 옛 `-1` 표시와 같음)
     pub sent_min: Option<(i32, i32)>,
     pub sent_max: Option<(i32, i32)>,
 
-    // SetRawWindowPos 배리어 직전 스냅샷 (AfterSetRawWindowPos에서 크기 불변 ack 판정용, 0022)
+    // SetRawWindowPos 배리어 직전 스냅샷 (AfterSetRawWindowPos에서 크기 불변 ack 판정용)
     pub pending_ack_serial: u32,
     pub prev_visible_size: (i32, i32),
 
@@ -141,21 +141,15 @@ pub enum Event {
         work_changed: bool,
         work_moved: RawRect,
     },
-    /// `WAYLAND_WindowPosChanged` 진입 시 상태 동기화.
-    WinPosChanged {
-        window_rect: Win32Rect,
-        is_fullscreen: bool,
-        resizeable: bool,
-        minimized: bool,
-        desired_state: u32,
-        scale: f64,
-    },
+    /// `WAYLAND_WindowPosChanged`: Win32 쪽 창이 더는 모니터를 덮지 않으면(앱이 스스로 줄임)
+    /// 컴포지터 주도 전체화면 표시를 푼다. 창 크기·상태·배율은 configure 때 C 값으로 다시 맞추므로 여기서 받지 않는다.
+    Win32FullscreenChanged { is_fullscreen: bool },
     /// `WM_GETMINMAXINFO` 조회 결과 반영 (surface 논리 좌표).
     MinTrackUpdated {
         width: i32,
         height: i32,
     },
-    /// `SetRawWindowPos` 배리어 직후 크기 불변 ack/commit 여부 판단 (0022).
+    /// `SetRawWindowPos` 배리어 직후 크기 불변 ack/commit 여부 판단.
     ///
     /// `expected_serial`은 이 배리어를 낸 configure의 serial, `live_serial`은 지금 C
     /// `surface->processing.serial`. 앱이 `WM_GETMINMAXINFO` 등을 처리하며 메시지 루프를 돌아
@@ -169,7 +163,7 @@ pub enum Event {
         content_h: i32,
         processing_processed: bool,
     },
-    /// `wayland_surface_reconfigure_geometry` 시점의 min/max 전송 여부 계산 (0013).
+    /// `wayland_surface_reconfigure_geometry` 시점의 min/max 전송 여부 계산.
     /// 바뀐 값만 보낸다: niri 등은 min/max 요청마다 configure로 답해 루프가 돈다.
     UpdateSizeLimits {
         geom_w: i32,
@@ -184,23 +178,21 @@ pub enum Event {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
-    /// `SC_RESTORE` 우회 경로: 즉시 ack 후 `WM_SYSCOMMAND(SC_RESTORE)` 전송 (0009).
+    /// `SC_RESTORE` 우회 경로: 즉시 ack 후 `WM_SYSCOMMAND(SC_RESTORE)` 전송.
     AckAndRestore { serial: u32 },
-    /// `WM_GETMINMAXINFO` 조회 (0022).
+    /// `WM_GETMINMAXINFO` 조회.
     QueryMinTrack,
     /// `WM_ENTERSIZEMOVE` 전송.
     SendEnterSizeMove,
     /// `WM_EXITSIZEMOVE` 전송.
     SendExitSizeMove,
-    /// `GWL_STYLE`의 `WS_MAXIMIZE` 비트 토글.
-    ToggleMaximizeStyle,
     /// **배리어 명령**: 항상 명령 배치의 마지막에 위치. C가 락 해제 후 실행.
     SetRawWindowPos { rect: Win32Rect, flags: u32 },
-    /// 크기 불변 시 즉시 ack + `wl_surface_commit` (0022).
+    /// 크기 불변 시 즉시 ack + `wl_surface_commit`.
     ReconfigureAndCommit,
-    /// `xdg_toplevel_set_min_size` (캐시와 다를 때만 발행, 0013).
+    /// `xdg_toplevel_set_min_size` (캐시와 다를 때만 발행).
     SetMinSize { width: i32, height: i32 },
-    /// `xdg_toplevel_set_max_size` (캐시와 다를 때만 발행, 0013).
+    /// `xdg_toplevel_set_max_size` (캐시와 다를 때만 발행).
     SetMaxSize { width: i32, height: i32 },
 }
 
@@ -265,23 +257,9 @@ pub fn step(state: &mut WinState, ev: Event) -> Result<Vec<Command>, StepError> 
             state.pending_ack_serial = 0;
         }
 
-        Event::WinPosChanged {
-            window_rect,
-            is_fullscreen,
-            resizeable,
-            minimized,
-            desired_state,
-            scale,
-        } => {
-            state.window.rect = window_rect;
-            state.window.resizeable = resizeable;
-            state.window.minimized = minimized;
-            state.window.state = desired_state;
-            if scale > 0.0 {
-                state.window.scale = scale;
-            }
-            // 기존 window.c:654 동작 그대로 (별도 커밋에서 개선 검토)
-            if !is_fullscreen && state.compositor_fullscreen {
+        Event::Win32FullscreenChanged { is_fullscreen } => {
+            // 이식 전 window.c 동작 그대로 (앱의 일시적 크기 변경에도 풀리는 한계는 별도 검토)
+            if !is_fullscreen {
                 state.compositor_fullscreen = false;
             }
         }
@@ -316,7 +294,7 @@ pub fn step(state: &mut WinState, ev: Event) -> Result<Vec<Command>, StepError> 
             };
             state.requested = SurfaceConfig::default();
 
-            // 1. 컴포지터 주도 전체화면 진입 감지 (0021)
+            // 1. 컴포지터 주도 전체화면 진입 감지
             if (cfg_state & STATE_FULLSCREEN) != 0
                 && !state.compositor_fullscreen
                 && (state.current.state & STATE_FULLSCREEN) == 0
@@ -346,7 +324,7 @@ pub fn step(state: &mut WinState, ev: Event) -> Result<Vec<Command>, StepError> 
                     if !saved.is_empty() {
                         saved_rect = saved;
                         if (cfg_state & STATE_MAXIMIZED) != 0 && (cur_style & WS_MAXIMIZE) != 0 {
-                            // 전체화면 -> 최대화 복귀 시 프레임 오버행 유지 (0021)
+                            // 전체화면 -> 최대화 복귀 시 프레임 오버행 유지
                             use_saved_rect = true;
                             move_win = true;
                         } else if cfg_state == 0 && (cur_style & WS_MAXIMIZE) == 0 {
@@ -401,7 +379,7 @@ pub fn step(state: &mut WinState, ev: Event) -> Result<Vec<Command>, StepError> 
                 }
             }
 
-            // 2. 최소화 복원 / 크기 없는 unmaximize -> SC_RESTORE 우회 (0009, 0021)
+            // 2. 최소화 복원 / 크기 없는 unmaximize -> SC_RESTORE 우회
             let mut restoring = state.window.rect.0.left <= -32000
                 && state.window.rect.0.top <= -32000
                 && state.window.minimized;
@@ -473,7 +451,7 @@ pub fn step(state: &mut WinState, ev: Event) -> Result<Vec<Command>, StepError> 
                 r
             };
 
-            // 4. 최소 크기 조회 (0022)
+            // 4. 최소 크기 조회
             let query_min_track = state.window.resizeable
                 && (needs_enter_size_move
                     || (!state.min_track_queried
@@ -498,11 +476,7 @@ pub fn step(state: &mut WinState, ev: Event) -> Result<Vec<Command>, StepError> 
                 flags |= SWP_NOSIZE;
             }
 
-            if ((cfg_state & STATE_MAXIMIZED) == 0) != ((cur_style & WS_MAXIMIZE) == 0)
-                && (cfg_state & STATE_FULLSCREEN) == 0
-            {
-                push_cmd(&mut cmds, Command::ToggleMaximizeStyle)?;
-            }
+            // WS_MAXIMIZE 비트 맞추기는 C가 WM_GETMINMAXINFO 등을 보낸 뒤의 최신 스타일로 직접 한다.
 
             if (cfg_state & (STATE_MAXIMIZED | STATE_FULLSCREEN | STATE_TILED)) != 0 {
                 flags |= SWP_NOSENDCHANGING;
@@ -637,12 +611,9 @@ pub struct ConfigureDecision {
     pub query_min_track: u32,
     pub enter_size_move: u32,
     pub exit_size_move: u32,
-    pub toggle_maximize: u32,
     pub has_set_pos: u32,
     pub set_pos_rect: RawRect,
     pub set_pos_flags: u32,
-    pub compositor_fullscreen: u32,
-    pub resizing: u32,
 }
 
 /// C가 그사이 역할을 해제했으면(창 숨김 후 재매핑 등, `role_generation` 변경)
@@ -713,31 +684,59 @@ pub unsafe extern "C" fn winewayland_win_state_role_cleared(ptr: *mut WinState) 
     });
 }
 
+/// `WAYLAND_WindowPosChanged`: Win32 창의 전체화면(모니터를 덮음) 여부를 알린다.
 #[no_mangle]
-pub unsafe extern "C" fn winewayland_win_state_on_win_pos_changed(
+pub unsafe extern "C" fn winewayland_win_state_set_win32_fullscreen(
     ptr: *mut WinState,
-    window_rect: RawRect,
+    role_generation: u32,
     is_fullscreen: u32,
-    resizeable: u32,
-    minimized: u32,
-    desired_state: u32,
-    scale: f64,
 ) {
-    ffi_guard("winewayland_win_state_on_win_pos_changed", (), || {
+    ffi_guard("winewayland_win_state_set_win32_fullscreen", (), || {
         if let Some(st) = ptr.as_mut() {
+            sync_role_generation(st, role_generation);
             let _ = step(
                 st,
-                Event::WinPosChanged {
-                    window_rect: Win32Rect(window_rect),
+                Event::Win32FullscreenChanged {
                     is_fullscreen: is_fullscreen != 0,
-                    resizeable: resizeable != 0,
-                    minimized: minimized != 0,
-                    desired_state,
-                    scale,
                 },
             );
         }
     });
+}
+
+/// 컴포지터가 주도한 전체화면인지 (C `wayland_win_data_get_config`가 FULLSCREEN 상태 유지에 쓴다).
+/// 이 상태의 유일한 원본은 `WinState`다.
+#[no_mangle]
+pub unsafe extern "C" fn winewayland_win_state_compositor_fullscreen(
+    ptr: *mut WinState,
+    role_generation: u32,
+) -> u32 {
+    ffi_guard("winewayland_win_state_compositor_fullscreen", 0, || {
+        let Some(st) = ptr.as_mut() else { return 0 };
+        sync_role_generation(st, role_generation);
+        u32::from(st.compositor_fullscreen)
+    })
+}
+
+/// C `wayland_surface_config_is_compatible`의 본체 (C는 이 함수를 부르기만 한다).
+#[no_mangle]
+pub extern "C" fn winewayland_config_is_compatible(
+    cfg_state: u32,
+    cfg_width: i32,
+    cfg_height: i32,
+    surface_width: i32,
+    surface_height: i32,
+    window_state: u32,
+) -> i32 {
+    ffi_guard("winewayland_config_is_compatible", 0, || {
+        let cfg = SurfaceConfig {
+            state: cfg_state,
+            width: cfg_width,
+            height: cfg_height,
+            ..Default::default()
+        };
+        i32::from(config_is_compatible(&cfg, surface_width, surface_height, window_state))
+    })
 }
 
 #[no_mangle]
@@ -800,7 +799,6 @@ pub unsafe extern "C" fn winewayland_win_state_on_configure(
                 Command::QueryMinTrack => dec.query_min_track = 1,
                 Command::SendEnterSizeMove => dec.enter_size_move = 1,
                 Command::SendExitSizeMove => dec.exit_size_move = 1,
-                Command::ToggleMaximizeStyle => dec.toggle_maximize = 1,
                 Command::SetRawWindowPos { rect, flags } => {
                     dec.has_set_pos = 1;
                     dec.set_pos_rect = rect.0;
@@ -809,8 +807,6 @@ pub unsafe extern "C" fn winewayland_win_state_on_configure(
                 _ => {}
             }
         }
-        dec.compositor_fullscreen = if st.compositor_fullscreen { 1 } else { 0 };
-        dec.resizing = if st.resizing { 1 } else { 0 };
         0
     })
 }
@@ -933,7 +929,7 @@ mod tests {
 
     #[test]
     fn scenario_1_fl_studio_borderless_maximize_and_restore() {
-        // 0012/0013: 테두리 없는 최대화 창이 maximize configure -> unmaximize configure를 거침
+        // 테두리 없는 최대화 창이 maximize configure -> unmaximize configure를 거침
         let mut st = WinState::default();
         st.window.resizeable = true;
         let normal = Win32Rect::new(100, 100, 1100, 700);
@@ -958,7 +954,6 @@ mod tests {
         .unwrap();
 
         assert!(cmds.len() <= MAX_COMMANDS);
-        assert!(cmds.contains(&Command::ToggleMaximizeStyle));
         assert_eq!(
             cmds.last(),
             Some(&Command::SetRawWindowPos {
@@ -974,7 +969,7 @@ mod tests {
 
     #[test]
     fn scenario_2_compositor_fullscreen_enter_and_leave_restores_size() {
-        // 0010/0021: 컴포지터 전체화면 진입 시 원래 rect 저장 -> 이탈 시 원래 크기 복원
+        // 컴포지터 전체화면 진입 시 원래 rect 저장 -> 이탈 시 원래 크기 복원
         let mut st = WinState::default();
         let orig = Win32Rect::new(200, 150, 1000, 750);
         st.window.rect = orig;
@@ -1031,7 +1026,7 @@ mod tests {
 
     #[test]
     fn scenario_3_fullscreen_back_to_maximized_keeps_frame_overhang() {
-        // 0021: 최대화(프레임 오버행 포함) -> 전체화면 -> 최대화 복귀 시 오버행 rect 유지
+        // 최대화(프레임 오버행 포함) -> 전체화면 -> 최대화 복귀 시 오버행 rect 유지
         let mut st = WinState::default();
         let max_overhang = Win32Rect::new(-8, 24, 1928, 1088);
         st.window.rect = max_overhang;
@@ -1081,7 +1076,7 @@ mod tests {
 
     #[test]
     fn scenario_4_unmaximize_without_size_triggers_sc_restore() {
-        // 0009: 최대화 상태에서 컴포지터가 state=0, 0x0으로 unmaximize하면 SC_RESTORE로 우회
+        // 최대화 상태에서 컴포지터가 state=0, 0x0으로 unmaximize하면 SC_RESTORE로 우회
         let mut st = WinState::default();
         st.window.state = STATE_MAXIMIZED;
         st.current.state = STATE_MAXIMIZED;
@@ -1109,7 +1104,7 @@ mod tests {
 
     #[test]
     fn scenario_5_niri_min_max_cache_prevents_configure_loop() {
-        // 0013: 동일한 min/max 값은 두 번째 호출에서 xdg_toplevel_set_min/max_size를 다시 보내지 않음
+        // 동일한 min/max 값은 두 번째 호출에서 xdg_toplevel_set_min/max_size를 다시 보내지 않음
         let mut st = WinState::default();
         st.window.resizeable = true;
         st.min_track = (400, 300);
@@ -1217,7 +1212,7 @@ mod tests {
 
     #[test]
     fn scenario_6_clamped_min_size_unchanged_acks_immediately() {
-        // 0022: 리사이즈 중 최소 크기에 걸려 크기가 안 변하면 AfterSetRawWindowPos에서 즉시 ack/commit
+        // 리사이즈 중 최소 크기에 걸려 크기가 안 변하면 AfterSetRawWindowPos에서 즉시 ack/commit
         let mut st = WinState::default();
         st.window.resizeable = true;
         let cur = Win32Rect::new(100, 100, 500, 400);
@@ -1322,6 +1317,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn win32_unfullscreen_clears_compositor_fullscreen() {
+        // 앱이 창을 스스로 줄여 더는 모니터를 덮지 않으면 컴포지터 전체화면 표시를 푼다 (이식 전 window.c 동작)
+        let ptr = winewayland_win_state_new();
+        let mut dec = ConfigureDecision::default();
+        let normal = Win32Rect::new(100, 100, 900, 700);
+        let inp = configure_input(2, STATE_FULLSCREEN, 1920, 1080, normal, 1);
+        assert_eq!(unsafe { winewayland_win_state_on_configure(ptr, &inp, &mut dec) }, 0);
+        assert_eq!(unsafe { winewayland_win_state_compositor_fullscreen(ptr, 1) }, 1);
+
+        unsafe { winewayland_win_state_set_win32_fullscreen(ptr, 1, 1) };
+        assert_eq!(unsafe { winewayland_win_state_compositor_fullscreen(ptr, 1) }, 1);
+        unsafe { winewayland_win_state_set_win32_fullscreen(ptr, 1, 0) };
+        assert_eq!(unsafe { winewayland_win_state_compositor_fullscreen(ptr, 1) }, 0);
+
+        unsafe { winewayland_win_state_free(ptr) };
+    }
+
+    #[test]
+    fn config_is_compatible_ffi_matches_c_rules() {
+        // 전체화면은 항상 호환, 최대화는 상태가 같고 configure 크기 이상이어야 함
+        assert_eq!(winewayland_config_is_compatible(STATE_FULLSCREEN, 800, 600, 1920, 1080, 0), 1);
+        assert_eq!(winewayland_config_is_compatible(STATE_MAXIMIZED, 800, 600, 800, 600, STATE_MAXIMIZED), 1);
+        assert_eq!(winewayland_config_is_compatible(STATE_MAXIMIZED, 800, 600, 799, 600, STATE_MAXIMIZED), 0);
+        assert_eq!(winewayland_config_is_compatible(STATE_MAXIMIZED, 800, 600, 800, 600, 0), 0);
+        assert_eq!(winewayland_config_is_compatible(0, 800, 600, 100, 100, STATE_MAXIMIZED), 0);
+        assert_eq!(winewayland_config_is_compatible(0, 800, 600, 100, 100, 0), 1);
+    }
+
     fn configure_input(serial: u32, state: u32, w: i32, h: i32, win: Win32Rect, role_gen: u32) -> ConfigureInput {
         let mon = mon_1080p();
         ConfigureInput {
@@ -1360,7 +1384,7 @@ mod tests {
         // 컴포지터 주도 전체화면 진입
         let inp = configure_input(2, STATE_FULLSCREEN, 1920, 1080, normal, 1);
         assert_eq!(unsafe { winewayland_win_state_on_configure(ptr, &inp, &mut dec) }, 0);
-        assert_eq!(dec.compositor_fullscreen, 1);
+        assert_eq!(unsafe { winewayland_win_state_compositor_fullscreen(ptr, 1) }, 1);
         assert!(st.min_track_queried);
 
         // 같은 역할 안에서는 다시 조회하지 않음
@@ -1373,7 +1397,7 @@ mod tests {
         let inp = configure_input(1, 0, 0, 0, normal, 3);
         assert_eq!(unsafe { winewayland_win_state_on_configure(ptr, &inp, &mut dec) }, 0);
         assert_eq!(dec.query_min_track, 1);
-        assert_eq!(dec.compositor_fullscreen, 0);
+        assert_eq!(unsafe { winewayland_win_state_compositor_fullscreen(ptr, 3) }, 0);
         assert_eq!(dec.is_restore, 0);
         assert_eq!(dec.has_set_pos, 1);
         assert_ne!(dec.set_pos_flags & SWP_NOMOVE, 0);

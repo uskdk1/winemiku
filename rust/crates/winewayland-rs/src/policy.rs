@@ -45,7 +45,7 @@ pub struct ManagedInput {
     pub was_managed: u32,
 }
 
-/// `window.c`의 `is_window_managed()` + `keep_managed`(0014)와 동일한 판단.
+/// `window.c`의 `is_window_managed()` + `keep_managed`와 동일한 판단.
 pub fn decide_window_managed(input: ManagedInput) -> bool {
     let base = decide_window_managed_base(input);
     if !base && (input.style & WS_VISIBLE) != 0 {
@@ -55,7 +55,7 @@ pub fn decide_window_managed(input: ManagedInput) -> bool {
     }
 }
 
-/// `window.c`의 `is_window_managed()` 순수 본문 (0003, 0023, 0026 반영).
+/// `window.c`의 `is_window_managed()` 순수 본문.
 pub fn decide_window_managed_base(input: ManagedInput) -> bool {
     let style = input.style;
     let ex_style = input.ex_style;
@@ -66,7 +66,7 @@ pub fn decide_window_managed_base(input: ManagedInput) -> bool {
     if (style & (WS_CHILD | WS_POPUP)) == WS_CHILD {
         return false;
     }
-    // 2. 테두리 없는 WS_POPUP | WS_CHILD 그림자/장식 창 (0026)
+    // 2. 테두리 없는 WS_POPUP | WS_CHILD 그림자/장식 창
     if (style & WS_CHILD) != 0
         && (style & WS_CAPTION) != WS_CAPTION
         && (style & (WS_THICKFRAME | WS_SYSMENU)) == 0
@@ -74,11 +74,11 @@ pub fn decide_window_managed_base(input: ManagedInput) -> bool {
     {
         return false;
     }
-    // 3. 클릭 통과 layered 오버레이 (0026)
+    // 3. 클릭 통과 layered 오버레이
     if (ex_style & (WS_EX_LAYERED | WS_EX_TRANSPARENT)) == (WS_EX_LAYERED | WS_EX_TRANSPARENT) {
         return false;
     }
-    // 4. 테두리 없는 WS_EX_TOPMOST 팝업 (LINE 커스텀 컨텍스트 메뉴 등, 0023)
+    // 4. 테두리 없는 WS_EX_TOPMOST 팝업 (LINE 커스텀 컨텍스트 메뉴 등)
     if (style & WS_POPUP) != 0
         && (ex_style & WS_EX_TOPMOST) != 0
         && !fullscreen
@@ -92,7 +92,7 @@ pub fn decide_window_managed_base(input: ManagedInput) -> bool {
     if (swp_flags & (SWP_NOACTIVATE | SWP_HIDEWINDOW)) == 0 {
         return true;
     }
-    // 6. WS_EX_NOACTIVATE 팝업(메뉴·툴팁, Qt frameless 메뉴 포함)은 비관리 (0003)
+    // 6. WS_EX_NOACTIVATE 팝업(메뉴·툴팁, Qt frameless 메뉴 포함)은 비관리
     if (style & WS_POPUP) != 0 && (ex_style & WS_EX_NOACTIVATE) != 0 {
         return false;
     }
@@ -122,7 +122,7 @@ pub fn decide_window_managed_base(input: ManagedInput) -> bool {
     false
 }
 
-/// `window.c`의 `data->resizeable` 판정 (0013).
+/// `window.c`의 `data->resizeable` 판정.
 pub fn decide_window_resizeable(style: u32) -> bool {
     (style & (WS_THICKFRAME | WS_MAXIMIZE | WS_MAXIMIZEBOX)) != 0
 }
@@ -255,7 +255,7 @@ mod tests {
 
     #[test]
     fn qt_noactivate_menu_with_caption_is_unmanaged() {
-        // 0003: Qt frameless 메뉴는 WS_CAPTION을 달고 있어도 WS_POPUP + WS_EX_NOACTIVATE면 비관리
+        // Qt frameless 메뉴는 WS_CAPTION을 달고 있어도 WS_POPUP + WS_EX_NOACTIVATE면 비관리
         let input = ManagedInput {
             style: WS_POPUP | WS_CAPTION | WS_VISIBLE,
             ex_style: WS_EX_NOACTIVATE,
@@ -267,7 +267,7 @@ mod tests {
 
     #[test]
     fn line_topmost_borderless_menu_is_unmanaged_even_if_activated() {
-        // 0023: SWP_NOACTIVATE 없이 떠도 테두리 없는 WS_EX_TOPMOST 팝업은 비관리
+        // SWP_NOACTIVATE 없이 떠도 테두리 없는 WS_EX_TOPMOST 팝업은 비관리
         let input = ManagedInput {
             style: WS_POPUP | WS_VISIBLE,
             ex_style: WS_EX_TOPMOST,
@@ -279,7 +279,7 @@ mod tests {
 
     #[test]
     fn shadow_popup_child_and_clickthrough_are_unmanaged() {
-        // 0026: 그림자 창 (WS_POPUP | WS_CHILD) 및 클릭 통과 layered 오버레이
+        // 그림자 창 (WS_POPUP | WS_CHILD) 및 클릭 통과 layered 오버레이
         let shadow = ManagedInput {
             style: WS_POPUP | WS_CHILD | WS_VISIBLE,
             ..Default::default()
@@ -296,7 +296,7 @@ mod tests {
 
     #[test]
     fn visible_managed_window_stays_managed_when_deactivated() {
-        // 0014: 보이는 동안 기존에 managed였던 창은 비활성화돼도 managed 유지
+        // 보이는 동안 기존에 managed였던 창은 비활성화돼도 managed 유지
         let input = ManagedInput {
             style: WS_POPUP | WS_VISIBLE,
             swp_flags: SWP_NOACTIVATE,
@@ -308,7 +308,7 @@ mod tests {
 
     #[test]
     fn borderless_maximizebox_window_is_resizeable() {
-        // 0013: FL Studio 같은 테두리 없는 최대화 버튼 창도 resizeable
+        // FL Studio 같은 테두리 없는 최대화 버튼 창도 resizeable
         assert!(decide_window_resizeable(WS_POPUP | WS_MAXIMIZEBOX));
         assert!(decide_window_resizeable(WS_POPUP | WS_MAXIMIZE));
         assert!(!decide_window_resizeable(WS_POPUP | WS_CAPTION));

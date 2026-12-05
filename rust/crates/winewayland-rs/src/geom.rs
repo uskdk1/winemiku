@@ -45,7 +45,7 @@ impl Win32Rect {
 }
 
 /// Wayland toplevel의 가상 Win32 좌표가 리사이즈로 모니터 밖으로 밀려나면
-/// wineserver가 클릭을 잘라내므로 모니터 안쪽으로 끌어당긴다 (0021).
+/// wineserver가 클릭을 잘라내므로 모니터 안쪽으로 끌어당긴다.
 /// 반환: `(보정된 rect, 실제로 이동했는지 여부)`.
 pub fn clamp_rect_to_monitor(rect: Win32Rect, monitor: Win32Rect) -> (Win32Rect, bool) {
     let mut dx = 0;
@@ -69,21 +69,6 @@ pub fn clamp_rect_to_monitor(rect: Win32Rect, monitor: Win32Rect) -> (Win32Rect,
     } else {
         (rect, false)
     }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn winewayland_geom_clamp_to_monitor(
-    rect: RawRect,
-    monitor: RawRect,
-    out_rect: *mut RawRect,
-) -> i32 {
-    ffi_guard("winewayland_geom_clamp_to_monitor", 0, || {
-        let (clamped, moved) = clamp_rect_to_monitor(Win32Rect(rect), Win32Rect(monitor));
-        if !out_rect.is_null() {
-            *out_rect = clamped.0;
-        }
-        if moved { 1 } else { 0 }
-    })
 }
 
 /// `zwlr_layer_surface_v1::anchor` 비트마스크 (`wlr-layer-shell-unstable-v1`).
