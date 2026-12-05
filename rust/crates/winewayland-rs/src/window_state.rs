@@ -55,11 +55,12 @@ impl WindowConfig {
         ((w as f64 * s).round() as i32, (h as f64 * s).round() as i32)
     }
 
+    /// C `map_rect_to_surface`와 같게 각 변을 따로 반올림한 뒤 폭·높이를 구한다.
+    /// (폭을 한 번에 반올림하면 분수 배율에서 1px 어긋나 `cw == width` 같은 정확 비교가 달라진다)
     fn map_rect_to_surface(&self, r: Win32Rect) -> (i32, i32) {
         let s = if self.scale > 0.0 { self.scale } else { 1.0 };
-        let w = ((r.0.right - r.0.left) as f64 / s).round() as i32;
-        let h = ((r.0.bottom - r.0.top) as f64 / s).round() as i32;
-        (w, h)
+        let map = |v: i32| (v as f64 / s).round() as i32;
+        (map(r.0.right) - map(r.0.left), map(r.0.bottom) - map(r.0.top))
     }
 }
 
@@ -154,7 +155,13 @@ pub enum Event {
         height: i32,
     },
     /// `SetRawWindowPos` 배리어 직후 크기 불변 ack/commit 여부 판단 (0022).
+    ///
+    /// `expected_serial`은 이 배리어를 낸 configure의 serial, `live_serial`은 지금 C
+    /// `surface->processing.serial`. 앱이 `WM_GETMINMAXINFO` 등을 처리하며 메시지 루프를 돌아
+    /// 그사이 다른 configure가 처리됐으면 둘이 달라지므로 ack하지 않는다 (이식 전 C와 동일).
     AfterSetRawWindowPos {
+        expected_serial: u32,
+        live_serial: u32,
         visible_w: i32,
         visible_h: i32,
         content_w: i32,
@@ -205,16 +212,19 @@ fn push_cmd(out: &mut Vec<Command>, cmd: Command) -> Result<(), StepError> {
     Ok(())
 }
 
+/// C `wayland_surface_config_is_compatible`과 동일.
+///
+/// 전체화면은 창이 더 커도 surface geometry로 잘라 보여 줄 수 있으므로 항상 호환이고,
+/// 그 밖에는 최대화 상태가 같아야 하며 최대화면 configure 크기보다 작으면 안 된다.
 fn config_is_compatible(cfg: &SurfaceConfig, surface_w: i32, surface_h: i32, win_state: u32) -> bool {
-    if (cfg.state & STATE_MAXIMIZED) != 0 && (win_state & STATE_MAXIMIZED) == 0 {
-        return false;
-    }
-    if (cfg.state & STATE_FULLSCREEN) != 0 && (win_state & STATE_FULLSCREEN) == 0 {
-        return false;
-    }
     if (cfg.state & STATE_FULLSCREEN) != 0 {
-        return (cfg.width == 0 || surface_w <= cfg.width)
-            && (cfg.height == 0 || surface_h <= cfg.height);
+        return true;
+    }
+    if (win_state & STATE_MAXIMIZED) != (cfg.state & STATE_MAXIMIZED) {
+        return false;
+    }
+    if (cfg.state & STATE_MAXIMIZED) != 0 && (surface_w < cfg.width || surface_h < cfg.height) {
+        return false;
     }
     true
 }
@@ -505,6 +515,8 @@ pub fn step(state: &mut WinState, ev: Event) -> Result<Vec<Command>, StepError> 
         }
 
         Event::AfterSetRawWindowPos {
+            expected_serial,
+            live_serial,
             visible_w,
             visible_h,
             content_w,
@@ -513,6 +525,8 @@ pub fn step(state: &mut WinState, ev: Event) -> Result<Vec<Command>, StepError> 
         } => {
             let (prev_w, prev_h) = state.prev_visible_size;
             if state.pending_ack_serial != 0
+                && state.pending_ack_serial == expected_serial
+                && live_serial == expected_serial
                 && state.processing.serial == state.pending_ack_serial
                 && processing_processed
                 && visible_w == prev_w
@@ -745,6 +759,8 @@ pub unsafe extern "C" fn winewayland_win_state_on_configure(
 #[no_mangle]
 pub unsafe extern "C" fn winewayland_win_state_on_after_set_pos(
     ptr: *mut WinState,
+    expected_serial: u32,
+    live_serial: u32,
     visible_w: i32,
     visible_h: i32,
     content_w: i32,
@@ -756,6 +772,8 @@ pub unsafe extern "C" fn winewayland_win_state_on_after_set_pos(
         match step(
             st,
             Event::AfterSetRawWindowPos {
+                expected_serial,
+                live_serial,
                 visible_w,
                 visible_h,
                 content_w,
@@ -1019,10 +1037,29 @@ mod tests {
         assert!(cmds.contains(&Command::SendEnterSizeMove));
         assert!(matches!(cmds.last(), Some(Command::SetRawWindowPos { .. })));
 
+        // 그사이 다른 configure가 처리됐으면(C processing serial이 바뀜) ack하지 않는다
+        let mut nested = st.clone();
+        let after = step(
+            &mut nested,
+            Event::AfterSetRawWindowPos {
+                expected_serial: 40,
+                live_serial: 41,
+                visible_w: 400,
+                visible_h: 300,
+                content_w: 400,
+                content_h: 300,
+                processing_processed: true,
+            },
+        )
+        .unwrap();
+        assert!(after.is_empty());
+
         // 앱이 최소 크기(400x300)로 막아 visible 크기가 그대로인 경우
         let after = step(
             &mut st,
             Event::AfterSetRawWindowPos {
+                expected_serial: 40,
+                live_serial: 40,
                 visible_w: 400,
                 visible_h: 300,
                 content_w: 400,
@@ -1033,6 +1070,49 @@ mod tests {
         .unwrap();
         assert_eq!(after, vec![Command::ReconfigureAndCommit]);
         assert_eq!(st.current.serial, 40);
+    }
+
+    #[test]
+    fn surface_mapping_rounds_each_edge_like_c() {
+        // C map_rect_to_surface: round(2/1.25)=2, round(803/1.25)=642 -> 640 (폭을 한 번에 반올림하면 641)
+        let cfg = WindowConfig {
+            scale: 1.25,
+            ..Default::default()
+        };
+        assert_eq!(cfg.map_rect_to_surface(Win32Rect::new(2, 0, 803, 100)), (640, 80));
+    }
+
+    #[test]
+    fn staying_fullscreen_keeps_app_size_even_if_larger() {
+        // C wayland_surface_config_is_compatible: 전체화면 configure는 항상 호환 →
+        // 앱이 고집하는 전체화면 크기(컴포지터 크기보다 커도)를 강제로 줄이지 않는다
+        let mut st = WinState::default();
+        let full = Win32Rect::new(0, 0, 1920, 1080);
+        st.window.rect = full;
+        st.window.state = STATE_FULLSCREEN;
+        st.current.state = STATE_FULLSCREEN;
+
+        let cmds = step(
+            &mut st,
+            Event::Configure {
+                serial: 50,
+                state: STATE_FULLSCREEN,
+                width: 1920,
+                height: 1048,
+                cur_style: 0,
+                cur_window_rect: full,
+                cur_client_rect: full,
+                cur_visible_rect: full,
+                monitor: Some(mon_1080p()),
+                work_changed: false,
+                work_moved: RawRect::default(),
+            },
+        )
+        .unwrap();
+        match cmds.last() {
+            Some(Command::SetRawWindowPos { flags, .. }) => assert_ne!(flags & SWP_NOSIZE, 0),
+            other => panic!("unexpected {other:?}"),
+        }
     }
 
     fn configure_input(serial: u32, state: u32, w: i32, h: i32, win: Win32Rect, role_gen: u32) -> ConfigureInput {

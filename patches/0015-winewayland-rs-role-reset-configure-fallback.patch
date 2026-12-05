@@ -23,7 +23,7 @@ index 7d06a5d..790963a 100644
      enum wayland_surface_role role;
      union
 diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
-index 60419ae..2ac7aab 100644
+index 60419ae..e7e57a4 100644
 --- a/dlls/winewayland.drv/window.c
 +++ b/dlls/winewayland.drv/window.c
 @@ -71,7 +71,7 @@ extern int32_t winewayland_geom_clamp_to_monitor(struct wayland_rs_rect rect,
@@ -43,7 +43,18 @@ index 60419ae..2ac7aab 100644
  };
  
  struct wayland_rs_configure_decision
-@@ -948,12 +949,35 @@ static void wayland_configure_window(HWND hwnd)
+@@ -120,7 +121,9 @@ extern void winewayland_win_state_on_win_pos_changed(void *ptr, struct wayland_r
+ extern int32_t winewayland_win_state_on_configure(void *ptr,
+                                                   const struct wayland_rs_configure_input *input,
+                                                   struct wayland_rs_configure_decision *out);
+-extern int32_t winewayland_win_state_on_after_set_pos(void *ptr, int32_t visible_w, int32_t visible_h,
++extern int32_t winewayland_win_state_on_after_set_pos(void *ptr, uint32_t expected_serial,
++                                                      uint32_t live_serial,
++                                                      int32_t visible_w, int32_t visible_h,
+                                                       int32_t content_w, int32_t content_h,
+                                                       uint32_t processing_processed);
+ 
+@@ -948,12 +951,35 @@ static void wayland_configure_window(HWND hwnd)
      rs_inp.window_scale = surface->window.scale;
      rs_inp.window_resizeable = surface->window.resizeable ? 1 : 0;
      rs_inp.window_minimized = surface->window.minimized ? 1 : 0;
@@ -80,3 +91,13 @@ index 60419ae..2ac7aab 100644
          return;
      }
  
+@@ -1021,7 +1047,8 @@ static void wayland_configure_window(HWND hwnd)
+             int cur_vis_h = data->rects.visible.bottom - data->rects.visible.top;
+ 
+             if (winewayland_win_state_on_after_set_pos(
+-                    data->rs_state, cur_vis_w, cur_vis_h,
++                    data->rs_state, rs_inp.serial, surface->processing.serial,
++                    cur_vis_w, cur_vis_h,
+                     surface->content_width, surface->content_height,
+                     surface->processing.processed ? 1 : 0) &&
+                 wayland_surface_reconfigure(surface))
