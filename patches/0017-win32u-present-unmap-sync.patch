@@ -1,0 +1,382 @@
+diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
+index 03a1ed7..e931d29 100644
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -155,6 +155,7 @@ struct swapchain
+     struct vulkan_swapchain obj;
+     struct surface *surface;
+     VkExtent2D extents;
++    UINT unmap_serial;
+ };
+ 
+ static struct swapchain *swapchain_from_handle( VkSwapchainKHR handle )
+@@ -1623,7 +1624,9 @@ static void adjust_surface_capabilities( struct vulkan_instance *instance, struc
+ 
+     /* Update the image extents to match what the Win32 WSI would provide. */
+     /* FIXME: handle DPI scaling, somehow */
+-    get_surface_rect( surface->hwnd, &client_rect, get_dpi_for_window( surface->hwnd ) );
++    if (client_surface_is_unmapped( surface->hwnd ) ||
++        !get_surface_rect( surface->hwnd, &client_rect, get_dpi_for_window( surface->hwnd ) ))
++        SetRectEmpty( &client_rect );
+     capabilities->minImageExtent.width = client_rect.right - client_rect.left;
+     capabilities->minImageExtent.height = client_rect.bottom - client_rect.top;
+     capabilities->maxImageExtent.width = client_rect.right - client_rect.left;
+@@ -1931,6 +1934,7 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
+     vulkan_object_init( &swapchain->obj.obj, host_swapchain );
+     swapchain->surface = surface;
+     swapchain->extents = create_info->imageExtent;
++    swapchain->unmap_serial = client_surface_get_unmap_serial( surface->hwnd );
+     instance->p_insert_object( instance, &swapchain->obj.obj );
+ 
+     *ret = swapchain->obj.client.swapchain;
+@@ -1965,7 +1969,9 @@ static VkResult win32u_vkAcquireNextImage2KHR( VkDevice client_device, const VkA
+     RECT client_rect;
+     VkResult res;
+ 
+-    if (!get_surface_rect( surface->hwnd, &client_rect, get_dpi_for_window( surface->hwnd ) ) ||
++    if (client_surface_is_unmapped( surface->hwnd ) ||
++        swapchain->unmap_serial != client_surface_get_unmap_serial( surface->hwnd ) ||
++        !get_surface_rect( surface->hwnd, &client_rect, get_dpi_for_window( surface->hwnd ) ) ||
+         IsRectEmpty( &client_rect ))
+         return VK_ERROR_OUT_OF_DATE_KHR;
+ 
+@@ -1996,7 +2002,9 @@ static VkResult win32u_vkAcquireNextImageKHR( VkDevice client_device, VkSwapchai
+     RECT client_rect;
+     VkResult res;
+ 
+-    if (!get_surface_rect( surface->hwnd, &client_rect, get_dpi_for_window( surface->hwnd ) ) ||
++    if (client_surface_is_unmapped( surface->hwnd ) ||
++        swapchain->unmap_serial != client_surface_get_unmap_serial( surface->hwnd ) ||
++        !get_surface_rect( surface->hwnd, &client_rect, get_dpi_for_window( surface->hwnd ) ) ||
+         IsRectEmpty( &client_rect ))
+         return VK_ERROR_OUT_OF_DATE_KHR;
+ 
+@@ -2022,6 +2030,7 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
+     VkSwapchainKHR swapchains_buffer[16], *swapchains = swapchains_buffer;
+     struct vulkan_device *device = queue->device;
+     const VkSwapchainKHR *client_swapchains;
++    HWND present_toplevel = 0;
+     VkResult res;
+ 
+     TRACE( "queue %p, present_info %p\n", queue, present_info );
+@@ -2060,9 +2069,10 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
+         RECT client_rect;
+ 
+         if (!get_surface_rect( surface->hwnd, &client_rect, get_dpi_for_window( surface->hwnd ) ) ||
+-            IsRectEmpty( &client_rect ))
++            IsRectEmpty( &client_rect ) ||
++            !client_surface_begin_present( surface->hwnd, swapchain->unmap_serial, &present_toplevel ))
+         {
+-            /* Don't present to a hidden/minimized (empty) window, but still consume the
++            /* Don't present to a hidden/minimized (empty or unmapped) window, but still consume the
+              * wait semaphores and signal any VK_KHR_swapchain_maintenance1 present fence:
+              * the spec treats an OUT_OF_DATE present as enqueued, and DXVK waits on that
+              * fence before recreating the swapchain. */
+@@ -2082,7 +2092,7 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
+                     submit.waitSemaphoreCount = present_info->waitSemaphoreCount;
+                     submit.pWaitSemaphores = present_info->pWaitSemaphores;
+                     submit.pWaitDstStageMask = stages;
+-                    TRACE( "skipping present to empty window %p, signaling fence 0x%s\n", surface->hwnd,
++                    TRACE( "skipping present to empty/hidden window %p, signaling fence 0x%s\n", surface->hwnd,
+                            wine_dbgstr_longlong( present_fence ) );
+                     device->p_vkQueueSubmit( queue->host.queue, 1, &submit, present_fence );
+                     if (stages != stage_buf) free( stages );
+@@ -2095,6 +2105,7 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
+     }
+ 
+     res = device->p_vkQueuePresentKHR( queue->host.queue, present_info );
++    if (present_toplevel) client_surface_end_present( present_toplevel );
+ 
+     for (uint32_t i = 0; i < present_info->swapchainCount; i++)
+     {
+@@ -2106,10 +2117,12 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
+         client_surface_present( surface->client );
+ 
+         if (swapchain_res < VK_SUCCESS) continue;
+-        if (!get_surface_rect( surface->hwnd, &client_rect, get_dpi_for_window( surface->hwnd ) ) ||
++        if (client_surface_is_unmapped( surface->hwnd ) ||
++            swapchain->unmap_serial != client_surface_get_unmap_serial( surface->hwnd ) ||
++            !get_surface_rect( surface->hwnd, &client_rect, get_dpi_for_window( surface->hwnd ) ) ||
+             IsRectEmpty( &client_rect ))
+         {
+-            WARN( "Swapchain window %p is invalid or empty, returning VK_ERROR_OUT_OF_DATE_KHR\n", surface->hwnd );
++            WARN( "Swapchain window %p is invalid, hidden, or empty, returning VK_ERROR_OUT_OF_DATE_KHR\n", surface->hwnd );
+             if (present_info->pResults) present_info->pResults[i] = VK_ERROR_OUT_OF_DATE_KHR;
+             if (res >= VK_SUCCESS) res = VK_ERROR_OUT_OF_DATE_KHR;
+         }
+diff --git a/dlls/win32u/win32u_private.h b/dlls/win32u/win32u_private.h
+index 16493b6..39b45c7 100644
+--- a/dlls/win32u/win32u_private.h
++++ b/dlls/win32u/win32u_private.h
+@@ -344,6 +344,10 @@ extern HWND get_progman_window(void);
+ extern HWND get_taskman_window(void);
+ extern HWND get_client_surface_window( struct client_surface *surface );
+ extern void client_surface_update( struct client_surface *surface );
++extern UINT client_surface_get_unmap_serial( HWND hwnd );
++extern BOOL client_surface_is_unmapped( HWND hwnd );
++extern BOOL client_surface_begin_present( HWND hwnd, UINT expected_unmap_serial, HWND *out_toplevel );
++extern void client_surface_end_present( HWND toplevel );
+ extern BOOL client_surface_set_color_space( struct client_surface *surface, VkColorSpaceKHR color_space );
+ extern BOOL client_surface_get_size( struct client_surface *surface, SIZE *virtual_size, SIZE *monitor_size );
+ extern void use_window_client_surface( struct client_surface *surface, BOOL use );
+diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
+index 3b804d5..2185beb 100644
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -24,6 +24,8 @@
+ #endif
+ 
+ #include <assert.h>
++#include <errno.h>
++#include <time.h>
+ 
+ #include "ntstatus.h"
+ #include "ntgdi_private.h"
+@@ -292,9 +294,179 @@ void *free_user_handle( HANDLE handle, unsigned short type )
+ }
+ 
+ static pthread_mutex_t surfaces_lock = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t present_cond = PTHREAD_COND_INITIALIZER;
+ static struct list client_surfaces = LIST_INIT( client_surfaces ); /* non-owning used client surfaces */
+ static struct list unused_surfaces = LIST_INIT( unused_surfaces ); /* owning unused client surfaces */
+ 
++#define PRESENT_STATE_SLOTS 64
++struct present_state_slot
++{
++    HWND toplevel;
++    UINT active_count;
++    UINT hiding_count;
++    UINT unmap_serial;
++    BOOL was_unmapped;
++};
++static struct present_state_slot present_states[PRESENT_STATE_SLOTS];
++static UINT next_unmap_serial = 1;
++
++static struct present_state_slot *find_present_slot_locked( HWND toplevel, BOOL create )
++{
++    int i, free_idx = -1, idle_idx = -1;
++
++    if (!toplevel) return NULL;
++
++    for (i = 0; i < PRESENT_STATE_SLOTS; i++)
++    {
++        if (present_states[i].toplevel == toplevel)
++            return &present_states[i];
++        if (!present_states[i].toplevel && free_idx < 0)
++            free_idx = i;
++        else if (!present_states[i].active_count && !present_states[i].hiding_count && idle_idx < 0)
++            idle_idx = i;
++    }
++
++    if (!create) return NULL;
++    i = free_idx >= 0 ? free_idx : idle_idx;
++    if (i < 0) return NULL;
++
++    present_states[i].toplevel = toplevel;
++    present_states[i].active_count = 0;
++    present_states[i].hiding_count = 0;
++    present_states[i].unmap_serial = ++next_unmap_serial;
++    present_states[i].was_unmapped = FALSE;
++    return &present_states[i];
++}
++
++UINT client_surface_get_unmap_serial( HWND hwnd )
++{
++    HWND toplevel = NtUserGetAncestor( hwnd, GA_ROOT );
++    struct present_state_slot *slot;
++    UINT serial = 0;
++
++    if (!toplevel) toplevel = hwnd;
++    pthread_mutex_lock( &surfaces_lock );
++    if ((slot = find_present_slot_locked( toplevel, TRUE )))
++        serial = slot->unmap_serial;
++    pthread_mutex_unlock( &surfaces_lock );
++    return serial;
++}
++
++BOOL client_surface_is_unmapped( HWND hwnd )
++{
++    HWND toplevel = NtUserGetAncestor( hwnd, GA_ROOT );
++    struct present_state_slot *slot;
++    BOOL unmapped = FALSE;
++
++    if (!toplevel) toplevel = hwnd;
++    if (is_iconic( toplevel )) return TRUE;
++    if (is_window_visible( hwnd )) return FALSE;
++
++    pthread_mutex_lock( &surfaces_lock );
++    if ((slot = find_present_slot_locked( toplevel, FALSE )) &&
++        (slot->was_unmapped || slot->hiding_count > 0))
++        unmapped = TRUE;
++    pthread_mutex_unlock( &surfaces_lock );
++    return unmapped;
++}
++
++BOOL client_surface_begin_present( HWND hwnd, UINT expected_unmap_serial, HWND *out_toplevel )
++{
++    HWND toplevel = NtUserGetAncestor( hwnd, GA_ROOT );
++    struct present_state_slot *slot;
++    BOOL allowed = FALSE;
++
++    if (!toplevel) toplevel = hwnd;
++    *out_toplevel = 0;
++
++    pthread_mutex_lock( &surfaces_lock );
++    slot = find_present_slot_locked( toplevel, TRUE );
++    if (!is_window_visible( hwnd ) || is_iconic( toplevel ))
++    {
++        if (slot) slot->was_unmapped = TRUE;
++    }
++    else if (slot && !slot->hiding_count &&
++             (!expected_unmap_serial || slot->unmap_serial == expected_unmap_serial))
++    {
++        slot->active_count++;
++        *out_toplevel = toplevel;
++        allowed = TRUE;
++    }
++    pthread_mutex_unlock( &surfaces_lock );
++    return allowed;
++}
++
++void client_surface_end_present( HWND toplevel )
++{
++    struct present_state_slot *slot;
++
++    if (!toplevel) return;
++    pthread_mutex_lock( &surfaces_lock );
++    if ((slot = find_present_slot_locked( toplevel, FALSE )) && slot->active_count > 0)
++    {
++        slot->active_count--;
++        if (!slot->active_count && slot->hiding_count > 0)
++            pthread_cond_broadcast( &present_cond );
++    }
++    pthread_mutex_unlock( &surfaces_lock );
++}
++
++static void client_surfaces_begin_unmap( HWND toplevel )
++{
++    struct present_state_slot *slot;
++
++    if (!toplevel) return;
++    pthread_mutex_lock( &surfaces_lock );
++    if ((slot = find_present_slot_locked( toplevel, FALSE )))
++    {
++        slot->hiding_count++;
++        slot->was_unmapped = TRUE;
++        slot->unmap_serial = ++next_unmap_serial;
++        if (slot->active_count > 0)
++        {
++            struct timespec ts;
++            clock_gettime( CLOCK_REALTIME, &ts );
++            /* Wait longer than compositor 1Hz background/occluded frame throttling
++             * so an in-flight FIFO vkQueuePresentKHR finishes before unmapping. */
++            ts.tv_sec += 1;
++            ts.tv_nsec += 500 * 1000000L;
++            if (ts.tv_nsec >= 1000000000L)
++            {
++                ts.tv_sec += 1;
++                ts.tv_nsec -= 1000000000L;
++            }
++            TRACE( "waiting for %u in-flight present(s) on %p before unmap\n",
++                   slot->active_count, toplevel );
++            while (slot->active_count > 0)
++            {
++                if (pthread_cond_timedwait( &present_cond, &surfaces_lock, &ts ) == ETIMEDOUT)
++                {
++                    WARN( "timed out waiting for in-flight present on %p (active=%u)\n",
++                          toplevel, slot->active_count );
++                    break;
++                }
++            }
++        }
++    }
++    pthread_mutex_unlock( &surfaces_lock );
++}
++
++static void client_surfaces_end_unmap( HWND toplevel, BOOL clear_slot )
++{
++    struct present_state_slot *slot;
++
++    if (!toplevel) return;
++    pthread_mutex_lock( &surfaces_lock );
++    if ((slot = find_present_slot_locked( toplevel, FALSE )))
++    {
++        if (slot->hiding_count > 0) slot->hiding_count--;
++        slot->unmap_serial = ++next_unmap_serial;
++        if (clear_slot && !slot->active_count && !slot->hiding_count)
++            slot->toplevel = 0;
++    }
++    pthread_mutex_unlock( &surfaces_lock );
++}
++
+ static void client_surface_detach_locked( struct client_surface *surface )
+ {
+     if (!surface->hwnd) return;
+@@ -321,6 +493,10 @@ static void client_surface_release_locked( struct client_surface *surface )
+ void detach_client_surfaces( HWND hwnd )
+ {
+     struct client_surface *surface, *next;
++    HWND toplevel = NtUserGetAncestor( hwnd, GA_ROOT );
++
++    if (!toplevel) toplevel = hwnd;
++    client_surfaces_begin_unmap( toplevel );
+ 
+     pthread_mutex_lock( &surfaces_lock );
+ 
+@@ -330,6 +506,8 @@ void detach_client_surfaces( HWND hwnd )
+         if (surface->hwnd == hwnd) client_surface_release_locked( surface );
+ 
+     pthread_mutex_unlock( &surfaces_lock );
++
++    client_surfaces_end_unmap( toplevel, toplevel == hwnd );
+ }
+ 
+ static RECT get_client_surface_rects( HWND toplevel, HWND hwnd, RECT *monitor_rect )
+@@ -2331,6 +2509,7 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
+     HWND owner_hint, surface_win = 0, toplevel;
+     struct ratio raw_dpi, dpi = get_thread_dpi();
+     BOOL ret, is_layered, is_child, need_icons = FALSE;
++    DWORD old_style = 0, new_style = 0;
+     struct window_rects old_rects;
+     RECT extra_rects[3];
+     struct window_surface *old_surface;
+@@ -2348,6 +2527,7 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
+     if (IsRectEmpty( &valid_rects[0] ) || is_layered) valid_rects = NULL;
+ 
+     if (!(win = get_win_ptr( hwnd )) || win == WND_DESKTOP || win == WND_OTHER_PROCESS) return FALSE;
++    old_style = win->dwStyle;
+     old_surface = win->surface;
+     if (old_surface != new_surface) swp_flags |= SWP_FRAMECHANGED;  /* force refreshing non-client area */
+ 
+@@ -2435,6 +2615,7 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
+             if (is_fullscreen( &monitor_info, &new_rects->window )) swp_flags &= ~WINE_SWP_RESIZABLE;
+             monitor_rects = map_window_rects_virt_to_raw( *new_rects, dpi );
+         }
++        new_style = win->dwStyle;
+     }
+ 
+     release_win_ptr( win );
+@@ -2502,9 +2683,20 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
+         if (!owner_hint) owner_hint = NtUserWindowFromPoint(new_rects->window.left - 1, new_rects->window.top - 1);
+         if (owner_hint) owner_hint = NtUserGetAncestor(owner_hint, GA_ROOT);
+ 
+-        user_driver->pWindowPosChanged( hwnd, insert_after, owner_hint, swp_flags, &monitor_rects,
+-                                        get_driver_window_surface( new_surface, raw_dpi ) );
+-        update_client_surfaces( toplevel );
++        {
++            BOOL unmapping = (swp_flags & SWP_HIDEWINDOW) ||
++                             ((old_style & WS_VISIBLE) && !(new_style & WS_VISIBLE)) ||
++                             (!(old_style & WS_MINIMIZE) && (new_style & WS_MINIMIZE));
++            HWND unmap_target = toplevel ? toplevel : hwnd;
++
++            if (unmapping) client_surfaces_begin_unmap( unmap_target );
++
++            user_driver->pWindowPosChanged( hwnd, insert_after, owner_hint, swp_flags, &monitor_rects,
++                                            get_driver_window_surface( new_surface, raw_dpi ) );
++            update_client_surfaces( toplevel );
++
++            if (unmapping) client_surfaces_end_unmap( unmap_target, FALSE );
++        }
+     }
+ 
+     return ret;

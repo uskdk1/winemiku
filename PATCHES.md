@@ -22,6 +22,9 @@
 | [0012](#0012-win32u-vulkan-empty-surface-present) | win32u (`vulkan.c`) | 빈/최소화 창 Vulkan acquire·present 조기 `OUT_OF_DATE` 반환 및 present fence 시그널 |
 | [0013](#0013-winewayland-overlay-and-minimized-unmap) | winewayland.drv (`wayland_surface.c`, `window.c`, `waylanddrv.h`) | 독립 알림 팝업 `wlr-layer-shell` 오버레이, 최소화 창 미매핑 유지, subsurface 분리 전 버퍼 해제 |
 | [0014](#0014-uiautomationcore-pattern-properties) | uiautomationcore (`uia_client.c`, `uia_com_client.c`, `uia_ids.c`) | `ValuePattern`·`LegacyIAccessible` 문자열 프로퍼티 및 `GetCurrentPropertyValue` 지원 |
+| [0015](#0015-winewayland-rs-role-reset-configure-fallback) | winewayland.drv (`window.c`, `wayland_surface.c`, `waylanddrv.h`) | 역할 해제 시 `winewayland-rs` 상태 동기화(`role_generation`), configure 실패 시에도 ack, 배리어 ack serial 확인 |
+| [0016](#0016-winewayland-rs-size-limits) | winewayland.drv (`wayland_surface.c`, `window.c`, `waylanddrv.h`) | xdg 최소/최대 크기 캐시·제한 해제·최소 추적 크기를 `winewayland-rs`로 이전 |
+| [0017](#0017-win32u-present-unmap-sync) | win32u (`window.c`, `vulkan.c`) | 창을 숨기기 전 진행 중인 Vulkan present 대기, 숨긴 창 present 생략 (DXVK FIFO 멈춤 방지) |
 | [dxvk 0001](#dxvk-0001-d3d11-auto-generate-mips) | DXVK d3d11 | 큰 이미지를 작게 그릴 때 숨은 mipmap |
 
 ---
@@ -200,6 +203,48 @@ Windows의 UAC는 일반 실행 토큰에서 Administrators를 deny-only로 바�
 - `uia_com_client.c`: `uia_element_GetCurrentPropertyValue()`를 `uia_element_GetCurrentPropertyValueEx(..., FALSE, ...)`로 위임한다.
 
 **확인**: `WINEDEBUG=+uiautomation` 및 `IUIAutomationElement::GetCurrentPropertyValue(UIA_ValueValuePropertyId, ...)`로 Qt6 `TextArea` 본문 텍스트 조회 확인.
+
+---
+
+## 0015 winewayland-rs-role-reset-configure-fallback
+
+**문제**: 트레이로 숨겼다 다시 연 창이 앱 최소 크기보다 작게 줄어들고, 컴포지터 전체화면 상태에서 숨겼다 열면 예전 위치로 튄다.
+
+**원인**: C `wayland_surface_clear_role`/`make_toplevel`은 `compositor_fullscreen`·`min_track_queried` 등을 초기화하는데, `winewayland-rs`의 `WinState`는 표면이 파괴될 때만 초기화돼 남은 값으로 판단했다. 또 `on_configure`가 실패하면 configure를 ack하지 않고 돌아갔다.
+
+**수정** (`dlls/winewayland.drv/{window.c, wayland_surface.c, waylanddrv.h}`, `rust/crates/winewayland-rs/src/window_state.rs`)
+- `wayland_surface_clear_role`이 `role_generation`을 올리고 FFI로 넘겨, 바뀌면 Rust도 `RoleCleared`로 초기화한다.
+- `on_configure` 실패 시 configure 크기로 기본 리사이즈 후 ack.
+- 배리어 이후 크기 불변 ack는 C의 현재 `processing.serial`이 배리어를 낸 configure와 같을 때만 (앱이 메시지 루프를 돌아 끼어든 configure를 잘못 ack하지 않게).
+
+**확인**: `wm-rust-test` (`role_cleared_by_c_resets_state_on_next_configure` 등).
+
+---
+
+## 0016 winewayland-rs-size-limits
+
+**문제·원인**: 이식 작업. `wayland_surface_reconfigure_geometry`의 xdg min/max 크기 결정과 캐시가 C에 남아 있었다.
+
+**수정** (`dlls/winewayland.drv/{wayland_surface.c, window.c, waylanddrv.h}`, `rust/crates/winewayland-rs/src/window_state.rs`)
+- min/max 결정·"바뀐 값만 보내기"(niri configure 루프 방지), 상태 전환 전 제한 해제, `WM_GETMINMAXINFO` 최소 추적 크기를 `WinState`로 옮기고 C는 결과만 `xdg_toplevel_set_min/max_size`로 보낸다.
+- C `wayland_surface`의 `min/max_width`·`min_track_size`·`min_track_queried`를 지우고 `win_data` 소유 `rs_state`를 빌려 쓴다.
+
+**확인**: `wm-rust-test` (`scenario_5`, `fixed_size_window_limits_and_lift_on_state_change`, `size_limits_ffi_resets_cache_for_new_toplevel`).
+
+---
+
+## 0017 win32u-present-unmap-sync
+
+**문제**: 카카오톡 알림 팝업이 시간이 지나 사라지는 순간(또는 창을 트레이로 숨기는 순간) 앱 전체가 멈춘다.
+
+**원인**: 창을 숨기면 winewayland가 Wayland 표면을 내리는데, 그때 Qt 렌더 스레드의 DXVK present가 진행 중이면 Mesa(FIFO)가 이전 프레임의 `wl_surface.frame` 콜백을 기다린다. 화면에서 빠진 표면에는 컴포지터가 콜백을 보내지 않아 `dxvk-submit`이 `wl_display_poll`에서 영원히 멈추고, 렌더 스레드와(창을 숨길 때 렌더 스레드를 기다리는) 메인 스레드가 연쇄로 멈춘다. 0012는 client rect가 빈 창만 막았다.
+
+**수정** (`dlls/win32u/{window.c, vulkan.c, win32u_private.h}`)
+- toplevel별 present 상태(진행 중 present 수, 숨기는 중, `unmap_serial`)를 둔다.
+- `apply_window_pos`에서 숨김·최소화 전환이면 driver `WindowPosChanged` 전에 진행 중 present가 끝나길 최대 1.5초 기다린다 (niri는 가려진 표면에도 1Hz로 콜백을 보내므로 매핑된 동안에는 끝난다). 창 파괴(`detach_client_surfaces`)도 같다.
+- 숨기는 중이거나 숨긴 창의 present는 0012와 같은 방식으로 생략(fence 시그널, `OUT_OF_DATE`)하고, acquire도 `OUT_OF_DATE`. 다시 보이면 `unmap_serial`이 달라져 DXVK가 스왑체인을 새로 만든다.
+
+**확인**: `WINEDEBUG=warn+win`에서 `timed out waiting for in-flight present`가 없어야 한다. 멈춤 조사 시 `scripts/wm-freeze-dump`의 스택에서 `wsi_wl_swapchain_queue_present > wl_display_poll`이 이 증상이다.
 
 ---
 

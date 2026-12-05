@@ -7,7 +7,7 @@
 #   processes.txt   prefix 의 Wine 프로세스 목록 (wineserver 포함)
 #   threads.txt     스레드별 상태·대기 위치(wchan)·1초간 CPU 사용량 (CPU 쓰는 스레드가 위)
 #   maps-<pid>.txt  메모리 맵 (PE 모듈 주소 -> DLL+오프셋 변환용)
-#   gdb-<pid>.txt   (sudo) 모든 스레드의 스택, gdb-<pid>.annotated.txt 는 ?? 주소에 DLL+오프셋을 붙인 것
+#   stack-<pid>.txt (sudo) 모든 스레드의 스택 (eu-stack, 없으면 gdb), stack-<pid>.annotated.txt 는 프레임마다 [DLL+오프셋]
 #   log-*.txt       wiku 로그(~/.local/state/wiku/logs/<prefix>/)의 최근 부분
 #
 # 주의: winedbg 로 붙지 말 것. 카톡처럼 디버거 부착 지점을 막아 둔 앱은 부착 스레드가 page fault 를
@@ -123,49 +123,63 @@ if [ "$gdb_mode" = ask ] && [ -t 0 ]; then
     case "$yn" in y|Y|yes) gdb_mode=yes ;; *) gdb_mode=no ;; esac
 fi
 
-annotate() {  # gdb 출력의 ?? 프레임 주소에 모듈+오프셋(모듈 첫 매핑 기준, winedbg 의 +0x.. 와 같은 꼴)을 붙인다
-    # Wine 은 PE 의 코드 섹션을 경로 없는 익명 매핑으로 올리므로, 같은 파일의 첫 매핑~마지막 매핑을 모듈 범위로 본다
+annotate() {  # 스택 프레임 주소마다 [모듈+오프셋](모듈 첫 매핑 기준, winedbg 의 +0x.. 와 같은 꼴)을 붙인다
+    # Wine 은 PE 의 코드 섹션을 경로 없는 익명 매핑으로 올리므로, 파일 매핑 바로 뒤에 빈틈없이 이어지는
+    # 익명 매핑까지 같은 모듈로 본다 (폰트처럼 같은 파일이 멀리 따로 매핑된 것은 묶지 않는다)
     gawk -v maps="$1" '
         BEGIN {
+            n = 0; cur = ""
             while ((getline line < maps) > 0) {
                 split(line, f, " "); split(f[1], r, "-")
-                path = f[6]; if (path == "" || path ~ /^\[/) continue
-                s = strtonum("0x" r[1]); e = strtonum("0x" r[2])
-                if (!(path in lo) || s < lo[path]) lo[path] = s
-                if (!(path in hi) || e > hi[path]) hi[path] = e
+                s = strtonum("0x" r[1]); e = strtonum("0x" r[2]); path = f[6]
+                if (path ~ /^\[/ || path ~ /^\/(memfd:|dev\/)/) { cur = ""; continue }
+                if (path == "") {
+                    if (cur == "" || s != cur_end) { cur = ""; continue }
+                    path = cur
+                } else if (path != cur || s != cur_end) {
+                    cur = path; base = s
+                }
+                S[n] = s; E[n] = e; P[n] = path; B[n] = base; n++
+                cur_end = e
             }
         }
-        {
-            if ($0 ~ /\?\? \(\)/ && match($0, /0x[0-9a-f]+/)) {
-                a = strtonum(substr($0, RSTART, RLENGTH)); best = ""
-                for (p in lo) if (a >= lo[p] && a < hi[p] && (best == "" || lo[p] > lo[best])) best = p
-                if (best != "") {
-                    m = best; sub(/.*\//, "", m)
-                    printf "%s    [%s+0x%x]\n", $0, m, a - lo[best]; next
-                }
+        /^#[0-9]+ / && match($0, /0x[0-9a-f]+/) {
+            a = strtonum(substr($0, RSTART, RLENGTH))
+            for (i = 0; i < n; i++) if (a >= S[i] && a < E[i]) {
+                m = P[i]; sub(/.*\//, "", m)
+                printf "%s    [%s+0x%x]\n", $0, m, a - B[i]; next
             }
-            print
-        }'
+        }
+        { print }'
 }
 
+nix_tool() {  # nix_tool <패키지> <실행파일>: PATH 에 없으면 nixpkgs 에서 받아 경로를 출력
+    local p; p=$(command -v "$2" 2>/dev/null) && { echo "$p"; return; }
+    echo "$2 받는 중 (nixpkgs#$1)..." >&2
+    p=$(nix build --no-link --print-out-paths "nixpkgs#$1" 2>/dev/null | grep -m1 -E -- '-bin$|^[^-]*-'"$1"'-[0-9.]+$')
+    [ -n "$p" ] && [ -x "$p/bin/$2" ] && echo "$p/bin/$2"
+}
+
+# 스택: eu-stack(elfutils) 이 /proc/<pid>/maps 와 각 파일의 .eh_frame 으로 직접 따라가므로
+# wine-preloader 로 뜬 프로세스(gdb 는 공유 라이브러리 목록을 못 읽어 libc 위에서 끊긴다)에서도 된다.
+# PE 프레임(익명 매핑)은 annotate 가 [DLL+오프셋] 을 붙인다. eu-stack 이 없으면 gdb.
 if [ "$gdb_mode" = yes ] && [ ${#gdb_targets[@]} -gt 0 ]; then
-    gdb=$(command -v gdb 2>/dev/null)
-    if [ -z "$gdb" ]; then
-        echo "gdb 받는 중 (nixpkgs#gdb)..."
-        gdbdir=$(nix build --no-link --print-out-paths nixpkgs#gdb 2>/dev/null | head -n1)
-        [ -n "$gdbdir" ] && gdb="$gdbdir/bin/gdb"
-    fi
-    if [ -z "$gdb" ] || [ ! -x "$gdb" ]; then
-        echo "gdb 를 못 구함: 스택은 건너뜀" >&2
+    tool=$(nix_tool elfutils eu-stack); kind=eu-stack
+    [ -n "$tool" ] || { tool=$(nix_tool gdb gdb); kind=gdb; }
+    if [ -z "$tool" ]; then
+        echo "eu-stack/gdb 를 못 구함: 스택은 건너뜀" >&2
     elif sudo -v; then
         for pid in "${gdb_targets[@]}"; do
-            echo "gdb: $pid $(cmdline "$pid" | cut -c1-80)"
-            sudo timeout 90 "$gdb" -p "$pid" -batch -nx \
-                -ex 'set pagination off' -ex 'set print thread-events off' \
-                -ex 'info threads' -ex 'thread apply all bt 40' -ex detach \
-                > "$out/gdb-$pid.txt" 2>&1
-            annotate "$out/maps-$pid.txt" < "$out/gdb-$pid.txt" > "$out/gdb-$pid.annotated.txt"
-            sudo chown "$(id -u):$(id -g)" "$out/gdb-$pid.txt" 2>/dev/null
+            echo "$kind: $pid $(cmdline "$pid" | cut -c1-80)"
+            if [ $kind = eu-stack ]; then
+                sudo timeout 90 "$tool" -p "$pid" -m -n 64 > "$out/stack-$pid.txt" 2>&1
+            else
+                sudo timeout 90 "$tool" -p "$pid" -batch -nx \
+                    -ex 'set pagination off' -ex 'set print thread-events off' \
+                    -ex 'info threads' -ex 'thread apply all bt 40' -ex detach \
+                    > "$out/stack-$pid.txt" 2>&1
+            fi
+            annotate "$out/maps-$pid.txt" < "$out/stack-$pid.txt" > "$out/stack-$pid.annotated.txt"
         done
     fi
 fi
