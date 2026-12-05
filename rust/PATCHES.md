@@ -6,7 +6,7 @@
 | 크레이트 | Wine 모듈 | 관련 패치 | 한 줄 |
 |---|---|---|---|
 | [wpnapps-rs](#wpnapps-rs) | `dlls/wpnapps` (`wpnapps.so`) | 0005 | `org.freedesktop.Notifications`(D-Bus) 클라이언트를 `zbus`로 이식 (`libdbus` 제거) |
-| [winewayland-rs](#winewayland-rs) | `dlls/winewayland.drv` (`winewayland.so`) | 0007, 0010, 0013, 0015 | SNI 트레이(`zbus`) + 창·오버레이·최소화 정책 + 크기·전체화면 상태 머신 이식 |
+| [winewayland-rs](#winewayland-rs) | `dlls/winewayland.drv` (`winewayland.so`) | 0007, 0010, 0013, 0015, 0016 | SNI 트레이(`zbus`) + 창·오버레이·최소화 정책 + 크기·전체화면 상태 머신 이식 |
 
 ---
 
@@ -48,6 +48,7 @@
      - `WinState`는 `wayland_win_data`가 소유하고 `win_data_mutex` 아래에서만 접근, `SetRawWindowPos`는 명령 배치 마지막의 배리어 명령으로 분리.
      - **검증**: `wm-rust-test` 6개 핵심 회귀 시나리오 통과 (`scenario_1`~`scenario_6`), `./prefix` LINE 그림자 실행 0 mismatch 확인 후 전환.
      - **역할 해제 동기화·실패 경로 (`patches/0015-winewayland-rs-role-reset-configure-fallback.patch`)**: C `wayland_surface_clear_role`이 올리는 `role_generation`을 `ConfigureInput`으로 넘겨, 바뀌면 `WinState`도 `RoleCleared`로 초기화 (트레이 숨김 후 재매핑 시 `min_track_queried`·`compositor_fullscreen` 불일치로 최소 크기가 0이 되던 회귀 수정). `on_configure` 실패 시에도 configure 크기로 기본 리사이즈 후 ack. 회귀 테스트 `role_cleared_by_c_resets_state_on_next_configure`. 이식 전 C와 어긋나던 세 곳도 맞춤: `map_rect_to_surface`를 C처럼 변마다 반올림(분수 배율 1px 차이), `config_is_compatible`를 C `wayland_surface_config_is_compatible`과 동일하게(전체화면은 항상 호환), 배리어 이후 ack는 C의 현재 `processing.serial`이 배리어를 낸 configure와 같을 때만.
+     - **xdg 최소/최대 크기 캐시 (`patches/0016-winewayland-rs-size-limits.patch`)**: `wayland_surface_reconfigure_geometry`의 min/max 결정·변경분만 전송(niri configure 루프 방지)과 상태 전환 시 제한 해제, `WM_GETMINMAXINFO` 최소 추적 크기를 `WinState`로 이전 (FFI `winewayland_win_state_size_limits`/`lift_size_limits`/`set_min_track`). C `wayland_surface`는 `rs_state`를 빌려 쓰고 `min/max_width`·`min_track_size`·`min_track_queried` 필드 삭제. 보낸 적 없음(옛 `-1`)은 `Option::None`으로 표현.
   4. **오버레이 팝업·최소화 매핑 정책 (`geom.rs`, `policy.rs`, `patches/0013-winewayland-overlay-and-minimized-unmap.patch`)**:
      - `can_attach_popup_to_toplevel`(unmanaged 팝업 재부착 방지), `is_standalone_overlay_popup`(독립 알림 팝업 판정), `should_skip_minimized_map`(최소화 미매핑 유지), `compute_overlay_layer_layout`(모니터별 `wlr-layer-shell` 앵커·마진 계산) 추가.
      - **검증**: `wm-rust-test` 전체 28개 단위 테스트 통과, 카카오톡 알림 팝업 배치·중첩 및 트레이 숨김/복귀 확인.

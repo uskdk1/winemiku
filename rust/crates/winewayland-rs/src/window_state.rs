@@ -86,8 +86,9 @@ pub struct WinState {
     pub min_track_queried: bool,
 
     // 마지막으로 xdg_toplevel에 보낸 min/max 크기 캐시 (niri configure 루프 방지, 0013)
-    pub sent_min: (i32, i32),
-    pub sent_max: (i32, i32),
+    // `None` = 이 toplevel에 아직 보낸 적 없음 (C의 옛 `-1` 표시와 같음)
+    pub sent_min: Option<(i32, i32)>,
+    pub sent_max: Option<(i32, i32)>,
 
     // SetRawWindowPos 배리어 직전 스냅샷 (AfterSetRawWindowPos에서 크기 불변 ack 판정용, 0022)
     pub pending_ack_serial: u32,
@@ -114,8 +115,8 @@ impl Default for WinState {
             resizing: false,
             min_track: (0, 0),
             min_track_queried: false,
-            sent_min: (0, 0),
-            sent_max: (0, 0),
+            sent_min: None,
+            sent_max: None,
             pending_ack_serial: 0,
             prev_visible_size: (0, 0),
             role_generation: 0,
@@ -169,10 +170,14 @@ pub enum Event {
         processing_processed: bool,
     },
     /// `wayland_surface_reconfigure_geometry` 시점의 min/max 전송 여부 계산 (0013).
+    /// 바뀐 값만 보낸다: niri 등은 min/max 요청마다 configure로 답해 루프가 돈다.
     UpdateSizeLimits {
         geom_w: i32,
         geom_h: i32,
+        resizeable: bool,
     },
+    /// 최대화·전체화면·최소화 전환 직전 크기 제한 해제 (`wayland_surface_update_state_toplevel`).
+    LiftSizeLimits,
     /// 서피스 역할 해제 (`wayland_surface_clear_role`).
     RoleCleared,
 }
@@ -255,8 +260,8 @@ pub fn step(state: &mut WinState, ev: Event) -> Result<Vec<Command>, StepError> 
             state.resizing = false;
             state.min_track = (0, 0);
             state.min_track_queried = false;
-            state.sent_min = (0, 0);
-            state.sent_max = (0, 0);
+            state.sent_min = None;
+            state.sent_max = None;
             state.pending_ack_serial = 0;
         }
 
@@ -541,7 +546,23 @@ pub fn step(state: &mut WinState, ev: Event) -> Result<Vec<Command>, StepError> 
             }
         }
 
-        Event::UpdateSizeLimits { geom_w, geom_h } => {
+        Event::LiftSizeLimits => {
+            // C `wayland_surface_update_state_toplevel`: 최대 제한이 걸려 있을 때만(보낸 적 없는 경우 포함)
+            // 상태 전환 전에 제한을 푼다. 고정 크기 창을 매번 풀었다 다시 잠그면 niri가 configure로 답하며 돈다.
+            if state.sent_max != Some((0, 0)) {
+                state.sent_min = Some((0, 0));
+                state.sent_max = Some((0, 0));
+                push_cmd(&mut cmds, Command::SetMinSize { width: 0, height: 0 })?;
+                push_cmd(&mut cmds, Command::SetMaxSize { width: 0, height: 0 })?;
+            }
+        }
+
+        Event::UpdateSizeLimits {
+            geom_w,
+            geom_h,
+            resizeable,
+        } => {
+            state.window.resizeable = resizeable;
             if geom_w <= 0 || geom_h <= 0 {
                 return Ok(cmds);
             }
@@ -555,8 +576,8 @@ pub fn step(state: &mut WinState, ev: Event) -> Result<Vec<Command>, StepError> 
             } else {
                 (geom_w, geom_h)
             };
-            if (min_w, min_h) != state.sent_min {
-                state.sent_min = (min_w, min_h);
+            if Some((min_w, min_h)) != state.sent_min {
+                state.sent_min = Some((min_w, min_h));
                 push_cmd(
                     &mut cmds,
                     Command::SetMinSize {
@@ -565,8 +586,8 @@ pub fn step(state: &mut WinState, ev: Event) -> Result<Vec<Command>, StepError> 
                     },
                 )?;
             }
-            if (max_w, max_h) != state.sent_max {
-                state.sent_max = (max_w, max_h);
+            if Some((max_w, max_h)) != state.sent_max {
+                state.sent_max = Some((max_w, max_h));
                 push_cmd(
                     &mut cmds,
                     Command::SetMaxSize {
@@ -622,6 +643,48 @@ pub struct ConfigureDecision {
     pub set_pos_flags: u32,
     pub compositor_fullscreen: u32,
     pub resizing: u32,
+}
+
+/// C가 그사이 역할을 해제했으면(창 숨김 후 재매핑 등, `role_generation` 변경)
+/// C가 초기화한 상태를 Rust에서도 초기화한다. 모든 FFI 진입점이 먼저 호출한다.
+fn sync_role_generation(st: &mut WinState, role_generation: u32) {
+    if st.role_generation != role_generation {
+        let _ = step(st, Event::RoleCleared);
+        st.role_generation = role_generation;
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SizeLimitsDecision {
+    pub set_min: u32,
+    pub min_width: i32,
+    pub min_height: i32,
+    pub set_max: u32,
+    pub max_width: i32,
+    pub max_height: i32,
+}
+
+impl SizeLimitsDecision {
+    fn from_commands(cmds: &[Command]) -> Self {
+        let mut dec = Self::default();
+        for cmd in cmds {
+            match *cmd {
+                Command::SetMinSize { width, height } => {
+                    dec.set_min = 1;
+                    dec.min_width = width;
+                    dec.min_height = height;
+                }
+                Command::SetMaxSize { width, height } => {
+                    dec.set_max = 1;
+                    dec.max_width = width;
+                    dec.max_height = height;
+                }
+                _ => {}
+            }
+        }
+        dec
+    }
 }
 
 /// FFI용: `wayland_win_data`가 소유하는 불투명 `WinState` 생성/해제.
@@ -689,11 +752,7 @@ pub unsafe extern "C" fn winewayland_win_state_on_configure(
         };
         *dec = ConfigureDecision::default();
 
-        // C가 그사이 역할을 해제했으면(창 숨김 후 재매핑 등) 같은 상태를 Rust에서도 초기화
-        if st.role_generation != inp.role_generation {
-            let _ = step(st, Event::RoleCleared);
-            st.role_generation = inp.role_generation;
-        }
+        sync_role_generation(st, inp.role_generation);
 
         // wayland_surface.c 쪽 ack 및 window config 동기화
         st.current.serial = inp.current_serial;
@@ -783,6 +842,80 @@ pub unsafe extern "C" fn winewayland_win_state_on_after_set_pos(
         ) {
             Ok(cmds) if cmds.contains(&Command::ReconfigureAndCommit) => 1,
             _ => 0,
+        }
+    })
+}
+
+/// `WM_GETMINMAXINFO`로 얻은 최소 추적 크기(surface 논리 좌표) 저장.
+#[no_mangle]
+pub unsafe extern "C" fn winewayland_win_state_set_min_track(
+    ptr: *mut WinState,
+    role_generation: u32,
+    width: i32,
+    height: i32,
+) {
+    ffi_guard("winewayland_win_state_set_min_track", (), || {
+        if let Some(st) = ptr.as_mut() {
+            sync_role_generation(st, role_generation);
+            let _ = step(st, Event::MinTrackUpdated { width, height });
+        }
+    });
+}
+
+/// `wayland_surface_reconfigure_geometry`: 보낼 xdg min/max 크기를 결정한다 (바뀐 값만).
+/// 반환: 0 성공, -1 실패 (`out`은 아무것도 보내지 않는 값으로 채워짐).
+#[no_mangle]
+pub unsafe extern "C" fn winewayland_win_state_size_limits(
+    ptr: *mut WinState,
+    role_generation: u32,
+    geom_w: i32,
+    geom_h: i32,
+    resizeable: u32,
+    out: *mut SizeLimitsDecision,
+) -> i32 {
+    ffi_guard("winewayland_win_state_size_limits", -1, || {
+        let (Some(st), Some(dec)) = (ptr.as_mut(), out.as_mut()) else {
+            return -1;
+        };
+        *dec = SizeLimitsDecision::default();
+        sync_role_generation(st, role_generation);
+        match step(
+            st,
+            Event::UpdateSizeLimits {
+                geom_w,
+                geom_h,
+                resizeable: resizeable != 0,
+            },
+        ) {
+            Ok(cmds) => {
+                *dec = SizeLimitsDecision::from_commands(&cmds);
+                0
+            }
+            Err(_) => -1,
+        }
+    })
+}
+
+/// `wayland_surface_update_state_toplevel`: 상태 전환 직전 크기 제한을 풀어야 하면
+/// `out`에 min/max (0,0) 전송을 채운다. 반환: 0 성공, -1 실패.
+#[no_mangle]
+pub unsafe extern "C" fn winewayland_win_state_lift_size_limits(
+    ptr: *mut WinState,
+    role_generation: u32,
+    out: *mut SizeLimitsDecision,
+) -> i32 {
+    ffi_guard("winewayland_win_state_lift_size_limits", -1, || {
+        let (Some(st), Some(dec)) = (ptr.as_mut(), out.as_mut()) else {
+            return -1;
+        };
+        *dec = SizeLimitsDecision::default();
+        sync_role_generation(st, role_generation);
+        match step(st, Event::LiftSizeLimits) {
+            Ok(cmds) => {
+                *dec = SizeLimitsDecision::from_commands(&cmds);
+                0
+            }
+            Err(_) => -1,
         }
     })
 }
@@ -981,20 +1114,28 @@ mod tests {
         st.window.resizeable = true;
         st.min_track = (400, 300);
 
+        // 새 toplevel에서는 아직 보낸 적이 없으므로(C의 -1) min과 max(0,0 = 제한 없음)를 모두 보낸다
         let first = step(
             &mut st,
             Event::UpdateSizeLimits {
                 geom_w: 800,
                 geom_h: 600,
+                resizeable: true,
             },
         )
         .unwrap();
         assert_eq!(
             first,
-            vec![Command::SetMinSize {
-                width: 400,
-                height: 300
-            }]
+            vec![
+                Command::SetMinSize {
+                    width: 400,
+                    height: 300
+                },
+                Command::SetMaxSize {
+                    width: 0,
+                    height: 0
+                }
+            ]
         );
 
         let second = step(
@@ -1002,10 +1143,76 @@ mod tests {
             Event::UpdateSizeLimits {
                 geom_w: 900,
                 geom_h: 700,
+                resizeable: true,
             },
         )
         .unwrap();
         assert!(second.is_empty());
+    }
+
+    #[test]
+    fn fixed_size_window_limits_and_lift_on_state_change() {
+        // 고정 크기 창: min=max=geometry, 상태 전환 시에만 (0,0)으로 풀고 다음 geometry에서 다시 잠금
+        let mut st = WinState::default();
+        let lock = |st: &mut WinState| {
+            step(
+                st,
+                Event::UpdateSizeLimits {
+                    geom_w: 640,
+                    geom_h: 480,
+                    resizeable: false,
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            lock(&mut st),
+            vec![
+                Command::SetMinSize { width: 640, height: 480 },
+                Command::SetMaxSize { width: 640, height: 480 }
+            ]
+        );
+        assert!(lock(&mut st).is_empty());
+
+        assert_eq!(
+            step(&mut st, Event::LiftSizeLimits).unwrap(),
+            vec![
+                Command::SetMinSize { width: 0, height: 0 },
+                Command::SetMaxSize { width: 0, height: 0 }
+            ]
+        );
+        // 이미 풀려 있으면 다시 보내지 않음 (niri configure 루프 방지)
+        assert!(step(&mut st, Event::LiftSizeLimits).unwrap().is_empty());
+        assert_eq!(lock(&mut st).len(), 2);
+    }
+
+    #[test]
+    fn size_limits_ffi_resets_cache_for_new_toplevel() {
+        // 역할이 바뀌면(새 xdg_toplevel) 같은 값이라도 다시 보내야 한다
+        let ptr = winewayland_win_state_new();
+        let mut dec = SizeLimitsDecision::default();
+
+        unsafe { winewayland_win_state_set_min_track(ptr, 1, 400, 300) };
+        assert_eq!(unsafe { winewayland_win_state_size_limits(ptr, 1, 800, 600, 1, &mut dec) }, 0);
+        assert_eq!(
+            dec,
+            SizeLimitsDecision {
+                set_min: 1,
+                min_width: 400,
+                min_height: 300,
+                set_max: 1,
+                max_width: 0,
+                max_height: 0
+            }
+        );
+        assert_eq!(unsafe { winewayland_win_state_size_limits(ptr, 1, 800, 600, 1, &mut dec) }, 0);
+        assert_eq!(dec, SizeLimitsDecision::default());
+
+        // 숨겼다 다시 매핑: min_track도 초기화되므로 (0,0)부터 다시 보냄
+        assert_eq!(unsafe { winewayland_win_state_size_limits(ptr, 2, 800, 600, 1, &mut dec) }, 0);
+        assert_eq!((dec.set_min, dec.min_width, dec.set_max), (1, 0, 1));
+
+        unsafe { winewayland_win_state_free(ptr) };
     }
 
     #[test]
