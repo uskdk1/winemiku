@@ -6,7 +6,7 @@
 | 크레이트 | Wine 모듈 | 관련 패치 | 한 줄 |
 |---|---|---|---|
 | [wpnapps-rs](#wpnapps-rs) | `dlls/wpnapps` (`wpnapps.so`) | 0005 | `org.freedesktop.Notifications`(D-Bus) 클라이언트를 `zbus`로 이식 (`libdbus` 제거) |
-| [winewayland-rs](#winewayland-rs) | `dlls/winewayland.drv` (`winewayland.so`) | 0007, 0010, 0013 | SNI 트레이(`zbus`) + 창·오버레이·최소화 정책 + 크기·전체화면 상태 머신 이식 |
+| [winewayland-rs](#winewayland-rs) | `dlls/winewayland.drv` (`winewayland.so`) | 0007, 0010, 0013, 0015 | SNI 트레이(`zbus`) + 창·오버레이·최소화 정책 + 크기·전체화면 상태 머신 이식 |
 
 ---
 
@@ -47,6 +47,7 @@
      - `wayland_configure_window()`의 전체화면 진입/이탈, 최대화 판정·refit, `SC_RESTORE` 우회, 모니터 내 클램핑, 크기 불변 즉시 ack/commit 판단을 `WinState` 상태 머신으로 통합 (`window.c`에서 268줄 축소).
      - `WinState`는 `wayland_win_data`가 소유하고 `win_data_mutex` 아래에서만 접근, `SetRawWindowPos`는 명령 배치 마지막의 배리어 명령으로 분리.
      - **검증**: `wm-rust-test` 6개 핵심 회귀 시나리오 통과 (`scenario_1`~`scenario_6`), `./prefix` LINE 그림자 실행 0 mismatch 확인 후 전환.
+     - **역할 해제 동기화·실패 경로 (`patches/0015-winewayland-rs-role-reset-configure-fallback.patch`)**: C `wayland_surface_clear_role`이 올리는 `role_generation`을 `ConfigureInput`으로 넘겨, 바뀌면 `WinState`도 `RoleCleared`로 초기화 (트레이 숨김 후 재매핑 시 `min_track_queried`·`compositor_fullscreen` 불일치로 최소 크기가 0이 되던 회귀 수정). `on_configure` 실패 시에도 configure 크기로 기본 리사이즈 후 ack. 회귀 테스트 `role_cleared_by_c_resets_state_on_next_configure`.
   4. **오버레이 팝업·최소화 매핑 정책 (`geom.rs`, `policy.rs`, `patches/0013-winewayland-overlay-and-minimized-unmap.patch`)**:
      - `can_attach_popup_to_toplevel`(unmanaged 팝업 재부착 방지), `is_standalone_overlay_popup`(독립 알림 팝업 판정), `should_skip_minimized_map`(최소화 미매핑 유지), `compute_overlay_layer_layout`(모니터별 `wlr-layer-shell` 앵커·마진 계산) 추가.
      - **검증**: `wm-rust-test` 전체 28개 단위 테스트 통과, 카카오톡 알림 팝업 배치·중첩 및 트레이 숨김/복귀 확인.

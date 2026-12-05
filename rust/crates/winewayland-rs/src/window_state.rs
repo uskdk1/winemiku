@@ -91,6 +91,11 @@ pub struct WinState {
     // SetRawWindowPos 배리어 직전 스냅샷 (AfterSetRawWindowPos에서 크기 불변 ack 판정용, 0022)
     pub pending_ack_serial: u32,
     pub prev_visible_size: (i32, i32),
+
+    // C `wayland_surface::role_generation`의 마지막 관측값. C가 역할을 해제하면
+    // (창 숨김/재매핑, `wayland_surface_clear_role`) 값이 바뀌므로 그때 `RoleCleared`를 적용해
+    // C가 초기화한 `compositor_fullscreen`·`min_track_queried` 등과 어긋나지 않게 한다.
+    pub role_generation: u32,
 }
 
 impl Default for WinState {
@@ -112,6 +117,7 @@ impl Default for WinState {
             sent_max: (0, 0),
             pending_ack_serial: 0,
             prev_visible_size: (0, 0),
+            role_generation: 0,
         }
     }
 }
@@ -585,6 +591,8 @@ pub struct ConfigureInput {
     pub window_scale: f64,
     pub window_resizeable: u32,
     pub window_minimized: u32,
+    // C `wayland_surface::role_generation` (역할 해제마다 증가)
+    pub role_generation: u32,
 }
 
 #[repr(C)]
@@ -666,6 +674,12 @@ pub unsafe extern "C" fn winewayland_win_state_on_configure(
             return -1;
         };
         *dec = ConfigureDecision::default();
+
+        // C가 그사이 역할을 해제했으면(창 숨김 후 재매핑 등) 같은 상태를 Rust에서도 초기화
+        if st.role_generation != inp.role_generation {
+            let _ = step(st, Event::RoleCleared);
+            st.role_generation = inp.role_generation;
+        }
 
         // wayland_surface.c 쪽 ack 및 window config 동기화
         st.current.serial = inp.current_serial;
@@ -1019,5 +1033,65 @@ mod tests {
         .unwrap();
         assert_eq!(after, vec![Command::ReconfigureAndCommit]);
         assert_eq!(st.current.serial, 40);
+    }
+
+    fn configure_input(serial: u32, state: u32, w: i32, h: i32, win: Win32Rect, role_gen: u32) -> ConfigureInput {
+        let mon = mon_1080p();
+        ConfigureInput {
+            serial,
+            state,
+            width: w,
+            height: h,
+            cur_window_rect: win.0,
+            cur_client_rect: win.0,
+            cur_visible_rect: win.0,
+            has_monitor: 1,
+            monitor_rect: mon.monitor.0,
+            work_rect: mon.work.0,
+            window_rect: win.0,
+            window_scale: 1.0,
+            window_resizeable: 1,
+            role_generation: role_gen,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn role_cleared_by_c_resets_state_on_next_configure() {
+        // 창을 숨겼다 다시 띄우면(C wayland_surface_clear_role → role_generation 증가)
+        // C는 compositor_fullscreen·min_track_queried를 초기화하므로 Rust도 같이 초기화해야 한다.
+        let ptr = winewayland_win_state_new();
+        let st = unsafe { &mut *ptr };
+        let normal = Win32Rect::new(100, 100, 900, 700);
+        let mut dec = ConfigureDecision::default();
+
+        // 첫 매핑: 최소 크기 조회
+        let inp = configure_input(1, 0, 0, 0, normal, 1);
+        assert_eq!(unsafe { winewayland_win_state_on_configure(ptr, &inp, &mut dec) }, 0);
+        assert_eq!(dec.query_min_track, 1);
+
+        // 컴포지터 주도 전체화면 진입
+        let inp = configure_input(2, STATE_FULLSCREEN, 1920, 1080, normal, 1);
+        assert_eq!(unsafe { winewayland_win_state_on_configure(ptr, &inp, &mut dec) }, 0);
+        assert_eq!(dec.compositor_fullscreen, 1);
+        assert!(st.min_track_queried);
+
+        // 같은 역할 안에서는 다시 조회하지 않음
+        let inp = configure_input(3, STATE_FULLSCREEN, 1920, 1080, normal, 1);
+        assert_eq!(unsafe { winewayland_win_state_on_configure(ptr, &inp, &mut dec) }, 0);
+        assert_eq!(dec.query_min_track, 0);
+
+        // 트레이로 숨겼다가 다시 매핑: C가 역할을 해제해 세대가 바뀜.
+        // 첫 configure(크기 미지정)에서 최소 크기를 다시 묻고, 예전 전체화면 복귀 이동은 없어야 한다.
+        let inp = configure_input(1, 0, 0, 0, normal, 3);
+        assert_eq!(unsafe { winewayland_win_state_on_configure(ptr, &inp, &mut dec) }, 0);
+        assert_eq!(dec.query_min_track, 1);
+        assert_eq!(dec.compositor_fullscreen, 0);
+        assert_eq!(dec.is_restore, 0);
+        assert_eq!(dec.has_set_pos, 1);
+        assert_ne!(dec.set_pos_flags & SWP_NOMOVE, 0);
+        assert!(st.unfullscreen_rect.is_none());
+
+        unsafe { winewayland_win_state_free(ptr) };
     }
 }

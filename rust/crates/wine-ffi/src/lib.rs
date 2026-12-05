@@ -5,6 +5,7 @@
 use std::ffi::{c_char, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::Mutex;
 
 /// C 쪽(Wine)에서 등록하는 로그 콜백 시그니처: `void (*fn)(int level, const char *msg)`
 /// level: 0 = ERR, 1 = WARN, 2 = TRACE
@@ -27,13 +28,39 @@ pub unsafe extern "C" fn winemiku_rs_set_logger(cb: Option<LogCallback>) {
     LOG_CB.store(ptr, Ordering::Release);
 }
 
+/// 한 줄 로그의 최대 바이트 수.
+///
+/// Wine 디버그 출력 버퍼는 한 줄에 1020바이트(`struct debug_info::output`)이고, C 콜백의
+/// `ERR("%s\n", msg)`는 1024바이트로 잘린 뒤 줄바꿈 없이 넘어가면 `append_output`이 `abort()`한다.
+/// 헤더(`0024:err:channel:function `)와 줄바꿈 몫을 남기고 자른다.
+pub const MAX_LOG_LEN: usize = 900;
+
+/// `msg`를 최대 `max` 바이트로 UTF-8 경계에서 자르고 NUL을 공백으로 바꾼다.
+fn sanitize_log(msg: &str, max: usize) -> String {
+    let mut end = msg.len().min(max);
+    while !msg.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = msg[..end].replace('\0', " ");
+    if end < msg.len() {
+        out.push_str("...");
+    }
+    out
+}
+
+/// Wine이 만들지 않은 스레드(zbus 등)는 Wine의 공용 디버그 버퍼(`initial_info`) 하나를 같이 쓰므로,
+/// Rust 쪽 로그끼리는 한 줄씩 직렬화해 출력이 섞이거나 버퍼가 넘치지 않게 한다.
+static LOG_LOCK: Mutex<()> = Mutex::new(());
+
 /// Wine 로그 콜백이 등록되어 있으면 그쪽으로, 아니면 stderr로 출력한다.
 pub fn log_msg(level: i32, msg: &str) {
+    let msg = sanitize_log(msg, MAX_LOG_LEN);
     let ptr = LOG_CB.load(Ordering::Acquire);
     if !ptr.is_null() {
-        if let Ok(cstr) = CString::new(msg.replace('\0', " ")) {
+        if let Ok(cstr) = CString::new(msg.as_str()) {
             // SAFETY: winemiku_rs_set_logger 로 등록된 유효한 LogCallback 함수 포인터
             let cb: LogCallback = unsafe { std::mem::transmute(ptr) };
+            let _guard = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             unsafe { cb(level, cstr.as_ptr()) };
             return;
         }
@@ -136,6 +163,17 @@ mod tests {
     fn ffi_guard_returns_value_on_ok() {
         let v = ffi_guard("ok_fn", -1, || 42);
         assert_eq!(v, 42);
+    }
+
+    #[test]
+    fn long_log_is_truncated_on_char_boundary() {
+        // 한글(3바이트)로 경계를 걸치게 만든 긴 메시지
+        let msg = "가".repeat(400); // 1200바이트
+        let out = sanitize_log(&msg, MAX_LOG_LEN);
+        assert!(out.len() <= MAX_LOG_LEN + 3);
+        assert!(out.ends_with("..."));
+        assert_eq!(sanitize_log("a\0b", MAX_LOG_LEN), "a b");
+        assert_eq!(sanitize_log("short", MAX_LOG_LEN), "short");
     }
 
     #[test]

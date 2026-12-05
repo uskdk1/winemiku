@@ -6,6 +6,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_char, CStr};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
@@ -63,8 +64,15 @@ impl EventQueue {
     }
 }
 
+/// 세대 번호가 붙은 세션 버스 연결. 리스너 스레드는 자기 세대가 최신일 때만 이벤트를 넣는다.
+struct LiveConn {
+    generation: u64,
+    conn: Connection,
+}
+
 struct State {
-    conn: Mutex<Option<Connection>>,
+    conn: Mutex<Option<LiveConn>>,
+    generation: AtomicU64,
     events: Arc<EventQueue>,
 }
 
@@ -72,6 +80,7 @@ impl State {
     fn new() -> Self {
         Self {
             conn: Mutex::new(None),
+            generation: AtomicU64::new(0),
             events: Arc::new(EventQueue::default()),
         }
     }
@@ -79,20 +88,45 @@ impl State {
     /// 세션 D-Bus 연결을 확보하고, 새로 연결됐으면 시그널 리스너 스레드를 띄운다.
     fn ensure_connection(&self) -> Result<Connection, zbus::Error> {
         let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ref c) = *guard {
-            return Ok(c.clone());
+        if let Some(ref live) = *guard {
+            return Ok(live.conn.clone());
         }
 
         let conn = Connection::session()?;
-        spawn_signal_listener(conn.clone(), Arc::clone(&self.events));
-        *guard = Some(conn.clone());
+        let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        spawn_signal_listener(conn.clone(), Arc::clone(&self.events), generation);
+        *guard = Some(LiveConn {
+            generation,
+            conn: conn.clone(),
+        });
         Ok(conn)
     }
 
-    fn reset_connection(&self) {
-        let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = None;
+    fn is_current(&self, generation: u64) -> bool {
+        self.generation.load(Ordering::Acquire) == generation
     }
+
+    /// `generation` 세대의 연결이 아직 현재 연결이면 버린다 (다음 호출 때 재연결).
+    /// 이미 새 연결로 바뀌었으면 그대로 둔다.
+    fn reset_connection(&self, generation: u64) {
+        let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_some_and(|live| live.generation == generation) {
+            *guard = None;
+            // 옛 리스너가 남아 있어도 더는 이벤트를 넣지 못하게 세대를 올린다
+            self.generation.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    fn current_generation(&self) -> Option<u64> {
+        let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map(|live| live.generation)
+    }
+}
+
+/// 연결 자체가 끊긴 오류인지. 알림 데몬이 없거나(`ServiceUnknown`) 메서드가 오류를 돌려준 경우는
+/// 버스 연결은 멀쩡하므로 재연결하지 않는다 (재연결하면 시그널 리스너가 중복된다).
+fn is_connection_error(e: &zbus::Error) -> bool {
+    !matches!(e, zbus::Error::MethodError(..) | zbus::Error::FDO(_))
 }
 
 fn state() -> &'static State {
@@ -100,7 +134,7 @@ fn state() -> &'static State {
     STATE.get_or_init(State::new)
 }
 
-fn spawn_signal_listener(conn: Connection, events: Arc<EventQueue>) {
+fn spawn_signal_listener(conn: Connection, events: Arc<EventQueue>, generation: u64) {
     let rule = match MatchRule::builder()
         .msg_type(MessageType::Signal)
         .interface(NOTIF_IFACE)
@@ -126,6 +160,10 @@ fn spawn_signal_listener(conn: Connection, events: Arc<EventQueue>) {
         .name("wpnapps-dbus".into())
         .spawn(move || {
             for msg_res in iter {
+                // 연결이 교체됐으면 이 리스너는 은퇴 (같은 시그널을 두 번 넣지 않도록)
+                if !state().is_current(generation) {
+                    break;
+                }
                 let msg = match msg_res {
                     Ok(m) => m,
                     Err(e) => {
@@ -162,8 +200,8 @@ fn spawn_signal_listener(conn: Connection, events: Arc<EventQueue>) {
                     _ => {}
                 }
             }
-            // 스트림이 끊어지면 다음 호출 때 재연결되도록 초기화
-            state().reset_connection();
+            // 스트림이 끊어지면 다음 호출 때 재연결되도록 초기화 (이미 교체된 새 연결은 건드리지 않음)
+            state().reset_connection(generation);
         });
 }
 
@@ -238,7 +276,11 @@ pub unsafe extern "C" fn wpnapps_rs_notify(
             }
             Err(e) => {
                 wine_warn!("Notify call failed: {e}");
-                state().reset_connection();
+                if is_connection_error(&e) {
+                    if let Some(generation) = state().current_generation() {
+                        state().reset_connection(generation);
+                    }
+                }
                 -1
             }
         }
@@ -332,6 +374,20 @@ mod tests {
         // 가장 오래된 5개는 버려지고 id=5부터 남아야 함
         let first = q.wait_pop(Duration::from_millis(1)).unwrap();
         assert_eq!(first.id, 5);
+    }
+
+    #[test]
+    fn only_transport_errors_trigger_reconnect() {
+        // 알림 데몬이 없을 때(ServiceUnknown)는 버스 연결이 살아 있으므로 재연결(=리스너 중복) 금지
+        let no_daemon = zbus::Error::FDO(Box::new(zbus::fdo::Error::ServiceUnknown(
+            "org.freedesktop.Notifications".into(),
+        )));
+        assert!(!is_connection_error(&no_daemon));
+
+        let broken = zbus::Error::InputOutput(Arc::new(std::io::Error::from(
+            std::io::ErrorKind::BrokenPipe,
+        )));
+        assert!(is_connection_error(&broken));
     }
 
     #[test]

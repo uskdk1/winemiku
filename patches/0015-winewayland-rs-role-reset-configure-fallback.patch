@@ -1,0 +1,82 @@
+diff --git a/dlls/winewayland.drv/wayland_surface.c b/dlls/winewayland.drv/wayland_surface.c
+index 5e7b837..12abb13 100644
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -1024,6 +1024,7 @@ void wayland_surface_clear_role(struct wayland_surface *surface)
+     memset(&surface->current, 0, sizeof(surface->current));
+     SetRectEmpty(&surface->unfullscreen_rect);
+     surface->compositor_fullscreen = FALSE;
++    surface->role_generation++;
+ 
+     /* Ensure no buffer is attached, otherwise future role assignments may fail. */
+     wl_surface_attach(surface->wl_surface, NULL, 0, 0);
+diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
+index 7d06a5d..790963a 100644
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -293,6 +293,7 @@ struct wayland_surface
+     struct wayland_shm_buffer *big_icon_buffer;
+     RECT unfullscreen_rect; /* raw window rect before the compositor made it fullscreen */
+     BOOL compositor_fullscreen; /* fullscreen requested by the compositor, not implied by Win32 style */
++    UINT role_generation; /* bumped whenever the role is cleared, so winewayland-rs resets its state too */
+ 
+     enum wayland_surface_role role;
+     union
+diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
+index 60419ae..2ac7aab 100644
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -71,7 +71,7 @@ extern int32_t winewayland_geom_clamp_to_monitor(struct wayland_rs_rect rect,
+                                                  struct wayland_rs_rect monitor,
+                                                  struct wayland_rs_rect *out_rect);
+ 
+-/* winewayland-rs (Phase 2 shadow mode) FFI declarations */
++/* winewayland-rs window state machine FFI declarations */
+ struct wayland_rs_configure_input
+ {
+     uint32_t serial;
+@@ -94,6 +94,7 @@ struct wayland_rs_configure_input
+     double   window_scale;
+     uint32_t window_resizeable;
+     uint32_t window_minimized;
++    uint32_t role_generation;
+ };
+ 
+ struct wayland_rs_configure_decision
+@@ -948,12 +949,35 @@ static void wayland_configure_window(HWND hwnd)
+     rs_inp.window_scale = surface->window.scale;
+     rs_inp.window_resizeable = surface->window.resizeable ? 1 : 0;
+     rs_inp.window_minimized = surface->window.minimized ? 1 : 0;
++    rs_inp.role_generation = surface->role_generation;
+ 
+     rs_err = data->rs_state ? winewayland_win_state_on_configure(data->rs_state, &rs_inp, &rs_dec) : -1;
+     if (rs_err != 0)
+     {
+-        WARN("winewayland_win_state_on_configure failed hwnd=%p\n", hwnd);
++        /* Never leave the configure unacked (the compositor would wait for it):
++         * fall back to a plain resize to the configured size, then ack it like
++         * the barrier post-step below once the window matches. */
++        UINT flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOMOVE;
++
++        WARN("winewayland_win_state_on_configure failed hwnd=%p, using a plain resize\n", hwnd);
++        SetRect(&rect, 0, 0, rs_inp.width, rs_inp.height);
++        if (rs_inp.width > 0 && rs_inp.height > 0) rect = map_rect_from_surface(surface, rect);
++        else flags |= SWP_NOSIZE;
+         wayland_win_data_release(data);
++
++        NtUserSetRawWindowPos(hwnd, rect, flags, FALSE);
++
++        if ((data = wayland_win_data_get(hwnd)))
++        {
++            if ((surface = data->wayland_surface) && wayland_surface_is_toplevel(surface) &&
++                surface->processing.serial && surface->processing.processed &&
++                wayland_surface_reconfigure(surface))
++            {
++                wl_surface_commit(surface->wl_surface);
++                wl_display_flush(process_wayland.wl_display);
++            }
++            wayland_win_data_release(data);
++        }
+         return;
+     }
+ 
