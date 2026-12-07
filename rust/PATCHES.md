@@ -62,9 +62,14 @@
   7. **toplevel 상태·owner 결정 (`toplevel.rs`, `owner.rs`, `patches/0010-winewayland-window.patch`)**:
      - 최대화·전체화면 판정, 상태 해제·설정 순서, configure 후 최대화 스타일 맞춤을 `toplevel.rs` 로, owner·팝업 부착 대상 선택과 앱 자체 드래그 판정을 `owner.rs` 로 이전. C 는 창 목록 순회·사각형 수집과 Win32/Wayland 호출을 함.
      - **검증**: `wm-rust-test`, 이전 C 와 159,752 조합 대조 불일치 0건.
-  8. **다른 프로세스 창 표시 (`foreign.rs`, `patches/0015-winewayland-foreign-surface.patch`)**:
-     - section 형식·검증·이름·배치와, 그리는 쪽 표면 목록·보이는 쪽 하위 표면 목록(재사용 판정, 겹침 순서, 버퍼 번갈아 쓰기)을 가짐. C 는 section·표면·버퍼를 만들고 부르기만 함.
-     - FFI 에서 HWND 와 C 객체 주소는 `uintptr_t`, 0 은 없음. 객체 해제는 C 몫이고 Rust 는 목록에서 뺀 주소를 돌려줌.
+  8. **다른 프로세스 창 표시 (`frames.rs`, `patches/0015-winewayland-hwnd-frames.patch`)**:
+     - 구조는 GE-Proton 의 wine-wineland hwnd_dmabuf 다리(Erhan Bilgili)를 따름. 이전 `foreign.rs`(이름 있는 section) 를 대체.
+     - 생산자: 슬롯 링 3개, 생산자 id·세대, 슬롯별 손상 영역(처음은 전체 복사), release token 대조, 설명자 채우기. C 가 갖는 객체는 `Mutex<Producer>` (그리는 스레드와 표면을 버리는 스레드가 함께 씀). 창별 표면 재사용 판정(`ProducerRegistry`).
+     - 수신자: 설명자 검증(크기·stride·fd 크기·형식·안정 슬롯), (생산자, 세대, 슬롯) 별 버퍼 캐시, 생산자 교체 시 옛 버퍼 정리, DROPPED/ORPHANED/FAILED/PRESENTED release, 컴포지터 release → 생산자 release, 가렸다 다시 보일 때 재부착, 목록에 없는 view 정리.
+     - 배치(`compute_geometry`): 최상위 client 영역과 서버가 준 보이는 영역으로 자르고, 크기 조절 중 버퍼 크기가 다르면 창 크기로 늘림. i64 로 계산하고 viewport 출처는 `wl_fixed_t` 정수로 늘 버퍼 안.
+     - 쌓기(`restack_plan`, `Consumer::restack`): 같은 부모에 붙은 이 최상위 창의 view 만, 중복 없이, 기준은 부모 또는 앞서 놓은 다른 view. 자기 자신 기준 `place_above` 로 smithay 0.7 이 패닉해 niri 가 죽은 사고(2026-12-08)의 회귀 테스트 포함.
+     - **검증**: `wm-rust-test` (`frames::tests` 27개: FFI 구조체 크기, 링·토큰, 캐시, 독 값·경계값 1천여 조합의 배치 불변식), 중첩 niri 에서 시험 프로그램·교보eBook.
+  9. **크기 고정 판정 (`policy.rs`, `patches/0010-winewayland-window.patch`)**: `decide_window_resizeable(style, has_owner)` — 테두리 없는 창의 `WS_MAXIMIZEBOX` 는 owner 가 없을 때만 크기 조절 가능. 교보eBook 로그인 창(WinForms 테두리 없는 owned 폼)이 타일로 늘어나던 문제. 테스트 `owned_borderless_dialog_keeps_its_size`.
 - **다음 개선·검토 메모**
   - `compositor_fullscreen`이 앱의 일시적 크기 변경으로 조기 해제되는 현상(`window.c` 기존 동작)과 `wayland_learn_work_area()`의 `rcWork` 바 위치 추측 한계는 별도 커밋으로 개선 예정.
   - 배포(CI/Cachix) 연결 시 `wiku/lib/mkWine.nix`에 `moduleAttrs ? (_: { })` 옵션 추가 필요.

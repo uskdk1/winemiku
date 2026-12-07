@@ -1,0 +1,1980 @@
+diff --git a/dlls/win32u/dce.c b/dlls/win32u/dce.c
+index 67d3dc8..6580831 100644
+--- a/dlls/win32u/dce.c
++++ b/dlls/win32u/dce.c
+@@ -43,10 +43,35 @@ struct dce
+     UINT        flags;
+     LONG        count;         /* usage count; 0 or 1 for cache DCEs, always 1 for window DCEs,
+                                   always >= 1 for class DCEs */
++    struct window_surface *foreign; /* surface from the driver for a window of another process' toplevel */
+ };
+ 
+ static struct list dce_list = LIST_INIT(dce_list);
+ 
++static foreign_window_surface_provider foreign_provider;
++
++/***********************************************************************
++ *           window_surface_set_foreign_provider
++ *
++ * A driver which can't draw straight into another process' window provides
++ * surfaces for windows whose toplevel belongs to one.
++ */
++void window_surface_set_foreign_provider( foreign_window_surface_provider provider )
++{
++    foreign_provider = provider;
++}
++
++/***********************************************************************
++ *           window_surface_register_foreign
++ *
++ * Add the foreign surfaces of a driver to the surfaces flushed when idle,
++ * or remove them, to retry frames the receiving side wasn't ready for.
++ */
++void window_surface_register_foreign( struct window_surface *old, struct window_surface *new )
++{
++    register_window_surface( old, new );
++}
++
+ #define DCE_CACHE_SIZE 64
+ 
+ static struct list window_surfaces = LIST_INIT( window_surfaces );
+@@ -809,6 +834,16 @@ static void dump_rdw_flags(UINT flags)
+ #undef RDW_FLAGS
+ }
+ 
++/* keep a surface from the foreign provider until the DC is released, to flush it then */
++static void set_dce_foreign_surface( struct dce *dce, struct window_surface *surface )
++{
++    struct window_surface *old = dce->foreign;
++
++    if (surface) window_surface_add_ref( surface );
++    dce->foreign = surface;
++    if (old) window_surface_release( old );
++}
++
+ /***********************************************************************
+  *           update_visible_region
+  *
+@@ -818,6 +853,7 @@ static void dump_rdw_flags(UINT flags)
+ static void update_visible_region( struct dce *dce )
+ {
+     struct window_surface *surface = NULL;
++    BOOL is_foreign = FALSE;
+     NTSTATUS status;
+     HRGN vis_rgn = 0;
+     HWND top_win = 0;
+@@ -877,10 +913,18 @@ static void update_visible_region( struct dce *dce )
+             if (surface) window_surface_add_ref( surface );
+             release_win_ptr( win );
+         }
++        /* the receiving side places the frame at the client rect */
++        else if (win == WND_OTHER_PROCESS && foreign_provider && dce->hwnd != top_win && !(flags & DCX_WINDOW) &&
++                 (surface = foreign_provider( dce->hwnd, top_win, &win_rect )))
++        {
++            top_rect = win_rect; /* the surface covers just the DC */
++            is_foreign = TRUE;
++        }
+     }
+ 
+     if (!surface) SetRectEmpty( &top_rect );
+     set_visible_region( dce->hdc, vis_rgn, &win_rect, &top_rect, surface );
++    set_dce_foreign_surface( dce, is_foreign ? surface : NULL );
+     if (surface) window_surface_release( surface );
+ }
+ 
+@@ -891,6 +935,11 @@ static void release_dce( struct dce *dce )
+ {
+     if (!dce->hwnd) return;  /* already released */
+ 
++    if (dce->foreign)
++    {
++        window_surface_release( dce->foreign );
++        dce->foreign = NULL;
++    }
+     set_visible_region( dce->hdc, 0, &dummy_surface.rect, &dummy_surface.rect, &dummy_surface );
+     user_driver->pReleaseDC( dce->hwnd, dce->hdc );
+ 
+@@ -975,6 +1024,7 @@ static struct dce *alloc_dce(void)
+         return 0;
+     }
+     dce->hwnd      = 0;
++    dce->foreign   = NULL;
+     dce->clip_rgn  = 0;
+     dce->flags     = 0;
+     dce->count     = 1;
+@@ -1230,6 +1280,7 @@ void invalidate_dce( WND *win, const RECT *old_rect )
+  */
+ static INT release_dc( HWND hwnd, HDC hdc, BOOL end_paint )
+ {
++    struct window_surface *foreign = NULL;
+     struct list drawables = LIST_INIT( drawables );
+     struct dce *dce;
+     BOOL ret = FALSE;
+@@ -1240,6 +1291,8 @@ static INT release_dc( HWND hwnd, HDC hdc, BOOL end_paint )
+     dce = get_dc_dce( hdc );
+     if (dce && dce->count && dce->hwnd)
+     {
++        /* nothing else flushes these, the process may not even pump messages */
++        if ((foreign = dce->foreign)) window_surface_add_ref( foreign );
+         if (!(dce->flags & DCX_NORESETATTRS)) set_dce_flags( dce->hdc, DCHF_RESETDC );
+         if (end_paint || (dce->flags & DCX_CACHE)) delete_clip_rgn( dce );
+         if (dce->flags & DCX_CACHE)
+@@ -1252,6 +1305,11 @@ static INT release_dc( HWND hwnd, HDC hdc, BOOL end_paint )
+     }
+     user_unlock();
+ 
++    if (foreign)
++    {
++        window_surface_flush( foreign );
++        window_surface_release( foreign );
++    }
+     release_opengl_drawables( &drawables );
+     return ret;
+ }
+diff --git a/dlls/winewayland.drv/hwnd_frames.c b/dlls/winewayland.drv/hwnd_frames.c
+new file mode 100644
+index 0000000..bbc114f
+--- /dev/null
++++ b/dlls/winewayland.drv/hwnd_frames.c
+@@ -0,0 +1,953 @@
++/*
++ * Frames of windows whose toplevel belongs to another process
++ *
++ * Wayland buffers are process local, so a process drawing into a child of
++ * another process' window (e.g. an embedded Chromium) has nothing to draw to.
++ * The drawing process (producer) cycles three shared memory slots per window
++ * and sends frame descriptors over a socket pair kept by the server; the
++ * toplevel's process (consumer) shows the slots as wl_shm buffers on a
++ * subsurface and hands each slot back once the compositor released it.
++ *
++ * The design follows the hwnd_dmabuf bridge of wine-wineland by Erhan Bilgili,
++ * as shipped in GE-Proton ("winewayland, win32u: Add cross-process dmabuf
++ * compositing", "win32u: Forward foreign GDI window surfaces on Wayland").
++ *
++ * The rules (slots, tokens, generations, validation, buffer cache, placement)
++ * are in winewayland-rs frames.rs; this file does the sockets, sections and
++ * Wayland calls.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#include "config.h"
++
++#include <errno.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "waylanddrv.h"
++#include "wine/debug.h"
++#include "wine/server.h"
++#include "wine/hwnd_dmabuf.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(waylanddrv);
++
++#define RING_SIZE 3 /* RING_SIZE in frames.rs */
++
++/* winewayland-rs frames.rs */
++struct wayland_rs_frames_rect
++{
++    int32_t left, top, right, bottom;
++};
++
++struct wayland_rs_producer_layout
++{
++    int32_t width, height, stride, slots;
++    size_t size;
++};
++
++struct wayland_rs_frames_lookup
++{
++    uintptr_t current, stale;
++};
++
++#define ACTION_IGNORE 0
++#define ACTION_IMPORT 1
++#define ACTION_REUSE  2
++
++struct wayland_rs_frame_action
++{
++    uint32_t kind;
++    uintptr_t buffer;
++};
++
++struct wayland_rs_release_item
++{
++    uintptr_t view;
++    hwnd_dmabuf_release_t release;
++};
++
++struct wayland_rs_host_geometry
++{
++    int32_t client_x, client_y, client_width, client_height;
++};
++
++struct wayland_rs_frame_geometry
++{
++    int32_t visible;
++    int32_t full_source;
++    struct wayland_rs_frames_rect dst;
++    /* wl_fixed_t, inside the buffer (x, y >= 0, width, height > 0) unless full_source */
++    int32_t src_x, src_y, src_width, src_height;
++};
++
++struct wayland_rs_view_lookup
++{
++    uintptr_t view;    /* 0: create one */
++    uintptr_t stale;   /* moved to another toplevel: destroy */
++    int32_t duplicate; /* already in this update: skip */
++};
++
++struct wayland_rs_restack
++{
++    uintptr_t view;
++    uintptr_t below; /* 0: the parent */
++};
++
++C_ASSERT(sizeof(hwnd_dmabuf_frame_desc_t) == 184);
++C_ASSERT(sizeof(hwnd_dmabuf_release_t) == 64);
++C_ASSERT(sizeof(hwnd_dmabuf_frame_info_t) == 88);
++
++struct wayland_rs_frames_producer;
++extern struct wayland_rs_frames_producer *winewayland_frames_producer_new(int32_t width, int32_t height);
++extern void winewayland_frames_producer_free(struct wayland_rs_frames_producer *p);
++extern struct wayland_rs_producer_layout winewayland_frames_producer_layout(struct wayland_rs_frames_producer *p);
++extern int32_t winewayland_frames_producer_is_lost(struct wayland_rs_frames_producer *p);
++extern void winewayland_frames_producer_set_lost(struct wayland_rs_frames_producer *p);
++extern uint64_t winewayland_frames_producer_channel_opened(struct wayland_rs_frames_producer *p);
++extern void winewayland_frames_producer_add_damage(struct wayland_rs_frames_producer *p,
++                                                   struct wayland_rs_frames_rect dirty);
++extern int32_t winewayland_frames_producer_release(struct wayland_rs_frames_producer *p,
++                                                   const hwnd_dmabuf_release_t *rel);
++extern int32_t winewayland_frames_producer_begin(struct wayland_rs_frames_producer *p,
++                                                 struct wayland_rs_frames_rect *copy);
++extern int32_t winewayland_frames_producer_commit(struct wayland_rs_frames_producer *p, int32_t index,
++                                                  struct wayland_rs_frames_rect dirty,
++                                                  hwnd_dmabuf_frame_desc_t *desc);
++extern void winewayland_frames_producer_publish_failed(struct wayland_rs_frames_producer *p, int32_t index);
++extern struct wayland_rs_frames_lookup winewayland_frames_producer_lookup(uintptr_t hwnd, int32_t width,
++                                                                          int32_t height);
++extern void winewayland_frames_producer_store(uintptr_t hwnd, int32_t width, int32_t height, uintptr_t surface);
++extern uintptr_t winewayland_frames_producer_take(uintptr_t hwnd);
++
++extern int32_t winewayland_frames_begin(uintptr_t toplevel);
++extern int32_t winewayland_frames_has_views(uintptr_t toplevel);
++extern struct wayland_rs_view_lookup winewayland_frames_view(uintptr_t toplevel, uintptr_t hwnd);
++extern void winewayland_frames_add_view(uintptr_t toplevel, uintptr_t hwnd, uintptr_t handle);
++extern int32_t winewayland_frames_needs_attach(uintptr_t hwnd, uint32_t parent_id);
++extern void winewayland_frames_set_parent(uintptr_t hwnd, uint32_t parent_id);
++extern struct wayland_rs_frame_action winewayland_frames_frame(uintptr_t hwnd, const hwnd_dmabuf_frame_desc_t *desc,
++                                                               int64_t fd_size);
++extern void winewayland_frames_import_done(uintptr_t hwnd, const hwnd_dmabuf_frame_desc_t *desc, uintptr_t buffer);
++extern void winewayland_frames_detach(uintptr_t hwnd);
++extern uintptr_t winewayland_frames_present(uintptr_t hwnd);
++extern struct wayland_rs_frame_geometry winewayland_frames_geometry(uintptr_t hwnd,
++                                                                     const hwnd_dmabuf_frame_info_t *info,
++                                                                     const struct wayland_rs_host_geometry *host,
++                                                                     int32_t *changed);
++extern void winewayland_frames_buffer_released(uintptr_t buffer);
++extern size_t winewayland_frames_restack(uintptr_t toplevel, uint32_t parent_id, const uintptr_t *order, size_t count,
++                                         int32_t force, struct wayland_rs_restack *out, size_t max);
++extern size_t winewayland_frames_end(uintptr_t toplevel, uintptr_t *out, size_t max);
++extern size_t winewayland_frames_remove_toplevel(uintptr_t toplevel, uintptr_t *out, size_t max);
++extern size_t winewayland_frames_take_dead(uintptr_t *out, size_t max);
++extern size_t winewayland_frames_take_releases(struct wayland_rs_release_item *out, size_t max);
++
++static void post_wake(HWND hwnd)
++{
++    HWND toplevel = NtUserGetAncestor(hwnd, GA_ROOT);
++
++    if (toplevel && toplevel != hwnd)
++        NtUserPostMessage(toplevel, WM_WAYLAND_FRAMES_WAKE, (WPARAM)hwnd, 0);
++}
++
++/***********************************************************************
++ * Producer: a window surface sending its frames over the window's channel
++ */
++
++struct frame_slot
++{
++    HANDLE section;
++    void *bits;
++    int fd;
++};
++
++struct producer_surface
++{
++    struct window_surface header;
++    struct wayland_rs_frames_producer *rs;
++    struct wayland_rs_producer_layout layout;
++    int channel_fd;
++    BOOL slots_created;
++    struct frame_slot slots[RING_SIZE];
++};
++
++/* keeps looking up and creating a window's surface atomic */
++static pthread_mutex_t producers_mutex = PTHREAD_MUTEX_INITIALIZER;
++
++static struct producer_surface *producer_cast(struct window_surface *surface)
++{
++    return CONTAINING_RECORD(surface, struct producer_surface, header);
++}
++
++static void slot_destroy(struct frame_slot *slot)
++{
++    if (slot->fd >= 0) close(slot->fd);
++    if (slot->bits) NtUnmapViewOfSection(GetCurrentProcess(), slot->bits);
++    if (slot->section) NtClose(slot->section);
++    memset(slot, 0, sizeof(*slot));
++    slot->fd = -1;
++}
++
++static BOOL slot_create(struct frame_slot *slot, size_t size)
++{
++    LARGE_INTEGER section_size;
++    SIZE_T view_size = 0;
++    NTSTATUS status;
++
++    section_size.QuadPart = size;
++    if ((status = NtCreateSection(&slot->section, SECTION_MAP_READ | SECTION_MAP_WRITE | SECTION_QUERY, NULL,
++                                  &section_size, PAGE_READWRITE, SEC_COMMIT, 0)) ||
++        (status = NtMapViewOfSection(slot->section, GetCurrentProcess(), &slot->bits, 0, 0, NULL,
++                                     &view_size, ViewUnmap, 0, PAGE_READWRITE)) ||
++        (status = wine_server_handle_to_fd(slot->section, FILE_READ_DATA, &slot->fd, NULL)))
++    {
++        WARN("failed to create a frame slot, status %#x\n", (int)status);
++        slot_destroy(slot);
++        return FALSE;
++    }
++    return TRUE;
++}
++
++static BOOL producer_create_slots(struct producer_surface *surface)
++{
++    int i;
++
++    if (surface->slots_created) return TRUE;
++    for (i = 0; i < RING_SIZE; i++)
++    {
++        if (slot_create(&surface->slots[i], surface->layout.size)) continue;
++        while (i--) slot_destroy(&surface->slots[i]);
++        return FALSE;
++    }
++    surface->slots_created = TRUE;
++    return TRUE;
++}
++
++static void producer_close_channel(struct producer_surface *surface)
++{
++    if (surface->channel_fd < 0) return;
++    close(surface->channel_fd);
++    surface->channel_fd = -1;
++    wine_hwnd_dmabuf_release_channel(surface->header.hwnd);
++}
++
++static BOOL producer_open_channel(struct producer_surface *surface)
++{
++    HWND hwnd = surface->header.hwnd;
++    HANDLE handle;
++    int fd = -1;
++
++    if (surface->channel_fd >= 0) return TRUE;
++    if (wine_hwnd_dmabuf_get_channel(hwnd, &handle) != HWND_DMABUF_OK || !handle) return FALSE;
++    if (wine_server_handle_to_fd(handle, FILE_READ_DATA | FILE_WRITE_DATA, &fd, NULL))
++    {
++        fd = -1;
++        wine_hwnd_dmabuf_release_channel(hwnd);
++    }
++    NtClose(handle);
++    if (fd < 0) return FALSE;
++
++    surface->channel_fd = fd;
++    TRACE("hwnd=%p channel %d producer %s\n", hwnd, fd,
++          wine_dbgstr_longlong(winewayland_frames_producer_channel_opened(surface->rs)));
++    return TRUE;
++}
++
++/* take back the slots the consumer is done with */
++static void producer_drain_releases(struct producer_surface *surface)
++{
++    hwnd_dmabuf_release_t rel;
++    ssize_t n;
++
++    while (surface->channel_fd >= 0)
++    {
++        do n = recv(surface->channel_fd, &rel, sizeof(rel), MSG_DONTWAIT);
++        while (n < 0 && errno == EINTR);
++
++        if (n == sizeof(rel))
++        {
++            winewayland_frames_producer_release(surface->rs, &rel);
++            continue;
++        }
++        if (n == 0 || (n < 0 && errno != EAGAIN))
++        {
++            TRACE("hwnd=%p channel closed\n", surface->header.hwnd);
++            winewayland_frames_producer_set_lost(surface->rs);
++            producer_close_channel(surface);
++        }
++        break;
++    }
++}
++
++static int send_frame(int channel_fd, const hwnd_dmabuf_frame_desc_t *desc, int buffer_fd)
++{
++    char control[CMSG_SPACE(sizeof(int))];
++    struct msghdr msg = {0};
++    struct cmsghdr *cmsg;
++    struct iovec iov;
++    ssize_t n;
++
++    iov.iov_base = (void *)desc;
++    iov.iov_len = sizeof(*desc);
++    msg.msg_iov = &iov;
++    msg.msg_iovlen = 1;
++    memset(control, 0, sizeof(control));
++    msg.msg_control = control;
++    msg.msg_controllen = sizeof(control);
++    cmsg = CMSG_FIRSTHDR(&msg);
++    cmsg->cmsg_level = SOL_SOCKET;
++    cmsg->cmsg_type = SCM_RIGHTS;
++    cmsg->cmsg_len = CMSG_LEN(sizeof(int));
++    memcpy(CMSG_DATA(cmsg), &buffer_fd, sizeof(int));
++
++    do n = sendmsg(channel_fd, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
++    while (n < 0 && errno == EINTR);
++    if (n == sizeof(*desc)) return 0;
++    return n < 0 ? errno : EMSGSIZE;
++}
++
++static void producer_set_clip(struct window_surface *surface, const RECT *rects, UINT count)
++{
++}
++
++static BOOL producer_flush(struct window_surface *window_surface, const RECT *rect, const RECT *dirty,
++                           const BITMAPINFO *color_info, const void *color_bits, BOOL shape_changed,
++                           const BITMAPINFO *shape_info, const void *shape_bits)
++{
++    struct producer_surface *surface = producer_cast(window_surface);
++    struct wayland_rs_frames_rect rs_dirty = {dirty->left, dirty->top, dirty->right, dirty->bottom}, copy;
++    HWND hwnd = window_surface->hwnd;
++    hwnd_dmabuf_frame_desc_t desc;
++    int slot, err, y, stride = surface->layout.stride;
++    size_t offset, bytes;
++
++    if (winewayland_frames_producer_is_lost(surface->rs)) return TRUE;
++    if (!producer_create_slots(surface) || !producer_open_channel(surface))
++    {
++        winewayland_frames_producer_set_lost(surface->rs);
++        return TRUE;
++    }
++
++    winewayland_frames_producer_add_damage(surface->rs, rs_dirty);
++    producer_drain_releases(surface);
++    if (surface->channel_fd < 0) return TRUE;
++
++    /* keep the dirty bounds until a slot comes back, win32u flushes again when idle */
++    if ((slot = winewayland_frames_producer_begin(surface->rs, &copy)) < 0)
++    {
++        TRACE("hwnd=%p no free slot\n", hwnd);
++        return FALSE;
++    }
++
++    if (copy.right > copy.left && copy.bottom > copy.top)
++    {
++        offset = (size_t)copy.left * 4;
++        bytes = (size_t)(copy.right - copy.left) * 4;
++        for (y = copy.top; y < copy.bottom; y++)
++            memcpy((char *)surface->slots[slot].bits + (size_t)y * stride + offset,
++                   (const char *)color_bits + (size_t)y * stride + offset, bytes);
++    }
++
++    if (!winewayland_frames_producer_commit(surface->rs, slot, rs_dirty, &desc)) return FALSE;
++    if ((err = send_frame(surface->channel_fd, &desc, surface->slots[slot].fd)))
++    {
++        winewayland_frames_producer_publish_failed(surface->rs, slot);
++        if (err == EAGAIN || err == ENOBUFS) return FALSE;
++        WARN("hwnd=%p failed to send a frame, error %d\n", hwnd, err);
++        winewayland_frames_producer_set_lost(surface->rs);
++        producer_close_channel(surface);
++        return TRUE;
++    }
++
++    TRACE("hwnd=%p slot %d seq %u dirty %s\n", hwnd, slot, desc.frame_seq, wine_dbgstr_rect(dirty));
++    post_wake(hwnd);
++    return TRUE;
++}
++
++static void producer_destroy(struct window_surface *window_surface)
++{
++    struct producer_surface *surface = producer_cast(window_surface);
++    int i;
++
++    TRACE("hwnd=%p surface %p\n", window_surface->hwnd, surface);
++    producer_close_channel(surface);
++    for (i = 0; i < RING_SIZE; i++) slot_destroy(&surface->slots[i]);
++    winewayland_frames_producer_free(surface->rs);
++}
++
++static const struct window_surface_funcs producer_funcs =
++{
++    sizeof(struct producer_surface),
++    producer_set_clip,
++    producer_flush,
++    producer_destroy
++};
++
++static struct producer_surface *producer_create(HWND hwnd, int width, int height)
++{
++    char buffer[FIELD_OFFSET(BITMAPINFO, bmiColors[256])];
++    BITMAPINFO *info = (BITMAPINFO *)buffer;
++    struct wayland_rs_frames_producer *rs;
++    struct window_surface *window_surface;
++    struct producer_surface *surface;
++    RECT rect = {0, 0, width, height};
++    int i;
++
++    if (!(rs = winewayland_frames_producer_new(width, height))) return NULL;
++
++    memset(info, 0, sizeof(*info));
++    info->bmiHeader.biSize = sizeof(info->bmiHeader);
++    info->bmiHeader.biWidth = width;
++    info->bmiHeader.biHeight = -height; /* top-down */
++    info->bmiHeader.biPlanes = 1;
++    info->bmiHeader.biBitCount = 32;
++    info->bmiHeader.biSizeImage = width * height * 4;
++    info->bmiHeader.biCompression = BI_RGB;
++
++    if (!(window_surface = window_surface_create(&producer_funcs, hwnd, &rect, info, 0)))
++    {
++        winewayland_frames_producer_free(rs);
++        return NULL;
++    }
++    surface = producer_cast(window_surface);
++    surface->rs = rs;
++    surface->layout = winewayland_frames_producer_layout(rs);
++    surface->channel_fd = -1;
++    for (i = 0; i < RING_SIZE; i++) surface->slots[i].fd = -1;
++    TRACE("hwnd=%p surface %p %dx%d\n", hwnd, surface, width, height);
++    return surface;
++}
++
++/* stop using a surface the list dropped; DCs may still hold it */
++static void producer_drop(struct producer_surface *surface)
++{
++    if (!surface) return;
++    winewayland_frames_producer_set_lost(surface->rs);
++    window_surface_register_foreign(&surface->header, NULL);
++    window_surface_release(&surface->header);
++}
++
++/***********************************************************************
++ *           wayland_create_foreign_surface
++ *
++ * win32u asks for a surface to draw the client area of a window whose
++ * toplevel is in another process. dc_rect is the area in screen coordinates.
++ */
++struct window_surface *wayland_create_foreign_surface(HWND hwnd, HWND toplevel, const RECT *dc_rect)
++{
++    int width = dc_rect->right - dc_rect->left, height = dc_rect->bottom - dc_rect->top;
++    struct producer_surface *surface, *lost = NULL;
++    struct wayland_rs_frames_lookup lookup;
++
++    pthread_mutex_lock(&producers_mutex);
++    lookup = winewayland_frames_producer_lookup((uintptr_t)hwnd, width, height);
++    if ((surface = (struct producer_surface *)lookup.current) && winewayland_frames_producer_is_lost(surface->rs))
++    {
++        /* the channel closed: start over with a new one */
++        winewayland_frames_producer_take((uintptr_t)hwnd);
++        lost = surface;
++        surface = NULL;
++    }
++    if (!surface && (surface = producer_create(hwnd, width, height)))
++    {
++        /* the list keeps the creation reference */
++        winewayland_frames_producer_store((uintptr_t)hwnd, width, height, (uintptr_t)surface);
++        window_surface_register_foreign(NULL, &surface->header);
++    }
++    if (surface) window_surface_add_ref(&surface->header); /* the caller's reference */
++    pthread_mutex_unlock(&producers_mutex);
++
++    producer_drop((struct producer_surface *)lookup.stale);
++    producer_drop(lost);
++    return surface ? &surface->header : NULL;
++}
++
++/***********************************************************************
++ *           wayland_frames_window_changed
++ *
++ * A window of this process was moved, resized, shown or hidden. If its
++ * toplevel is in another process, that one has to place its frames again.
++ */
++void wayland_frames_window_changed(HWND hwnd, UINT swp_flags)
++{
++    DWORD pid = 0;
++    HWND toplevel;
++
++    if (swp_flags & SWP_HIDEWINDOW)
++    {
++        struct producer_surface *surface;
++
++        pthread_mutex_lock(&producers_mutex);
++        surface = (struct producer_surface *)winewayland_frames_producer_take((uintptr_t)hwnd);
++        pthread_mutex_unlock(&producers_mutex);
++        producer_drop(surface);
++    }
++
++    if ((swp_flags & (SWP_NOMOVE | SWP_NOSIZE)) == (SWP_NOMOVE | SWP_NOSIZE) &&
++        !(swp_flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW)))
++        return;
++    if (!(toplevel = NtUserGetAncestor(hwnd, GA_ROOT)) || toplevel == hwnd) return;
++    NtUserGetWindowThread(toplevel, &pid);
++    if (!pid || pid == GetCurrentProcessId()) return;
++    NtUserPostMessage(toplevel, WM_WAYLAND_FRAMES_WAKE, (WPARAM)hwnd, 0);
++}
++
++/* a window of this process is being destroyed */
++void wayland_frames_window_destroyed(HWND hwnd)
++{
++    wayland_frames_window_changed(hwnd, SWP_HIDEWINDOW);
++}
++
++/***********************************************************************
++ * Consumer: one subsurface per window drawn by another process
++ */
++
++#define MAX_FRAMES 32
++
++struct frame_view
++{
++    HWND hwnd;
++    int channel_fd;
++    struct wl_surface *wl_surface;
++    struct wl_subsurface *wl_subsurface;
++    struct wp_viewport *wp_viewport;
++};
++
++struct frame_buffer
++{
++    struct wl_buffer *wl_buffer;
++};
++
++/* protects the views and buffers, taken after the win_data mutex */
++static pthread_mutex_t consumer_mutex = PTHREAD_MUTEX_INITIALIZER;
++
++/* consumer_mutex held */
++static void send_releases(void)
++{
++    struct wayland_rs_release_item items[16];
++    size_t i, count;
++
++    do
++    {
++        count = winewayland_frames_take_releases(items, ARRAY_SIZE(items));
++        for (i = 0; i < count; i++)
++        {
++            struct frame_view *view = (struct frame_view *)items[i].view;
++            ssize_t n;
++
++            if (view->channel_fd < 0) continue;
++            do n = send(view->channel_fd, &items[i].release, sizeof(items[i].release), MSG_DONTWAIT | MSG_NOSIGNAL);
++            while (n < 0 && errno == EINTR);
++            if (n != sizeof(items[i].release))
++                WARN("hwnd=%p failed to release slot %u\n", view->hwnd, items[i].release.image_id);
++        }
++    } while (count == ARRAY_SIZE(items));
++}
++
++/* consumer_mutex held */
++static void destroy_dead_buffers(void)
++{
++    uintptr_t dead[16];
++    size_t i, count;
++
++    do
++    {
++        count = winewayland_frames_take_dead(dead, ARRAY_SIZE(dead));
++        for (i = 0; i < count; i++)
++        {
++            struct frame_buffer *buffer = (struct frame_buffer *)dead[i];
++            wl_buffer_destroy(buffer->wl_buffer);
++            free(buffer);
++        }
++    } while (count == ARRAY_SIZE(dead));
++}
++
++static void buffer_release(void *data, struct wl_buffer *wl_buffer)
++{
++    /* data may be gone already, frames.rs only compares it */
++    pthread_mutex_lock(&consumer_mutex);
++    winewayland_frames_buffer_released((uintptr_t)data);
++    send_releases();
++    pthread_mutex_unlock(&consumer_mutex);
++}
++
++static const struct wl_buffer_listener buffer_listener = { buffer_release };
++
++static struct frame_buffer *import_buffer(const hwnd_dmabuf_frame_desc_t *desc, int fd, off_t size)
++{
++    uint32_t format = desc->fourcc == HWND_DMABUF_SHM_FORMAT_ARGB8888 ? WL_SHM_FORMAT_ARGB8888
++                                                                       : WL_SHM_FORMAT_XRGB8888;
++    struct frame_buffer *buffer;
++    struct wl_shm_pool *pool;
++
++    if (!(buffer = calloc(1, sizeof(*buffer)))) return NULL;
++    if ((pool = wl_shm_create_pool(process_wayland.wl_shm, fd, size)))
++    {
++        buffer->wl_buffer = wl_shm_pool_create_buffer(pool, desc->offset, desc->width, desc->height,
++                                                      desc->stride, format);
++        wl_shm_pool_destroy(pool);
++    }
++    if (!buffer->wl_buffer)
++    {
++        free(buffer);
++        return NULL;
++    }
++    wl_proxy_set_queue((struct wl_proxy *)buffer->wl_buffer, process_wayland.wl_event_queue);
++    wl_buffer_add_listener(buffer->wl_buffer, &buffer_listener, buffer);
++    return buffer;
++}
++
++static void view_detach(struct frame_view *view)
++{
++    if (view->wp_viewport) wp_viewport_destroy(view->wp_viewport);
++    if (view->wl_subsurface) wl_subsurface_destroy(view->wl_subsurface);
++    if (view->wl_surface) wl_surface_destroy(view->wl_surface);
++    view->wp_viewport = NULL;
++    view->wl_subsurface = NULL;
++    view->wl_surface = NULL;
++}
++
++static void view_destroy(struct frame_view *view)
++{
++    TRACE("hwnd=%p view %p\n", view->hwnd, view);
++    view_detach(view);
++    if (view->channel_fd >= 0) close(view->channel_fd);
++    free(view);
++}
++
++static BOOL view_attach(struct frame_view *view, struct wayland_surface *parent)
++{
++    struct wl_region *region;
++
++    view_detach(view);
++    if (!(view->wl_surface = wl_compositor_create_surface(process_wayland.wl_compositor))) return FALSE;
++    view->wl_subsurface = wl_subcompositor_get_subsurface(process_wayland.wl_subcompositor,
++                                                          view->wl_surface, parent->wl_surface);
++    view->wp_viewport = wp_viewporter_get_viewport(process_wayland.wp_viewporter, view->wl_surface);
++    if (!view->wl_subsurface || !view->wp_viewport)
++    {
++        view_detach(view);
++        return FALSE;
++    }
++    /* input goes to the toplevel, Windows hit testing finds the child */
++    if ((region = wl_compositor_create_region(process_wayland.wl_compositor)))
++    {
++        wl_surface_set_input_region(view->wl_surface, region);
++        wl_region_destroy(region);
++    }
++    wl_subsurface_set_desync(view->wl_subsurface);
++    return TRUE;
++}
++
++static void view_claim_channel(struct frame_view *view)
++{
++    HANDLE handle;
++    int fd = -1;
++
++    if (wine_hwnd_dmabuf_claim_channel(view->hwnd, &handle) != HWND_DMABUF_OK || !handle) return;
++    if (wine_server_handle_to_fd(handle, FILE_READ_DATA | FILE_WRITE_DATA, &fd, NULL)) fd = -1;
++    NtClose(handle);
++    view->channel_fd = fd;
++    TRACE("hwnd=%p channel %d\n", view->hwnd, fd);
++}
++
++enum recv_result { RECV_FRAME, RECV_EMPTY, RECV_CLOSED, RECV_BAD };
++
++static enum recv_result recv_frame(int channel_fd, hwnd_dmabuf_frame_desc_t *desc, int *buffer_fd)
++{
++    char control[CMSG_SPACE(2 * sizeof(int))];
++    struct msghdr msg = {0};
++    struct cmsghdr *cmsg;
++    struct iovec iov;
++    ssize_t n;
++
++    *buffer_fd = -1;
++    iov.iov_base = desc;
++    iov.iov_len = sizeof(*desc);
++    msg.msg_iov = &iov;
++    msg.msg_iovlen = 1;
++    msg.msg_control = control;
++    msg.msg_controllen = sizeof(control);
++
++    do n = recvmsg(channel_fd, &msg, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
++    while (n < 0 && errno == EINTR);
++
++    if (n > 0)
++    {
++        for (cmsg = CMSG_FIRSTHDR(&msg); cmsg; cmsg = CMSG_NXTHDR(&msg, cmsg))
++        {
++            int fds[2], i, count;
++
++            if (cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS) continue;
++            count = min((cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int), ARRAY_SIZE(fds));
++            memcpy(fds, CMSG_DATA(cmsg), count * sizeof(int));
++            for (i = 0; i < count; i++)
++            {
++                if (*buffer_fd < 0) *buffer_fd = fds[i];
++                else close(fds[i]);
++            }
++        }
++        if (n == sizeof(*desc) && !(msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC))) return RECV_FRAME;
++        if (*buffer_fd >= 0) close(*buffer_fd);
++        *buffer_fd = -1;
++        return RECV_BAD;
++    }
++    if (n < 0 && errno == EAGAIN) return RECV_EMPTY;
++    return RECV_CLOSED;
++}
++
++/* read the frames waiting on a view's channel, consumer_mutex held */
++static void view_receive(struct frame_view *view)
++{
++    hwnd_dmabuf_frame_desc_t desc;
++    int fd;
++
++    for (;;)
++    {
++        struct wayland_rs_frame_action action;
++        struct frame_buffer *buffer = NULL;
++        struct stat st;
++        int64_t size = -1;
++
++        switch (recv_frame(view->channel_fd, &desc, &fd))
++        {
++        case RECV_EMPTY:
++            return;
++        case RECV_CLOSED:
++            TRACE("hwnd=%p channel closed\n", view->hwnd);
++            close(view->channel_fd);
++            view->channel_fd = -1;
++            return;
++        case RECV_BAD:
++            continue;
++        case RECV_FRAME:
++            break;
++        }
++
++        if (fd >= 0 && !fstat(fd, &st)) size = st.st_size;
++        action = winewayland_frames_frame((uintptr_t)view->hwnd, &desc, size);
++        if (action.kind == ACTION_IMPORT)
++        {
++            if (fd >= 0) buffer = import_buffer(&desc, fd, size);
++            if (!buffer) WARN("hwnd=%p failed to import slot %u\n", view->hwnd, desc.image_id);
++            winewayland_frames_import_done((uintptr_t)view->hwnd, &desc, (uintptr_t)buffer);
++        }
++        if (fd >= 0) close(fd);
++    }
++}
++
++static void view_apply_geometry(struct frame_view *view, struct wayland_surface *parent,
++                                const struct wayland_rs_frame_geometry *geometry)
++{
++    RECT rect;
++
++    SetRect(&rect, geometry->dst.left, geometry->dst.top, geometry->dst.right, geometry->dst.bottom);
++    rect = map_rect_to_surface(parent, rect);
++    wl_subsurface_set_position(view->wl_subsurface, rect.left, rect.top);
++    if (geometry->full_source)
++        wp_viewport_set_source(view->wp_viewport, wl_fixed_from_int(-1), wl_fixed_from_int(-1),
++                               wl_fixed_from_int(-1), wl_fixed_from_int(-1));
++    else
++        wp_viewport_set_source(view->wp_viewport, geometry->src_x, geometry->src_y,
++                               geometry->src_width, geometry->src_height);
++    wp_viewport_set_destination(view->wp_viewport, max(1, rect.right - rect.left), max(1, rect.bottom - rect.top));
++}
++
++/* consumer_mutex held */
++static void destroy_removed_views(uintptr_t *removed, size_t count)
++{
++    size_t i;
++
++    send_releases(); /* before their channels close */
++    for (i = 0; i < count; i++) view_destroy((struct frame_view *)removed[i]);
++}
++
++/***********************************************************************
++ *           wayland_frames_update
++ *
++ * Show the frames of the windows below the toplevel of parent drawn by other
++ * processes, with the win_data mutex held. Without force, only toplevels
++ * already showing some do the work. Returns whether the parent has to be
++ * committed for the changes to apply.
++ */
++BOOL wayland_frames_update(struct wayland_surface *parent, BOOL force)
++{
++    HWND toplevel = parent->hwnd;
++    hwnd_dmabuf_frame_info_t frames[MAX_FRAMES];
++    uintptr_t order[MAX_FRAMES], removed[16];
++    unsigned int total = 0, count = 0, i;
++    struct wayland_rs_host_geometry host;
++    BOOL parent_changed = FALSE, attached = FALSE;
++    size_t n, ordered = 0;
++
++    if (!force && !winewayland_frames_has_views((uintptr_t)toplevel)) return FALSE;
++    if (!parent->wl_surface || parent->role == WAYLAND_SURFACE_ROLE_NONE ||
++        wine_hwnd_dmabuf_list(toplevel, frames, MAX_FRAMES, &total, &count) != HWND_DMABUF_OK)
++        count = 0;
++    if (total > count) WARN("hwnd=%p showing %u of %u frames\n", toplevel, count, total);
++
++    host.client_x = parent->window.client_rect.left - parent->window.rect.left;
++    host.client_y = parent->window.client_rect.top - parent->window.rect.top;
++    host.client_width = parent->window.client_rect.right - parent->window.client_rect.left;
++    host.client_height = parent->window.client_rect.bottom - parent->window.client_rect.top;
++
++    pthread_mutex_lock(&consumer_mutex);
++    winewayland_frames_begin((uintptr_t)toplevel);
++
++    for (i = 0; i < count; i++)
++    {
++        HWND hwnd = UlongToHandle(frames[i].hwnd);
++        struct wayland_rs_frame_geometry geometry;
++        struct wayland_rs_view_lookup lookup;
++        struct frame_view *view;
++        uintptr_t buffer;
++        int32_t changed;
++        BOOL commit = FALSE;
++
++        lookup = winewayland_frames_view((uintptr_t)toplevel, (uintptr_t)hwnd);
++        if (lookup.stale) destroy_removed_views(&lookup.stale, 1);
++        if (lookup.duplicate)
++        {
++            WARN("hwnd=%p listed twice below %p\n", hwnd, toplevel);
++            continue;
++        }
++        if (!(view = (struct frame_view *)lookup.view))
++        {
++            if (!(view = calloc(1, sizeof(*view)))) continue;
++            view->hwnd = hwnd;
++            view->channel_fd = -1;
++            winewayland_frames_add_view((uintptr_t)toplevel, (uintptr_t)hwnd, (uintptr_t)view);
++            TRACE("hwnd=%p toplevel=%p view %p\n", hwnd, toplevel, view);
++        }
++        if (winewayland_frames_needs_attach((uintptr_t)hwnd, parent->id))
++        {
++            if (!view_attach(view, parent)) continue;
++            winewayland_frames_set_parent((uintptr_t)hwnd, parent->id);
++            attached = TRUE;
++        }
++        if (view->channel_fd < 0 && (frames[i].opened & HWND_DMABUF_FRAME_OPENED)) view_claim_channel(view);
++        if (view->channel_fd >= 0) view_receive(view);
++
++        geometry = winewayland_frames_geometry((uintptr_t)hwnd, &frames[i], &host, &changed);
++        if (changed)
++            TRACE("hwnd=%p client %s visible %s (%u rects) host client %d,%d %dx%d\n", hwnd,
++                  wine_dbgstr_rect((const RECT *)&frames[i].client), wine_dbgstr_rect((const RECT *)&frames[i].visible),
++                  frames[i].visible_rects, host.client_x, host.client_y, host.client_width, host.client_height);
++        if (!geometry.visible)
++        {
++            if (changed)
++            {
++                wl_surface_attach(view->wl_surface, NULL, 0, 0);
++                winewayland_frames_detach((uintptr_t)hwnd);
++                commit = TRUE;
++            }
++        }
++        else
++        {
++            if (changed)
++            {
++                TRACE("hwnd=%p %s\n", hwnd, wine_dbgstr_rect((const RECT *)&geometry.dst));
++                view_apply_geometry(view, parent, &geometry);
++                parent_changed = commit = TRUE;
++            }
++            if ((buffer = winewayland_frames_present((uintptr_t)hwnd)))
++            {
++                wl_surface_attach(view->wl_surface, ((struct frame_buffer *)buffer)->wl_buffer, 0, 0);
++                wl_surface_damage_buffer(view->wl_surface, 0, 0, INT32_MAX, INT32_MAX);
++                commit = TRUE;
++            }
++        }
++        if (commit) wl_surface_commit(view->wl_surface);
++        order[ordered++] = (uintptr_t)view;
++    }
++
++    while ((n = winewayland_frames_end((uintptr_t)toplevel, removed, ARRAY_SIZE(removed))))
++    {
++        destroy_removed_views(removed, n);
++        parent_changed = TRUE;
++        if (n < ARRAY_SIZE(removed)) break;
++    }
++
++    /* above the parent, below its other subsurfaces (popups). frames.rs only plans views
++     * attached to this parent, each above the parent or a view placed before it, never
++     * above itself (a protocol error, smithay 0.7 panics on it). */
++    {
++        struct wayland_rs_restack plan[MAX_FRAMES];
++
++        n = winewayland_frames_restack((uintptr_t)toplevel, parent->id, order, ordered, attached,
++                                       plan, ARRAY_SIZE(plan));
++        for (i = 0; i < n; i++)
++        {
++            struct frame_view *view = (struct frame_view *)plan[i].view;
++            struct frame_view *below = (struct frame_view *)plan[i].below;
++
++            wl_subsurface_place_above(view->wl_subsurface, below ? below->wl_surface : parent->wl_surface);
++        }
++        if (n) parent_changed = TRUE;
++    }
++
++    send_releases();
++    destroy_dead_buffers();
++    pthread_mutex_unlock(&consumer_mutex);
++    return parent_changed;
++}
++
++/***********************************************************************
++ *           wayland_frames_wake
++ *
++ * WM_WAYLAND_FRAMES_WAKE, in the thread of the toplevel: a window below it
++ * drawn by another process has a new frame or moved.
++ */
++void wayland_frames_wake(HWND toplevel)
++{
++    struct wayland_win_data *data;
++    struct wayland_surface *surface;
++
++    if (!(data = wayland_win_data_get(toplevel))) return;
++    /* the parent state applies on its commit; without contents it comes with the first one */
++    if ((surface = data->wayland_surface) && wayland_frames_update(surface, TRUE) &&
++        surface->content_width > 0)
++        wl_surface_commit(surface->wl_surface);
++    wl_display_flush(process_wayland.wl_display);
++    wayland_win_data_release(data);
++}
++
++/* the toplevel's win_data is being destroyed, win_data mutex held */
++void wayland_frames_remove_toplevel(HWND toplevel)
++{
++    uintptr_t removed[16];
++    size_t n;
++
++    pthread_mutex_lock(&consumer_mutex);
++    while ((n = winewayland_frames_remove_toplevel((uintptr_t)toplevel, removed, ARRAY_SIZE(removed))))
++    {
++        destroy_removed_views(removed, n);
++        if (n < ARRAY_SIZE(removed)) break;
++    }
++    send_releases();
++    destroy_dead_buffers();
++    pthread_mutex_unlock(&consumer_mutex);
++}
+diff --git a/include/Makefile.in b/include/Makefile.in
+index edda06b..1e21cbc 100644
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -1126,6 +1126,7 @@ SOURCES = \
+ 	wine/exception.h \
+ 	wine/fil_data.idl \
+ 	wine/gdi_driver.h \
++	wine/hwnd_dmabuf.h \
+ 	wine/glu.h \
+ 	wine/hid.h \
+ 	wine/http.h \
+diff --git a/include/wine/gdi_driver.h b/include/wine/gdi_driver.h
+index 1b431fe..43d086b 100644
+--- a/include/wine/gdi_driver.h
++++ b/include/wine/gdi_driver.h
+@@ -335,6 +335,11 @@ W32KAPI struct window_surface *window_surface_create( const struct window_surfac
+ W32KAPI void window_surface_add_ref( struct window_surface *surface );
+ W32KAPI void window_surface_release( struct window_surface *surface );
+ W32KAPI void window_surface_set_shape( struct window_surface *surface, HRGN shape_region );
++/* called for DCs of windows whose toplevel belongs to another process; dc_rect in screen coords */
++typedef struct window_surface *(*foreign_window_surface_provider)( HWND hwnd, HWND toplevel, const RECT *dc_rect );
++W32KAPI void window_surface_set_foreign_provider( foreign_window_surface_provider provider );
++/* add or remove a surface from the provider to the ones flushed when idle */
++W32KAPI void window_surface_register_foreign( struct window_surface *old, struct window_surface *new );
+ 
+ /* display manager interface, used to initialize display device registry data */
+ 
+diff --git a/include/wine/hwnd_dmabuf.h b/include/wine/hwnd_dmabuf.h
+new file mode 100644
+index 0000000..c586507
+--- /dev/null
++++ b/include/wine/hwnd_dmabuf.h
+@@ -0,0 +1,121 @@
++/*
++ * Cross-process HWND frames
++ *
++ * A process drawing into a window whose toplevel belongs to another process
++ * sends its frames over a socket pair kept by the server (see protocol.def);
++ * the toplevel's process shows them. After the hwnd_dmabuf bridge of
++ * wine-wineland by Erhan Bilgili.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __WINE_HWND_DMABUF_H
++#define __WINE_HWND_DMABUF_H
++
++#include <wine/server.h>
++
++#define HWND_DMABUF_MOD_LINEAR                 0
++#define HWND_DMABUF_ALPHA_MODE_IGNORE          3
++#define HWND_DMABUF_SYNC_NONE                  0
++
++/* DRM fourcc values in hwnd_dmabuf_frame_desc_t.fourcc */
++#define HWND_DMABUF_SHM_FORMAT_XRGB8888        0x34325258 /* 'XR24' */
++#define HWND_DMABUF_SHM_FORMAT_ARGB8888        0x34325241 /* 'AR24' */
++
++/* sent back from the consumer to the producer over the channel */
++typedef struct
++{
++    unsigned __int64 producer_unique_id;
++    unsigned __int64 release_token;
++    unsigned int     flags;            /* HWND_DMABUF_RELEASE_* */
++    unsigned int     image_id;
++    unsigned int     ring_generation;
++    unsigned int     reserved;
++    unsigned int     frame_seq;
++    unsigned int     presentation_flags;
++    unsigned __int64 presented_ns;
++    unsigned __int64 refresh_ns;
++    unsigned __int64 refresh_count;
++} hwnd_dmabuf_release_t;
++
++static inline enum hwnd_dmabuf_status wine_hwnd_dmabuf_list( HWND host_hwnd, hwnd_dmabuf_frame_info_t *frames,
++                                                             unsigned int max_frames, unsigned int *total_count,
++                                                             unsigned int *copied_count )
++{
++    enum hwnd_dmabuf_status status = HWND_DMABUF_INVALID_ARGS;
++
++    *total_count = *copied_count = 0;
++    SERVER_START_REQ( hwnd_list_dmabuf_frames )
++    {
++        req->host_hwnd = wine_server_user_handle( host_hwnd );
++        wine_server_set_reply( req, frames, max_frames * sizeof(*frames) );
++        if (!wine_server_call( req ))
++        {
++            status = reply->status;
++            *total_count = reply->count;
++            *copied_count = wine_server_reply_size( reply ) / sizeof(*frames);
++        }
++    }
++    SERVER_END_REQ;
++    return status;
++}
++
++static inline enum hwnd_dmabuf_status wine_hwnd_dmabuf_get_channel( HWND hwnd, HANDLE *handle )
++{
++    enum hwnd_dmabuf_status status = HWND_DMABUF_INVALID_ARGS;
++
++    *handle = 0;
++    SERVER_START_REQ( hwnd_dmabuf_get_channel )
++    {
++        req->hwnd = wine_server_user_handle( hwnd );
++        req->flags = 0;
++        if (!wine_server_call( req ) && (status = reply->status) == HWND_DMABUF_OK)
++            *handle = wine_server_ptr_handle( reply->channel_handle );
++    }
++    SERVER_END_REQ;
++    return status;
++}
++
++static inline enum hwnd_dmabuf_status wine_hwnd_dmabuf_claim_channel( HWND hwnd, HANDLE *handle )
++{
++    enum hwnd_dmabuf_status status = HWND_DMABUF_INVALID_ARGS;
++
++    *handle = 0;
++    SERVER_START_REQ( hwnd_dmabuf_claim_channel )
++    {
++        req->hwnd = wine_server_user_handle( hwnd );
++        req->flags = 0;
++        if (!wine_server_call( req ) && (status = reply->status) == HWND_DMABUF_OK)
++            *handle = wine_server_ptr_handle( reply->channel_handle );
++    }
++    SERVER_END_REQ;
++    return status;
++}
++
++static inline enum hwnd_dmabuf_status wine_hwnd_dmabuf_release_channel( HWND hwnd )
++{
++    enum hwnd_dmabuf_status status = HWND_DMABUF_INVALID_ARGS;
++
++    SERVER_START_REQ( hwnd_dmabuf_release_channel )
++    {
++        req->hwnd = wine_server_user_handle( hwnd );
++        req->flags = 0;
++        if (!wine_server_call( req )) status = reply->status;
++    }
++    SERVER_END_REQ;
++    return status;
++}
++
++#endif /* __WINE_HWND_DMABUF_H */
+diff --git a/include/wine/server_protocol.h b/include/wine/server_protocol.h
+index dae25d0..7deb93f 100644
+--- a/include/wine/server_protocol.h
++++ b/include/wine/server_protocol.h
+@@ -271,6 +271,79 @@ struct rectangle
+     int  bottom;
+ };
+ 
++/* Cross-process HWND frames, after the hwnd_dmabuf bridge of wine-wineland by Erhan Bilgili:
++ * a process drawing into a window of another process' toplevel sends its frames over
++ * a socket pair kept by the server, and the toplevel's process shows them. */
++#define HWND_DMABUF_DESC_VERSION_V1       1
++#define HWND_DMABUF_MAX_DIRTY_RECTS       7
++#define HWND_DMABUF_MAX_PLANES            4
++
++enum hwnd_dmabuf_status
++{
++    HWND_DMABUF_OK = 0,
++    HWND_DMABUF_INVALID_ARGS = 1,
++    HWND_DMABUF_NOT_FOUND = 2,
++    HWND_DMABUF_NO_FRAME = 3,
++    HWND_DMABUF_BUSY = 4
++};
++
++
++#define HWND_DMABUF_RELEASE_PRESENTED     0x00000001
++#define HWND_DMABUF_RELEASE_FAILED        0x00000002
++#define HWND_DMABUF_RELEASE_DROPPED       0x00000004
++#define HWND_DMABUF_RELEASE_ORPHANED      0x00000008
++
++
++#define HWND_DMABUF_FLAG_STABLE_SLOT      0x00000001
++#define HWND_DMABUF_FLAG_SHM              0x00000002
++
++
++#define HWND_DMABUF_FRAME_OPENED          0x00000001
++
++typedef struct
++{
++    unsigned int     version;
++    unsigned int     flags;
++    unsigned int     width;
++    unsigned int     height;
++    unsigned int     fourcc;
++    unsigned int     stride;
++    unsigned int     offset;
++    unsigned int     frame_seq;
++    unsigned int     ring_generation;
++    unsigned int     image_id;
++    unsigned int     sync_fd_kind;
++    unsigned int     dirty_count;
++    unsigned short   dirty_rects[HWND_DMABUF_MAX_DIRTY_RECTS][4];
++    unsigned __int64 modifier;
++    unsigned __int64 producer_unique_id;
++    unsigned __int64 sync_timeline_point;
++    unsigned __int64 release_token;
++    unsigned int     dxgi_format;
++    unsigned int     alpha_mode;
++    unsigned int     color_space;
++    unsigned int     plane_count;
++    unsigned int     plane_offsets[HWND_DMABUF_MAX_PLANES];
++    unsigned int     plane_strides[HWND_DMABUF_MAX_PLANES];
++} hwnd_dmabuf_frame_desc_t;
++
++typedef struct
++{
++    user_handle_t    hwnd;
++    user_handle_t    host_hwnd;
++    struct rectangle window;
++    struct rectangle client;
++    unsigned int     style;
++    unsigned int     ex_style;
++    unsigned int     dpi;
++    unsigned int     alpha;
++    unsigned int     frame_seq;
++    unsigned int     opened;
++    struct rectangle visible;
++    unsigned int     visible_rects;
++    unsigned int     reserved;
++} hwnd_dmabuf_frame_info_t;
++
+ 
+ struct async_data
+ {
+@@ -6331,6 +6404,69 @@ struct dcomp_get_shared_visual_info_reply
+ };
+ 
+ 
++
++struct hwnd_list_dmabuf_frames_request
++{
++    struct request_header __header;
++    user_handle_t  host_hwnd;
++};
++struct hwnd_list_dmabuf_frames_reply
++{
++    struct reply_header __header;
++    unsigned int   status;
++    unsigned int   count;
++    /* VARARG(frames,bytes); */
++};
++
++
++
++struct hwnd_dmabuf_get_channel_request
++{
++    struct request_header __header;
++    user_handle_t  hwnd;
++    unsigned int   flags;
++    char __pad_20[4];
++};
++struct hwnd_dmabuf_get_channel_reply
++{
++    struct reply_header __header;
++    unsigned int   status;
++    obj_handle_t   channel_handle;
++};
++
++
++
++struct hwnd_dmabuf_claim_channel_request
++{
++    struct request_header __header;
++    user_handle_t  hwnd;
++    unsigned int   flags;
++    char __pad_20[4];
++};
++struct hwnd_dmabuf_claim_channel_reply
++{
++    struct reply_header __header;
++    unsigned int   status;
++    obj_handle_t   channel_handle;
++};
++
++
++
++struct hwnd_dmabuf_release_channel_request
++{
++    struct request_header __header;
++    user_handle_t  hwnd;
++    unsigned int   flags;
++    char __pad_20[4];
++};
++struct hwnd_dmabuf_release_channel_reply
++{
++    struct reply_header __header;
++    unsigned int   status;
++    char __pad_12[4];
++};
++
++
+ enum request
+ {
+     REQ_new_process,
+@@ -6647,6 +6783,10 @@ enum request
+     REQ_dcomp_create_shared_visual,
+     REQ_dcomp_set_shared_visual_info,
+     REQ_dcomp_get_shared_visual_info,
++    REQ_hwnd_list_dmabuf_frames,
++    REQ_hwnd_dmabuf_get_channel,
++    REQ_hwnd_dmabuf_claim_channel,
++    REQ_hwnd_dmabuf_release_channel,
+     REQ_NB_REQUESTS
+ };
+ 
+@@ -6968,6 +7108,10 @@ union generic_request
+     struct dcomp_create_shared_visual_request dcomp_create_shared_visual_request;
+     struct dcomp_set_shared_visual_info_request dcomp_set_shared_visual_info_request;
+     struct dcomp_get_shared_visual_info_request dcomp_get_shared_visual_info_request;
++    struct hwnd_list_dmabuf_frames_request hwnd_list_dmabuf_frames_request;
++    struct hwnd_dmabuf_get_channel_request hwnd_dmabuf_get_channel_request;
++    struct hwnd_dmabuf_claim_channel_request hwnd_dmabuf_claim_channel_request;
++    struct hwnd_dmabuf_release_channel_request hwnd_dmabuf_release_channel_request;
+ };
+ union generic_reply
+ {
+@@ -7287,8 +7431,12 @@ union generic_reply
+     struct dcomp_create_shared_visual_reply dcomp_create_shared_visual_reply;
+     struct dcomp_set_shared_visual_info_reply dcomp_set_shared_visual_info_reply;
+     struct dcomp_get_shared_visual_info_reply dcomp_get_shared_visual_info_reply;
++    struct hwnd_list_dmabuf_frames_reply hwnd_list_dmabuf_frames_reply;
++    struct hwnd_dmabuf_get_channel_reply hwnd_dmabuf_get_channel_reply;
++    struct hwnd_dmabuf_claim_channel_reply hwnd_dmabuf_claim_channel_reply;
++    struct hwnd_dmabuf_release_channel_reply hwnd_dmabuf_release_channel_reply;
+ };
+ 
+-#define SERVER_PROTOCOL_VERSION 972
++#define SERVER_PROTOCOL_VERSION 973
+ 
+ #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
+diff --git a/server/protocol.def b/server/protocol.def
+index 0c240c8..e084d07 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -287,6 +287,79 @@ struct rectangle
+     int  bottom;
+ };
+ 
++/* Cross-process HWND frames, after the hwnd_dmabuf bridge of wine-wineland by Erhan Bilgili:
++ * a process drawing into a window of another process' toplevel sends its frames over
++ * a socket pair kept by the server, and the toplevel's process shows them. */
++#define HWND_DMABUF_DESC_VERSION_V1       1
++#define HWND_DMABUF_MAX_DIRTY_RECTS       7
++#define HWND_DMABUF_MAX_PLANES            4
++
++enum hwnd_dmabuf_status
++{
++    HWND_DMABUF_OK = 0,
++    HWND_DMABUF_INVALID_ARGS = 1,
++    HWND_DMABUF_NOT_FOUND = 2,
++    HWND_DMABUF_NO_FRAME = 3,
++    HWND_DMABUF_BUSY = 4
++};
++
++/* hwnd_dmabuf_release_t.flags */
++#define HWND_DMABUF_RELEASE_PRESENTED     0x00000001
++#define HWND_DMABUF_RELEASE_FAILED        0x00000002
++#define HWND_DMABUF_RELEASE_DROPPED       0x00000004
++#define HWND_DMABUF_RELEASE_ORPHANED      0x00000008
++
++/* hwnd_dmabuf_frame_desc_t.flags */
++#define HWND_DMABUF_FLAG_STABLE_SLOT      0x00000001 /* image_id names a buffer valid until released */
++#define HWND_DMABUF_FLAG_SHM              0x00000002 /* the fd is wl_shm-compatible shared memory */
++
++/* hwnd_dmabuf_frame_info_t.opened */
++#define HWND_DMABUF_FRAME_OPENED          0x00000001
++
++typedef struct
++{
++    unsigned int     version;
++    unsigned int     flags;
++    unsigned int     width;
++    unsigned int     height;
++    unsigned int     fourcc;
++    unsigned int     stride;
++    unsigned int     offset;
++    unsigned int     frame_seq;
++    unsigned int     ring_generation;
++    unsigned int     image_id;
++    unsigned int     sync_fd_kind;
++    unsigned int     dirty_count;
++    unsigned short   dirty_rects[HWND_DMABUF_MAX_DIRTY_RECTS][4];
++    unsigned __int64 modifier;
++    unsigned __int64 producer_unique_id;
++    unsigned __int64 sync_timeline_point;
++    unsigned __int64 release_token;
++    unsigned int     dxgi_format;
++    unsigned int     alpha_mode;
++    unsigned int     color_space;
++    unsigned int     plane_count;
++    unsigned int     plane_offsets[HWND_DMABUF_MAX_PLANES];
++    unsigned int     plane_strides[HWND_DMABUF_MAX_PLANES];
++} hwnd_dmabuf_frame_desc_t;
++
++typedef struct
++{
++    user_handle_t    hwnd;
++    user_handle_t    host_hwnd;
++    struct rectangle window;           /* relative to the host's client area */
++    struct rectangle client;           /* relative to the host's client area */
++    unsigned int     style;
++    unsigned int     ex_style;
++    unsigned int     dpi;
++    unsigned int     alpha;
++    unsigned int     frame_seq;
++    unsigned int     opened;
++    struct rectangle visible;          /* bounds of the visible client part, relative to the host's client area */
++    unsigned int     visible_rects;    /* rectangles in the visible region, 0 if nothing is visible */
++    unsigned int     reserved;
++} hwnd_dmabuf_frame_info_t;
++
+ /* structure for parameters of async I/O calls */
+ struct async_data
+ {
+@@ -4391,3 +4464,42 @@ enum inproc_sync_type
+ @REPLY
+     client_ptr_t  target_root;                /* root IDCompositionVisual pointer for the target created from this shared visual */
+ @END
++
++
++/* Enumerate the windows below a toplevel that other processes draw into, top to bottom */
++@REQ(hwnd_list_dmabuf_frames)
++    user_handle_t  host_hwnd;           /* toplevel window */
++@REPLY
++    unsigned int   status;              /* enum hwnd_dmabuf_status */
++    unsigned int   count;               /* total frame count, may exceed the reply size */
++    VARARG(frames,bytes);               /* hwnd_dmabuf_frame_info_t[] */
++@END
++
++
++/* Producer: get the producer end of a window's frame socket */
++@REQ(hwnd_dmabuf_get_channel)
++    user_handle_t  hwnd;                /* window drawn into */
++    unsigned int   flags;               /* reserved */
++@REPLY
++    unsigned int   status;              /* enum hwnd_dmabuf_status */
++    obj_handle_t   channel_handle;      /* producer end of the socket pair */
++@END
++
++
++/* Consumer: get the consumer end of a window's frame socket, from the toplevel's process */
++@REQ(hwnd_dmabuf_claim_channel)
++    user_handle_t  hwnd;                /* window drawn into */
++    unsigned int   flags;               /* reserved */
++@REPLY
++    unsigned int   status;              /* enum hwnd_dmabuf_status */
++    obj_handle_t   channel_handle;      /* consumer end of the socket pair */
++@END
++
++
++/* Producer: drop one producer reference of a window's frame socket */
++@REQ(hwnd_dmabuf_release_channel)
++    user_handle_t  hwnd;                /* window drawn into */
++    unsigned int   flags;               /* reserved */
++@REPLY
++    unsigned int   status;              /* enum hwnd_dmabuf_status */
++@END
+diff --git a/server/request_handlers.h b/server/request_handlers.h
+index ff30a78..afe660f 100644
+--- a/server/request_handlers.h
++++ b/server/request_handlers.h
+@@ -321,6 +321,10 @@ DECL_HANDLER(alpc_create_port);
+ DECL_HANDLER(dcomp_create_shared_visual);
+ DECL_HANDLER(dcomp_set_shared_visual_info);
+ DECL_HANDLER(dcomp_get_shared_visual_info);
++DECL_HANDLER(hwnd_list_dmabuf_frames);
++DECL_HANDLER(hwnd_dmabuf_get_channel);
++DECL_HANDLER(hwnd_dmabuf_claim_channel);
++DECL_HANDLER(hwnd_dmabuf_release_channel);
+ 
+ typedef void (*req_handler)( const void *req, void *reply );
+ static const req_handler req_handlers[REQ_NB_REQUESTS] =
+@@ -639,6 +643,10 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
+     (req_handler)req_dcomp_create_shared_visual,
+     (req_handler)req_dcomp_set_shared_visual_info,
+     (req_handler)req_dcomp_get_shared_visual_info,
++    (req_handler)req_hwnd_list_dmabuf_frames,
++    (req_handler)req_hwnd_dmabuf_get_channel,
++    (req_handler)req_hwnd_dmabuf_claim_channel,
++    (req_handler)req_hwnd_dmabuf_release_channel,
+ };
+ 
+ C_ASSERT( sizeof(abstime_t) == 8 );
+@@ -2429,3 +2437,25 @@ C_ASSERT( offsetof(struct dcomp_get_shared_visual_info_request, handle) == 12 );
+ C_ASSERT( sizeof(struct dcomp_get_shared_visual_info_request) == 16 );
+ C_ASSERT( offsetof(struct dcomp_get_shared_visual_info_reply, target_root) == 8 );
+ C_ASSERT( sizeof(struct dcomp_get_shared_visual_info_reply) == 16 );
++C_ASSERT( offsetof(struct hwnd_list_dmabuf_frames_request, host_hwnd) == 12 );
++C_ASSERT( sizeof(struct hwnd_list_dmabuf_frames_request) == 16 );
++C_ASSERT( offsetof(struct hwnd_list_dmabuf_frames_reply, status) == 8 );
++C_ASSERT( offsetof(struct hwnd_list_dmabuf_frames_reply, count) == 12 );
++C_ASSERT( sizeof(struct hwnd_list_dmabuf_frames_reply) == 16 );
++C_ASSERT( offsetof(struct hwnd_dmabuf_get_channel_request, hwnd) == 12 );
++C_ASSERT( offsetof(struct hwnd_dmabuf_get_channel_request, flags) == 16 );
++C_ASSERT( sizeof(struct hwnd_dmabuf_get_channel_request) == 24 );
++C_ASSERT( offsetof(struct hwnd_dmabuf_get_channel_reply, status) == 8 );
++C_ASSERT( offsetof(struct hwnd_dmabuf_get_channel_reply, channel_handle) == 12 );
++C_ASSERT( sizeof(struct hwnd_dmabuf_get_channel_reply) == 16 );
++C_ASSERT( offsetof(struct hwnd_dmabuf_claim_channel_request, hwnd) == 12 );
++C_ASSERT( offsetof(struct hwnd_dmabuf_claim_channel_request, flags) == 16 );
++C_ASSERT( sizeof(struct hwnd_dmabuf_claim_channel_request) == 24 );
++C_ASSERT( offsetof(struct hwnd_dmabuf_claim_channel_reply, status) == 8 );
++C_ASSERT( offsetof(struct hwnd_dmabuf_claim_channel_reply, channel_handle) == 12 );
++C_ASSERT( sizeof(struct hwnd_dmabuf_claim_channel_reply) == 16 );
++C_ASSERT( offsetof(struct hwnd_dmabuf_release_channel_request, hwnd) == 12 );
++C_ASSERT( offsetof(struct hwnd_dmabuf_release_channel_request, flags) == 16 );
++C_ASSERT( sizeof(struct hwnd_dmabuf_release_channel_request) == 24 );
++C_ASSERT( offsetof(struct hwnd_dmabuf_release_channel_reply, status) == 8 );
++C_ASSERT( sizeof(struct hwnd_dmabuf_release_channel_reply) == 16 );
+diff --git a/server/request_trace.h b/server/request_trace.h
+index a2b2b91..1f80bc4 100644
+--- a/server/request_trace.h
++++ b/server/request_trace.h
+@@ -3588,6 +3588,53 @@ static void dump_dcomp_get_shared_visual_info_reply( const struct dcomp_get_shar
+     dump_uint64( " target_root=", &req->target_root );
+ }
+ 
++static void dump_hwnd_list_dmabuf_frames_request( const struct hwnd_list_dmabuf_frames_request *req )
++{
++    fprintf( stderr, " host_hwnd=%08x", req->host_hwnd );
++}
++
++static void dump_hwnd_list_dmabuf_frames_reply( const struct hwnd_list_dmabuf_frames_reply *req )
++{
++    fprintf( stderr, " status=%08x", req->status );
++    fprintf( stderr, ", count=%08x", req->count );
++    dump_varargs_bytes( ", frames=", cur_size );
++}
++
++static void dump_hwnd_dmabuf_get_channel_request( const struct hwnd_dmabuf_get_channel_request *req )
++{
++    fprintf( stderr, " hwnd=%08x", req->hwnd );
++    fprintf( stderr, ", flags=%08x", req->flags );
++}
++
++static void dump_hwnd_dmabuf_get_channel_reply( const struct hwnd_dmabuf_get_channel_reply *req )
++{
++    fprintf( stderr, " status=%08x", req->status );
++    fprintf( stderr, ", channel_handle=%04x", req->channel_handle );
++}
++
++static void dump_hwnd_dmabuf_claim_channel_request( const struct hwnd_dmabuf_claim_channel_request *req )
++{
++    fprintf( stderr, " hwnd=%08x", req->hwnd );
++    fprintf( stderr, ", flags=%08x", req->flags );
++}
++
++static void dump_hwnd_dmabuf_claim_channel_reply( const struct hwnd_dmabuf_claim_channel_reply *req )
++{
++    fprintf( stderr, " status=%08x", req->status );
++    fprintf( stderr, ", channel_handle=%04x", req->channel_handle );
++}
++
++static void dump_hwnd_dmabuf_release_channel_request( const struct hwnd_dmabuf_release_channel_request *req )
++{
++    fprintf( stderr, " hwnd=%08x", req->hwnd );
++    fprintf( stderr, ", flags=%08x", req->flags );
++}
++
++static void dump_hwnd_dmabuf_release_channel_reply( const struct hwnd_dmabuf_release_channel_reply *req )
++{
++    fprintf( stderr, " status=%08x", req->status );
++}
++
+ typedef void (*dump_func)( const void *req );
+ 
+ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
+@@ -3906,6 +3953,10 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
+     (dump_func)dump_dcomp_create_shared_visual_request,
+     (dump_func)dump_dcomp_set_shared_visual_info_request,
+     (dump_func)dump_dcomp_get_shared_visual_info_request,
++    (dump_func)dump_hwnd_list_dmabuf_frames_request,
++    (dump_func)dump_hwnd_dmabuf_get_channel_request,
++    (dump_func)dump_hwnd_dmabuf_claim_channel_request,
++    (dump_func)dump_hwnd_dmabuf_release_channel_request,
+ };
+ 
+ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
+@@ -4224,6 +4275,10 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
+     (dump_func)dump_dcomp_create_shared_visual_reply,
+     NULL,
+     (dump_func)dump_dcomp_get_shared_visual_info_reply,
++    (dump_func)dump_hwnd_list_dmabuf_frames_reply,
++    (dump_func)dump_hwnd_dmabuf_get_channel_reply,
++    (dump_func)dump_hwnd_dmabuf_claim_channel_reply,
++    (dump_func)dump_hwnd_dmabuf_release_channel_reply,
+ };
+ 
+ static const char * const req_names[REQ_NB_REQUESTS] =
+@@ -4542,6 +4597,10 @@ static const char * const req_names[REQ_NB_REQUESTS] =
+     "dcomp_create_shared_visual",
+     "dcomp_set_shared_visual_info",
+     "dcomp_get_shared_visual_info",
++    "hwnd_list_dmabuf_frames",
++    "hwnd_dmabuf_get_channel",
++    "hwnd_dmabuf_claim_channel",
++    "hwnd_dmabuf_release_channel",
+ };
+ 
+ static const struct
+diff --git a/server/window.c b/server/window.c
+index 3cd82b0..06eb22e 100644
+--- a/server/window.c
++++ b/server/window.c
+@@ -22,6 +22,8 @@
+ 
+ #include <assert.h>
+ #include <stdarg.h>
++#include <unistd.h>
++#include <sys/socket.h>
+ 
+ #include "ntstatus.h"
+ #include "windef.h"
+@@ -30,6 +32,7 @@
+ 
+ #include "object.h"
+ #include "file.h"
++#include "handle.h"
+ #include "request.h"
+ #include "thread.h"
+ #include "process.h"
+@@ -90,12 +93,16 @@ struct window
+     int              prop_alloc;      /* number of allocated window properties */
+     struct property *properties;      /* window properties array */
+     window_shm_t    *shared;          /* window in session shared memory */
++    struct object   *frame_producer;  /* producer end of the cross-process frame socket */
++    struct object   *frame_consumer;  /* consumer end of the cross-process frame socket */
++    unsigned int     frame_producers; /* producer references of the frame socket */
+ };
+ 
+ C_ASSERT( sizeof(window_shm_t) == offsetof(window_shm_t, extra[0]) );
+ 
+ static void window_dump( struct object *obj, int verbose );
+ static void window_destroy( struct object *obj );
++static void release_frame_channel( struct window *win );
+ 
+ static const struct object_ops window_ops =
+ {
+@@ -154,6 +161,7 @@ static void window_destroy( struct object *obj )
+ 
+     if (win->win_region) free_region( win->win_region );
+     if (win->update_region) free_region( win->update_region );
++    release_frame_channel( win );
+     if (win->class) release_class( win->class );
+     free( win->text );
+ 
+@@ -680,6 +688,9 @@ static struct window *create_window( struct window *parent, struct window *owner
+     win->prop_alloc     = 0;
+     win->properties     = NULL;
+     win->shared         = NULL;
++    win->frame_producer = NULL;
++    win->frame_consumer = NULL;
++    win->frame_producers = 0;
+     win->window_rect = win->visible_rect = win->surface_rect = win->client_rect = empty_rect;
+     list_init( &win->children );
+     list_init( &win->unlinked );
+@@ -2181,6 +2192,7 @@ void free_window_handle( struct window *win )
+     if (win == win->desktop->taskman_window) win->desktop->taskman_window = NULL;
+     free_hotkeys( win->desktop, win->handle );
+     cleanup_clipboard_window( win->desktop, win->handle );
++    release_frame_channel( win );
+     destroy_properties( win );
+     if (is_desktop_window(win))
+     {
+@@ -3327,3 +3339,208 @@ DECL_HANDLER(set_window_layered_info)
+     }
+     else set_win32_error( ERROR_INVALID_WINDOW_HANDLE );
+ }
++
++
++/***********************************************************************
++ * Cross-process frames
++ *
++ * Wayland buffers are local to a process, so a process drawing into a window
++ * whose toplevel belongs to another process sends its frames over a socket
++ * pair kept here, and the toplevel's process shows them. After the hwnd_dmabuf
++ * bridge of wine-wineland by Erhan Bilgili.
++ */
++
++static void release_frame_channel( struct window *win )
++{
++    if (win->frame_producer) release_object( win->frame_producer );
++    if (win->frame_consumer) release_object( win->frame_consumer );
++    win->frame_producer = NULL;
++    win->frame_consumer = NULL;
++    win->frame_producers = 0;
++}
++
++/* wrap a unix socket into an object whose handle can be turned back into an fd */
++static struct object *wrap_frame_socket( int unix_fd )
++{
++    struct file *file;
++    struct fd *fd;
++
++    if (!(fd = create_anonymous_fd( NULL, unix_fd, NULL, 0 ))) return NULL;
++    file = create_file_for_fd_obj( fd, GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE,
++                                   FILE_SHARE_READ | FILE_SHARE_WRITE );
++    release_object( fd );
++    return (struct object *)file;
++}
++
++static int create_frame_channel( struct window *win )
++{
++    int fds[2];
++
++    if (win->frame_producer) return 1;
++    if (socketpair( PF_UNIX, SOCK_SEQPACKET, 0, fds ) == -1)
++    {
++        file_set_error();
++        return 0;
++    }
++    win->frame_producer = wrap_frame_socket( fds[0] );
++    win->frame_consumer = wrap_frame_socket( fds[1] );
++    if (win->frame_producer && win->frame_consumer) return 1;
++    release_frame_channel( win );
++    return 0;
++}
++
++/* the flags of the visible region of a client DC, as win32u computes them */
++static unsigned int frame_visible_region_flags( struct window *win )
++{
++    struct window *parent = win->parent;
++    unsigned int flags = 0;
++
++    if (win->style & WS_CLIPSIBLINGS) flags |= DCX_CLIPSIBLINGS;
++    if (win->class && (get_class_style( win->class ) & CS_PARENTDC)) flags |= DCX_PARENTCLIP;
++    if ((win->style & WS_CLIPCHILDREN) && !(win->style & WS_MINIMIZE)) flags |= DCX_CLIPCHILDREN;
++    if (!parent || is_desktop_window( parent )) flags = (flags & ~DCX_PARENTCLIP) | DCX_CLIPSIBLINGS;
++    if (flags & (DCX_CLIPSIBLINGS | DCX_CLIPCHILDREN)) flags &= ~DCX_PARENTCLIP;
++    if ((flags & DCX_PARENTCLIP) && (win->style & WS_VISIBLE) && (parent->style & WS_VISIBLE))
++    {
++        flags &= ~DCX_CLIPCHILDREN;
++        if (parent->style & WS_CLIPSIBLINGS) flags |= DCX_CLIPSIBLINGS;
++    }
++    if (flags & DCX_PARENTCLIP) flags &= ~DCX_CLIPSIBLINGS;
++    return flags;
++}
++
++static void get_frame_info( struct window *host, struct window *win, hwnd_dmabuf_frame_info_t *info )
++{
++    int host_x = 0, host_y = 0;
++    struct rectangle *rects;
++    struct region *region;
++    data_size_t size;
++
++    memset( info, 0, sizeof(*info) );
++    client_to_screen( host, &host_x, &host_y );
++    info->hwnd = win->handle;
++    info->host_hwnd = host->handle;
++    info->window = win->window_rect;
++    info->client = win->client_rect;
++    client_to_screen_rect( win->parent, &info->window );
++    client_to_screen_rect( win->parent, &info->client );
++    offset_rect( &info->window, -host_x, -host_y );
++    offset_rect( &info->client, -host_x, -host_y );
++    info->style = win->style;
++    info->ex_style = win->ex_style;
++    info->dpi = get_window_dpi( win ).num;
++    info->alpha = 255;
++    if ((win->ex_style & WS_EX_LAYERED) && win->is_layered && (win->layered_flags & LWA_ALPHA))
++        info->alpha = win->alpha & 0xff;
++    if (win->frame_producers) info->opened |= HWND_DMABUF_FRAME_OPENED;
++
++    /* relative to the window rect, see get_visible_region */
++    if (!(region = get_visible_region( win, frame_visible_region_flags( win ) ))) return;
++    if (!is_region_empty( region ) && (rects = get_region_data( region, ~0u, &size )))
++    {
++        info->visible_rects = size / sizeof(*rects);
++        free( rects );
++        get_region_extents( region, &info->visible );
++        offset_rect( &info->visible, info->window.left, info->window.top );
++    }
++    free_region( region );
++}
++
++/* the windows below host drawn by other processes, top to bottom */
++static unsigned int collect_frames( struct window *host, struct window *parent,
++                                    hwnd_dmabuf_frame_info_t *frames, unsigned int max, unsigned int count )
++{
++    struct window *win;
++
++    LIST_FOR_EACH_ENTRY( win, &parent->children, struct window, entry )
++    {
++        if (!(win->style & WS_VISIBLE)) continue;
++        /* children are above their parent */
++        count = collect_frames( host, win, frames, max, count );
++        if (win->frame_producers)
++        {
++            if (count < max) get_frame_info( host, win, &frames[count] );
++            count++;
++        }
++    }
++    return count;
++}
++
++/* only the process of a window's toplevel may read its frames */
++static struct window *get_frame_host( struct window *win )
++{
++    while (win->parent && !is_desktop_window( win->parent )) win = win->parent;
++    if (!win->thread || win->thread->process != current->process) return NULL;
++    return win;
++}
++
++DECL_HANDLER(hwnd_list_dmabuf_frames)
++{
++    struct window *host = get_window( req->host_hwnd );
++    hwnd_dmabuf_frame_info_t *frames = NULL;
++    unsigned int max = get_reply_max_size() / sizeof(*frames);
++
++    reply->status = HWND_DMABUF_INVALID_ARGS;
++    reply->count = 0;
++    if (!host || get_frame_host( host ) != host) return;
++    reply->status = HWND_DMABUF_OK;
++    if (!is_visible( host )) return;
++
++    /* fill our own array: a second set_reply_data_size() would allocate a new, unfilled one */
++    if (max && !(frames = mem_alloc( max * sizeof(*frames) ))) return;
++    reply->count = collect_frames( host, host, frames, max, 0 );
++    if (frames && reply->count) set_reply_data_ptr( frames, min( max, reply->count ) * sizeof(*frames) );
++    else free( frames );
++}
++
++DECL_HANDLER(hwnd_dmabuf_get_channel)
++{
++    struct window *win = get_window( req->hwnd );
++
++    reply->status = HWND_DMABUF_INVALID_ARGS;
++    reply->channel_handle = 0;
++    if (!win || is_desktop_window( win )) return;
++
++    if (!create_frame_channel( win ))
++    {
++        reply->status = HWND_DMABUF_NOT_FOUND;
++        return;
++    }
++    if (!(reply->channel_handle = alloc_handle_no_access_check( current->process, win->frame_producer,
++                                                                GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE, 0 )))
++    {
++        if (!win->frame_producers) release_frame_channel( win );
++        return;
++    }
++    win->frame_producers++;
++    reply->status = HWND_DMABUF_OK;
++}
++
++DECL_HANDLER(hwnd_dmabuf_claim_channel)
++{
++    struct window *win = get_window( req->hwnd );
++
++    reply->status = HWND_DMABUF_INVALID_ARGS;
++    reply->channel_handle = 0;
++    if (!win || !get_frame_host( win )) return;
++
++    if (!win->frame_producers || !win->frame_consumer)
++    {
++        reply->status = HWND_DMABUF_NO_FRAME;
++        return;
++    }
++    if (!(reply->channel_handle = alloc_handle_no_access_check( current->process, win->frame_consumer,
++                                                                GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE, 0 )))
++        return;
++    reply->status = HWND_DMABUF_OK;
++}
++
++DECL_HANDLER(hwnd_dmabuf_release_channel)
++{
++    struct window *win = get_window( req->hwnd );
++
++    reply->status = HWND_DMABUF_INVALID_ARGS;
++    if (!win) return;
++    if (win->frame_producers && !--win->frame_producers) release_frame_channel( win );
++    reply->status = HWND_DMABUF_OK;
++}

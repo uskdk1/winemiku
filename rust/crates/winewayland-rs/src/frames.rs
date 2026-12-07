@@ -1,0 +1,1368 @@
+//! 다른 프로세스의 최상위 창 아래에 있는 창의 그림을 전달하는 규칙.
+//!
+//! X11 은 남의 창에 바로 그릴 수 있지만 Wayland 버퍼는 프로세스 안에만 있다. 그리는 쪽(생산자)은
+//! 창마다 공유 메모리 슬롯 3개를 돌려 쓰며 프레임 설명자를 wineserver 가 이어 준 소켓으로 보내고,
+//! 최상위 창의 프로세스(수신자)는 그 슬롯을 `wl_shm` 버퍼로 하위 표면에 얹은 뒤 컴포지터가 놓아 주면
+//! 슬롯을 돌려준다. 구조는 GE-Proton 이 쓰는 wine-wineland(Erhan Bilgili)의 hwnd_dmabuf 다리를 따른다.
+//!
+//! 여기에는 슬롯·토큰·세대 관리, 설명자 검증, 버퍼 캐시, 배치 계산만 둔다. 소켓·section·Wayland 호출은
+//! C(`hwnd_frames.c`)가 한다.
+
+use crate::geom::RawRect;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use wine_ffi::ffi_guard;
+
+/// 생산자가 돌려 쓰는 슬롯 수
+pub const RING_SIZE: usize = 3;
+/// 한 변의 최대 길이
+pub const MAX_EXTENT: u32 = 8192;
+pub const DESC_VERSION_V1: u32 = 1;
+pub const MAX_DIRTY_RECTS: usize = 7;
+pub const MAX_PLANES: usize = 4;
+
+pub const FLAG_STABLE_SLOT: u32 = 0x1;
+pub const FLAG_SHM: u32 = 0x2;
+
+pub const SHM_XRGB8888: u32 = 0x3432_5258;
+pub const SHM_ARGB8888: u32 = 0x3432_5241;
+pub const ALPHA_MODE_IGNORE: u32 = 3;
+
+pub const RELEASE_PRESENTED: u32 = 0x1;
+pub const RELEASE_FAILED: u32 = 0x2;
+pub const RELEASE_DROPPED: u32 = 0x4;
+pub const RELEASE_ORPHANED: u32 = 0x8;
+
+pub const FRAME_OPENED: u32 = 0x1;
+
+/// `hwnd_dmabuf_frame_desc_t` (protocol.def)
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FrameDesc {
+    pub version: u32,
+    pub flags: u32,
+    pub width: u32,
+    pub height: u32,
+    pub fourcc: u32,
+    pub stride: u32,
+    pub offset: u32,
+    pub frame_seq: u32,
+    pub ring_generation: u32,
+    pub image_id: u32,
+    pub sync_fd_kind: u32,
+    pub dirty_count: u32,
+    pub dirty_rects: [[u16; 4]; MAX_DIRTY_RECTS],
+    pub modifier: u64,
+    pub producer_unique_id: u64,
+    pub sync_timeline_point: u64,
+    pub release_token: u64,
+    pub dxgi_format: u32,
+    pub alpha_mode: u32,
+    pub color_space: u32,
+    pub plane_count: u32,
+    pub plane_offsets: [u32; MAX_PLANES],
+    pub plane_strides: [u32; MAX_PLANES],
+}
+
+/// `hwnd_dmabuf_release_t` (wine/hwnd_dmabuf.h)
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Release {
+    pub producer_unique_id: u64,
+    pub release_token: u64,
+    pub flags: u32,
+    pub image_id: u32,
+    pub ring_generation: u32,
+    pub reserved: u32,
+    pub frame_seq: u32,
+    pub presentation_flags: u32,
+    pub presented_ns: u64,
+    pub refresh_ns: u64,
+    pub refresh_count: u64,
+}
+
+/// `hwnd_dmabuf_frame_info_t` (protocol.def). 사각형은 최상위 창 client 영역 기준.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FrameInfo {
+    pub hwnd: u32,
+    pub host_hwnd: u32,
+    pub window: RawRect,
+    pub client: RawRect,
+    pub style: u32,
+    pub ex_style: u32,
+    pub dpi: u32,
+    pub alpha: u32,
+    pub frame_seq: u32,
+    pub opened: u32,
+    pub visible: RawRect,
+    pub visible_rects: u32,
+    pub reserved: u32,
+}
+
+fn rect_is_empty(r: RawRect) -> bool {
+    r.left >= r.right || r.top >= r.bottom
+}
+
+fn intersect(a: RawRect, b: RawRect) -> RawRect {
+    RawRect {
+        left: a.left.max(b.left),
+        top: a.top.max(b.top),
+        right: a.right.min(b.right),
+        bottom: a.bottom.min(b.bottom),
+    }
+}
+
+fn union(a: RawRect, b: RawRect) -> RawRect {
+    if rect_is_empty(a) {
+        return b;
+    }
+    if rect_is_empty(b) {
+        return a;
+    }
+    RawRect {
+        left: a.left.min(b.left),
+        top: a.top.min(b.top),
+        right: a.right.max(b.right),
+        bottom: a.bottom.max(b.bottom),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 생산자
+// ---------------------------------------------------------------------------
+
+static NEXT_PRODUCER_ID: AtomicU64 = AtomicU64::new(0);
+
+/// 0 이 아닌 새 생산자 id. 0 은 "없음"이다.
+fn next_producer_id() -> u64 {
+    loop {
+        let id = NEXT_PRODUCER_ID.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        if id != 0 {
+            return id;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Slot {
+    /// 수신자가 들고 있음
+    busy: bool,
+    /// 들고 있는 프레임의 토큰
+    token: u64,
+    /// 한 번이라도 채웠는지. 아니면 전체를 복사한다
+    filled: bool,
+    /// 마지막으로 채운 뒤 바뀐 부분
+    damage: RawRect,
+}
+
+/// 그리는 쪽: 창 하나의 슬롯 링.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Producer {
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub size: usize,
+    unique_id: u64,
+    generation: u32,
+    frame_seq: u32,
+    next_token: u64,
+    lost: bool,
+    slots: [Slot; RING_SIZE],
+}
+
+impl Producer {
+    pub fn new(width: i32, height: i32) -> Option<Self> {
+        let (w, h) = (u32::try_from(width).ok()?, u32::try_from(height).ok()?);
+        if !(1..=MAX_EXTENT).contains(&w) || !(1..=MAX_EXTENT).contains(&h) {
+            return None;
+        }
+        let stride = w * 4;
+        Some(Self {
+            width: w,
+            height: h,
+            stride,
+            size: stride as usize * h as usize,
+            unique_id: 0,
+            generation: 0,
+            frame_seq: 0,
+            next_token: 0,
+            lost: false,
+            slots: [Slot::default(); RING_SIZE],
+        })
+    }
+
+    fn bounds(&self) -> RawRect {
+        RawRect {
+            left: 0,
+            top: 0,
+            right: self.width as i32,
+            bottom: self.height as i32,
+        }
+    }
+
+    pub fn is_lost(&self) -> bool {
+        self.lost
+    }
+
+    /// 채널이 닫혔거나 표면이 바뀌어 더 보내지 않는다.
+    pub fn set_lost(&mut self) {
+        self.lost = true;
+    }
+
+    /// 채널을 새로 열었다: 새 생산자 id·세대로 시작하고, 수신자가 들고 있던 슬롯은 잊는다.
+    pub fn channel_opened(&mut self) {
+        self.unique_id = next_producer_id();
+        self.generation = self.generation.wrapping_add(1).max(1);
+        for slot in &mut self.slots {
+            slot.busy = false;
+            slot.token = 0;
+        }
+    }
+
+    pub fn unique_id(&self) -> u64 {
+        self.unique_id
+    }
+
+    /// 그린 부분을 모든 슬롯의 손상 영역에 더한다.
+    pub fn add_damage(&mut self, dirty: RawRect) {
+        let dirty = intersect(dirty, self.bounds());
+        if rect_is_empty(dirty) {
+            return;
+        }
+        for slot in &mut self.slots {
+            slot.damage = union(slot.damage, dirty);
+        }
+    }
+
+    /// 수신자가 돌려준 슬롯. 이 생산자의 것이고 토큰이 맞을 때만 받는다.
+    pub fn release(&mut self, rel: &Release) -> bool {
+        if rel.producer_unique_id != self.unique_id || rel.ring_generation != self.generation {
+            return false;
+        }
+        let Some(slot) = self.slots.get_mut(rel.image_id as usize) else {
+            return false;
+        };
+        if !slot.busy || slot.token == 0 || slot.token != rel.release_token {
+            return false;
+        }
+        slot.busy = false;
+        slot.token = 0;
+        true
+    }
+
+    /// 쓸 슬롯과 그 슬롯에 복사할 부분. 빈 슬롯이 없으면 `None` (다음 flush 까지 손상 유지).
+    pub fn begin(&self) -> Option<(usize, RawRect)> {
+        let index = self.slots.iter().position(|s| !s.busy)?;
+        let slot = &self.slots[index];
+        let copy = if slot.filled {
+            slot.damage
+        } else {
+            self.bounds()
+        };
+        Some((index, copy))
+    }
+
+    fn next_token(&mut self) -> u64 {
+        self.next_token = self.next_token.wrapping_add(1);
+        if self.next_token == 0 {
+            self.next_token = 1;
+        }
+        self.next_token
+    }
+
+    /// 슬롯을 채웠다: 수신자에게 넘길 설명자를 만들고 슬롯을 "들고 있음"으로 둔다.
+    pub fn commit(&mut self, index: usize, dirty: RawRect) -> Option<FrameDesc> {
+        if index >= RING_SIZE || self.slots[index].busy {
+            return None;
+        }
+        let token = self.next_token();
+        self.frame_seq = self.frame_seq.wrapping_add(1);
+        let slot = &mut self.slots[index];
+        slot.busy = true;
+        slot.token = token;
+        slot.filled = true;
+        slot.damage = RawRect::default();
+
+        let mut desc = FrameDesc {
+            version: DESC_VERSION_V1,
+            flags: FLAG_SHM | FLAG_STABLE_SLOT,
+            width: self.width,
+            height: self.height,
+            fourcc: SHM_XRGB8888,
+            stride: self.stride,
+            frame_seq: self.frame_seq,
+            ring_generation: self.generation,
+            image_id: index as u32,
+            producer_unique_id: self.unique_id,
+            release_token: token,
+            alpha_mode: ALPHA_MODE_IGNORE,
+            plane_count: 1,
+            ..Default::default()
+        };
+        desc.plane_strides[0] = self.stride;
+        let dirty = intersect(dirty, self.bounds());
+        if !rect_is_empty(dirty) {
+            desc.dirty_count = 1;
+            desc.dirty_rects[0] = [
+                dirty.left.min(0xffff) as u16,
+                dirty.top.min(0xffff) as u16,
+                dirty.right.min(0xffff) as u16,
+                dirty.bottom.min(0xffff) as u16,
+            ];
+        }
+        Some(desc)
+    }
+
+    /// 보내지 못했다: 슬롯 내용은 최신이니 손상 없이 비운다.
+    pub fn publish_failed(&mut self, index: usize) {
+        if let Some(slot) = self.slots.get_mut(index) {
+            slot.busy = false;
+            slot.token = 0;
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ProducerLayout {
+    pub width: i32,
+    pub height: i32,
+    pub stride: i32,
+    pub slots: i32,
+    pub size: usize,
+}
+
+/// C 가 갖는 생산자. 그리는 스레드와 표면을 버리는 스레드가 함께 만지므로 잠근다.
+pub type ProducerHandle = Mutex<Producer>;
+
+/// `p` 를 잠그고 `f` 를 부른다.
+///
+/// # Safety
+/// `p` 는 `winewayland_frames_producer_new` 의 결과로 아직 해제되지 않았어야 한다.
+unsafe fn with_producer<R>(p: *const ProducerHandle, f: impl FnOnce(&mut Producer) -> R) -> R {
+    let mut guard = (*p).lock().unwrap_or_else(|e| e.into_inner());
+    f(&mut guard)
+}
+
+/// 반환값은 `winewayland_frames_producer_free` 로만 해제한다. 전달할 수 없는 크기면 null.
+#[no_mangle]
+pub extern "C" fn winewayland_frames_producer_new(width: i32, height: i32) -> *mut ProducerHandle {
+    ffi_guard("winewayland_frames_producer_new", std::ptr::null_mut(), || {
+        Producer::new(width, height).map_or(std::ptr::null_mut(), |p| Box::into_raw(Box::new(Mutex::new(p))))
+    })
+}
+
+/// # Safety
+/// `p` 는 `winewayland_frames_producer_new` 의 결과이거나 null.
+#[no_mangle]
+pub unsafe extern "C" fn winewayland_frames_producer_free(p: *mut ProducerHandle) {
+    ffi_guard("winewayland_frames_producer_free", (), || {
+        if !p.is_null() {
+            drop(Box::from_raw(p));
+        }
+    })
+}
+
+/// # Safety
+/// `p` 는 살아 있는 생산자.
+#[no_mangle]
+pub unsafe extern "C" fn winewayland_frames_producer_layout(p: *const ProducerHandle) -> ProducerLayout {
+    ffi_guard("winewayland_frames_producer_layout", ProducerLayout::default(), || {
+        with_producer(p, |p| ProducerLayout {
+            width: p.width as i32,
+            height: p.height as i32,
+            stride: p.stride as i32,
+            slots: RING_SIZE as i32,
+            size: p.size,
+        })
+    })
+}
+
+/// # Safety
+/// `p` 는 살아 있는 생산자.
+#[no_mangle]
+pub unsafe extern "C" fn winewayland_frames_producer_is_lost(p: *const ProducerHandle) -> i32 {
+    ffi_guard("winewayland_frames_producer_is_lost", 1, || {
+        with_producer(p, |p| i32::from(p.is_lost()))
+    })
+}
+
+/// # Safety
+/// `p` 는 살아 있는 생산자.
+#[no_mangle]
+pub unsafe extern "C" fn winewayland_frames_producer_set_lost(p: *const ProducerHandle) {
+    ffi_guard("winewayland_frames_producer_set_lost", (), || with_producer(p, |p| p.set_lost()))
+}
+
+/// # Safety
+/// `p` 는 살아 있는 생산자.
+#[no_mangle]
+pub unsafe extern "C" fn winewayland_frames_producer_channel_opened(p: *const ProducerHandle) -> u64 {
+    ffi_guard("winewayland_frames_producer_channel_opened", 0, || {
+        with_producer(p, |p| {
+            p.channel_opened();
+            p.unique_id()
+        })
+    })
+}
+
+/// # Safety
+/// `p` 는 살아 있는 생산자.
+#[no_mangle]
+pub unsafe extern "C" fn winewayland_frames_producer_add_damage(p: *const ProducerHandle, dirty: RawRect) {
+    ffi_guard("winewayland_frames_producer_add_damage", (), || {
+        with_producer(p, |p| p.add_damage(dirty))
+    })
+}
+
+/// # Safety
+/// `p` 는 살아 있는 생산자, `rel` 은 읽을 수 있는 release.
+#[no_mangle]
+pub unsafe extern "C" fn winewayland_frames_producer_release(p: *const ProducerHandle, rel: *const Release) -> i32 {
+    ffi_guard("winewayland_frames_producer_release", 0, || {
+        if rel.is_null() {
+            return 0;
+        }
+        let rel = *rel;
+        with_producer(p, |p| i32::from(p.release(&rel)))
+    })
+}
+
+/// 쓸 슬롯 번호(없으면 -1)와 복사할 부분.
+///
+/// # Safety
+/// `p` 는 살아 있는 생산자, `copy` 는 쓸 수 있는 RawRect.
+#[no_mangle]
+pub unsafe extern "C" fn winewayland_frames_producer_begin(p: *const ProducerHandle, copy: *mut RawRect) -> i32 {
+    ffi_guard("winewayland_frames_producer_begin", -1, || {
+        match with_producer(p, |p| p.begin()) {
+            Some((index, rect)) => {
+                *copy = rect;
+                index as i32
+            }
+            None => -1,
+        }
+    })
+}
+
+/// # Safety
+/// `p` 는 살아 있는 생산자, `desc` 는 쓸 수 있는 설명자.
+#[no_mangle]
+pub unsafe extern "C" fn winewayland_frames_producer_commit(
+    p: *const ProducerHandle,
+    index: i32,
+    dirty: RawRect,
+    desc: *mut FrameDesc,
+) -> i32 {
+    ffi_guard("winewayland_frames_producer_commit", 0, || {
+        let Ok(index) = usize::try_from(index) else { return 0 };
+        match with_producer(p, |p| p.commit(index, dirty)) {
+            Some(d) => {
+                *desc = d;
+                1
+            }
+            None => 0,
+        }
+    })
+}
+
+/// # Safety
+/// `p` 는 살아 있는 생산자.
+#[no_mangle]
+pub unsafe extern "C" fn winewayland_frames_producer_publish_failed(p: *const ProducerHandle, index: i32) {
+    ffi_guard("winewayland_frames_producer_publish_failed", (), || {
+        if let Ok(index) = usize::try_from(index) {
+            with_producer(p, |p| p.publish_failed(index));
+        }
+    })
+}
+
+/// 크기가 같으면 기존 표면을 쓰고, 다르면 빼서 돌려준 결과. 값은 C 객체 주소, 0 은 없음.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Lookup {
+    pub current: usize,
+    pub stale: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProducerEntry {
+    hwnd: usize,
+    width: i32,
+    height: i32,
+    surface: usize,
+}
+
+/// 그리는 쪽: 창마다 생산자 표면 하나.
+#[derive(Debug, Default)]
+pub struct ProducerRegistry {
+    entries: Vec<ProducerEntry>,
+}
+
+impl ProducerRegistry {
+    pub const fn new() -> Self {
+        Self { entries: Vec::new() }
+    }
+
+    pub fn lookup(&mut self, hwnd: usize, width: i32, height: i32) -> Lookup {
+        let Some(i) = self.entries.iter().position(|e| e.hwnd == hwnd) else {
+            return Lookup::default();
+        };
+        let e = self.entries[i];
+        if (e.width, e.height) == (width, height) {
+            return Lookup {
+                current: e.surface,
+                stale: 0,
+            };
+        }
+        self.entries.remove(i);
+        Lookup {
+            current: 0,
+            stale: e.surface,
+        }
+    }
+
+    pub fn store(&mut self, hwnd: usize, width: i32, height: i32, surface: usize) {
+        self.entries.retain(|e| e.hwnd != hwnd);
+        self.entries.push(ProducerEntry {
+            hwnd,
+            width,
+            height,
+            surface,
+        });
+    }
+
+    pub fn take(&mut self, hwnd: usize) -> usize {
+        match self.entries.iter().position(|e| e.hwnd == hwnd) {
+            Some(i) => self.entries.remove(i).surface,
+            None => 0,
+        }
+    }
+}
+
+static PRODUCERS: Mutex<ProducerRegistry> = Mutex::new(ProducerRegistry::new());
+
+fn producers() -> std::sync::MutexGuard<'static, ProducerRegistry> {
+    PRODUCERS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[no_mangle]
+pub extern "C" fn winewayland_frames_producer_lookup(hwnd: usize, width: i32, height: i32) -> Lookup {
+    ffi_guard("winewayland_frames_producer_lookup", Lookup::default(), || {
+        producers().lookup(hwnd, width, height)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn winewayland_frames_producer_store(hwnd: usize, width: i32, height: i32, surface: usize) {
+    ffi_guard("winewayland_frames_producer_store", (), || {
+        producers().store(hwnd, width, height, surface)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn winewayland_frames_producer_take(hwnd: usize) -> usize {
+    ffi_guard("winewayland_frames_producer_take", 0, || producers().take(hwnd))
+}
+
+// ---------------------------------------------------------------------------
+// 수신자
+// ---------------------------------------------------------------------------
+
+/// 받은 설명자를 믿고 써도 되는지. `fd_size` 는 함께 온 fd 의 크기(없으면 0).
+pub fn desc_is_valid(desc: &FrameDesc, fd_size: Option<u64>) -> bool {
+    if desc.version != DESC_VERSION_V1
+        || desc.flags & (FLAG_SHM | FLAG_STABLE_SLOT) != FLAG_SHM | FLAG_STABLE_SLOT
+        || !(1..=MAX_EXTENT).contains(&desc.width)
+        || !(1..=MAX_EXTENT).contains(&desc.height)
+        || !matches!(desc.fourcc, SHM_XRGB8888 | SHM_ARGB8888)
+        || desc.image_id >= 16
+        || desc.producer_unique_id == 0
+        || desc.release_token == 0
+    {
+        return false;
+    }
+    let Some(min_stride) = desc.width.checked_mul(4) else { return false };
+    if desc.stride < min_stride || !desc.stride.is_multiple_of(4) {
+        return false;
+    }
+    let need = desc.stride as u64 * desc.height as u64 + desc.offset as u64;
+    match fd_size {
+        Some(size) => need <= size && size <= i32::MAX as u64,
+        None => true,
+    }
+}
+
+/// 버퍼 하나. `handle` 은 C 객체 주소.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Buffer {
+    handle: usize,
+    producer: u64,
+    generation: u32,
+    image_id: u32,
+    width: u32,
+    height: u32,
+    /// 수신자가 들고 있는 프레임의 토큰 (붙였거나 붙일 예정), 0 은 없음
+    token: u64,
+    frame_seq: u32,
+    /// 컴포지터가 들고 있음
+    held: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct View {
+    hwnd: usize,
+    toplevel: usize,
+    handle: usize,
+    seen: bool,
+    /// 하위 표면이 붙은 `wayland_surface` 의 id, 0 은 안 붙음
+    parent_id: u32,
+    producer: u64,
+    generation: u32,
+    buffers: Vec<Buffer>,
+    /// 받았지만 아직 붙이지 않은 버퍼
+    pending: Option<usize>,
+    /// 지금 붙어 있는 버퍼
+    current: Option<usize>,
+    geometry: Option<Geometry>,
+}
+
+impl View {
+    fn buffer_index(&self, handle: usize) -> Option<usize> {
+        self.buffers.iter().position(|b| b.handle == handle)
+    }
+}
+
+/// C 에 넘길 release 한 건: `view` 의 채널로 보낸다.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReleaseItem {
+    pub view: usize,
+    pub release: Release,
+}
+
+/// 목록의 창 하나에 대한 view 조회 결과
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ViewLookup {
+    /// 쓸 view, 0 이면 C 가 새로 만든다
+    pub view: usize,
+    /// 다른 최상위 창으로 옮겨 가서 뺀 view, C 가 지운다
+    pub stale: usize,
+    /// 이번 갱신에서 이미 나온 창: 건너뛴다
+    pub duplicate: i32,
+}
+
+/// 설명자 하나를 받았을 때 C 가 할 일
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FrameAction {
+    /// `ACTION_*`
+    pub kind: u32,
+    /// `ACTION_REUSE` 일 때 쓸 버퍼
+    pub buffer: usize,
+}
+
+pub const ACTION_IGNORE: u32 = 0;
+pub const ACTION_IMPORT: u32 = 1;
+pub const ACTION_REUSE: u32 = 2;
+
+/// 최상위 창 기준 정보
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HostGeometry {
+    /// 하위 표면 원점(창 좌표)에서 client 영역 원점까지
+    pub client_x: i32,
+    pub client_y: i32,
+    pub client_width: i32,
+    pub client_height: i32,
+}
+
+/// 하위 표면 배치. `dst` 는 부모 표면의 창 좌표(배율 적용 전, 크기는 1 이상).
+/// `src_*` 는 `wl_fixed_t` 값(1/256 픽셀)으로, `wp_viewport.set_source` 의 조건(x,y ≥ 0,
+/// w,h > 0, 버퍼 안)을 늘 만족한다. `full_source` 면 출처를 쓰지 않는다(-1 로 해제).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Geometry {
+    pub visible: i32,
+    pub full_source: i32,
+    pub dst: RawRect,
+    pub src_x: i32,
+    pub src_y: i32,
+    pub src_width: i32,
+    pub src_height: i32,
+}
+
+/// `wl_fixed_t` 의 1 픽셀
+const FIXED_ONE: i64 = 256;
+
+fn clamp_i32(v: i64) -> i32 {
+    v.clamp(i32::MIN as i64, i32::MAX as i64) as i32
+}
+
+/// 창 좌표 구간 `[a, b)`(창 길이 `frame`) 를 버퍼 길이 `buffer` 의 고정소수점 구간으로.
+/// 시작은 내림, 끝은 올림하되 버퍼 끝을 넘지 않고, 길이는 최소 1/256.
+fn source_span(a: i64, b: i64, frame: i64, buffer: i64) -> (i32, i32) {
+    let limit = buffer * FIXED_ONE;
+    let start = (a * limit / frame).clamp(0, limit - 1);
+    let end = ((b * limit + frame - 1) / frame).clamp(start + 1, limit);
+    (clamp_i32(start), clamp_i32(end - start))
+}
+
+/// 자식 창을 부모 표면 어디에 어떻게 얹을지. 최상위 client 영역과 보이는 영역으로 자르고,
+/// 버퍼 크기가 창과 다르면(크기 조절 중) 창 크기에 맞춰 늘인다. 서버나 다른 프로세스가 준 값이라
+/// 어떤 입력에도 넘치지 않게 i64 로 계산한다.
+pub fn compute_geometry(info: &FrameInfo, host: &HostGeometry, buffer_width: u32, buffer_height: u32) -> Geometry {
+    let hidden = Geometry::default();
+    let frame = info.client;
+    let (fw, fh) = (
+        frame.right as i64 - frame.left as i64,
+        frame.bottom as i64 - frame.top as i64,
+    );
+    if fw <= 0
+        || fh <= 0
+        || !(1..=MAX_EXTENT).contains(&buffer_width)
+        || !(1..=MAX_EXTENT).contains(&buffer_height)
+        || info.visible_rects == 0
+        || host.client_width <= 0
+        || host.client_height <= 0
+    {
+        return hidden;
+    }
+    let host_client = RawRect {
+        left: 0,
+        top: 0,
+        right: host.client_width,
+        bottom: host.client_height,
+    };
+    let clipped = intersect(intersect(frame, host_client), info.visible);
+    if rect_is_empty(clipped) {
+        return hidden;
+    }
+    // 잘린 구간을 창 원점 기준으로 (모두 0..fw / 0..fh 안)
+    let (x0, x1) = (clipped.left as i64 - frame.left as i64, clipped.right as i64 - frame.left as i64);
+    let (y0, y1) = (clipped.top as i64 - frame.top as i64, clipped.bottom as i64 - frame.top as i64);
+    let (src_x, src_width) = source_span(x0, x1, fw, buffer_width as i64);
+    let (src_y, src_height) = source_span(y0, y1, fh, buffer_height as i64);
+    let full = clipped == frame;
+    let dst = RawRect {
+        left: clamp_i32(clipped.left as i64 + host.client_x as i64),
+        top: clamp_i32(clipped.top as i64 + host.client_y as i64),
+        right: clamp_i32(clipped.right as i64 + host.client_x as i64),
+        bottom: clamp_i32(clipped.bottom as i64 + host.client_y as i64),
+    };
+    if rect_is_empty(dst) {
+        return hidden;
+    }
+    Geometry {
+        visible: 1,
+        full_source: i32::from(full),
+        dst,
+        src_x: if full { 0 } else { src_x },
+        src_y: if full { 0 } else { src_y },
+        src_width: if full { clamp_i32(buffer_width as i64 * FIXED_ONE) } else { src_width },
+        src_height: if full { clamp_i32(buffer_height as i64 * FIXED_ONE) } else { src_height },
+    }
+}
+
+/// 쌓기 순서를 바꾸는 요청 하나: `view` 를 `below` 바로 위에 (`below` 가 0 이면 부모 바로 위).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Restack {
+    pub view: usize,
+    pub below: usize,
+}
+
+/// 위에서 아래 순서 목록으로 `place_above` 요청들을 만든다. 0 과 중복은 뺀다. 결과에서
+/// `view != below` 이고, `below` 는 0(부모)이거나 앞 요청에서 놓은 다른 view 다.
+/// (자기 자신을 기준으로 한 place_above 는 프로토콜 위반이고, smithay 0.7 은 이때 패닉한다.)
+pub fn restack_plan(order: &[usize]) -> (Vec<usize>, Vec<Restack>) {
+    let mut unique: Vec<usize> = Vec::with_capacity(order.len());
+    for &v in order {
+        if v != 0 && !unique.contains(&v) {
+            unique.push(v);
+        }
+    }
+    let mut plan = Vec::with_capacity(unique.len());
+    let mut below = 0;
+    for &view in unique.iter().rev() {
+        plan.push(Restack { view, below });
+        below = view;
+    }
+    (unique, plan)
+}
+
+/// 수신자 목록. 모든 최상위 창의 view 를 갖는다.
+#[derive(Debug, Default)]
+pub struct Consumer {
+    views: Vec<View>,
+    /// C 가 지울 버퍼
+    dead: Vec<usize>,
+    /// 생산자에게 보낼 release
+    releases: Vec<ReleaseItem>,
+    /// 최상위 창별 마지막 쌓기 순서 (위에서 아래)
+    orders: Vec<(usize, Vec<usize>)>,
+}
+
+impl Consumer {
+    pub const fn new() -> Self {
+        Self {
+            views: Vec::new(),
+            dead: Vec::new(),
+            releases: Vec::new(),
+            orders: Vec::new(),
+        }
+    }
+
+    fn view_mut(&mut self, hwnd: usize) -> Option<&mut View> {
+        self.views.iter_mut().find(|v| v.hwnd == hwnd)
+    }
+
+    fn queue_release(&mut self, view: usize, buffer: &Buffer, token: u64, flags: u32) {
+        if token == 0 {
+            return;
+        }
+        self.releases.push(ReleaseItem {
+            view,
+            release: Release {
+                producer_unique_id: buffer.producer,
+                release_token: token,
+                flags,
+                image_id: buffer.image_id,
+                ring_generation: buffer.generation,
+                frame_seq: buffer.frame_seq,
+                ..Default::default()
+            },
+        });
+    }
+
+    /// 이 최상위 창의 갱신을 시작한다.
+    pub fn begin(&mut self, toplevel: usize) -> bool {
+        let mut any = false;
+        for v in self.views.iter_mut().filter(|v| v.toplevel == toplevel) {
+            v.seen = false;
+            any = true;
+        }
+        any
+    }
+
+    pub fn has_views(&self, toplevel: usize) -> bool {
+        self.views.iter().any(|v| v.toplevel == toplevel)
+    }
+
+    /// 목록에 있는 창의 view. 없으면 `view` 0 (C 가 만들어 `add_view` 한다). 다른 최상위 창으로
+    /// 옮겨 갔으면 이전 view 를 `stale` 로 돌려준다. 이번 갱신에서 이미 본 창이면(서버 목록이 이상함)
+    /// `duplicate` 이고 C 는 건너뛴다.
+    pub fn view(&mut self, toplevel: usize, hwnd: usize) -> ViewLookup {
+        let Some(i) = self.views.iter().position(|v| v.hwnd == hwnd) else {
+            return ViewLookup::default();
+        };
+        if self.views[i].toplevel != toplevel {
+            let old = self.remove_at(i);
+            return ViewLookup {
+                stale: old,
+                ..Default::default()
+            };
+        }
+        if self.views[i].seen {
+            return ViewLookup {
+                duplicate: 1,
+                ..Default::default()
+            };
+        }
+        self.views[i].seen = true;
+        ViewLookup {
+            view: self.views[i].handle,
+            ..Default::default()
+        }
+    }
+
+    pub fn add_view(&mut self, toplevel: usize, hwnd: usize, handle: usize) {
+        if handle == 0 || self.views.iter().any(|v| v.hwnd == hwnd || v.handle == handle) {
+            return;
+        }
+        self.views.push(View {
+            hwnd,
+            toplevel,
+            handle,
+            seen: true,
+            parent_id: 0,
+            producer: 0,
+            generation: 0,
+            buffers: Vec::new(),
+            pending: None,
+            current: None,
+            geometry: None,
+        });
+    }
+
+    /// view 를 빼고 그 버퍼를 정리한다. 반환값은 C 가 지울 view.
+    fn remove_at(&mut self, i: usize) -> usize {
+        let view = self.views.remove(i);
+        for b in &view.buffers {
+            // 하위 표면과 함께 사라지므로 생산자에게 슬롯을 돌려준다
+            self.queue_release(view.handle, b, b.token, RELEASE_ORPHANED);
+            self.dead.push(b.handle);
+        }
+        view.handle
+    }
+
+    pub fn needs_attach(&self, hwnd: usize, parent_id: u32) -> bool {
+        self.views
+            .iter()
+            .find(|v| v.hwnd == hwnd)
+            .is_some_and(|v| v.parent_id != parent_id)
+    }
+
+    /// 하위 표면을 새 부모에 붙였다: 배치와 붙인 버퍼는 다시 한다.
+    pub fn set_parent(&mut self, hwnd: usize, parent_id: u32) {
+        if let Some(v) = self.view_mut(hwnd) {
+            v.parent_id = parent_id;
+            v.geometry = None;
+            if v.pending.is_none() {
+                v.pending = v.current;
+            }
+            v.current = None;
+        }
+    }
+
+    /// 받은 설명자.
+    pub fn frame(&mut self, hwnd: usize, desc: &FrameDesc, fd_size: Option<u64>) -> FrameAction {
+        let ignore = FrameAction::default();
+        if !desc_is_valid(desc, fd_size) {
+            return ignore;
+        }
+        let Some(i) = self.views.iter().position(|v| v.hwnd == hwnd) else {
+            return ignore;
+        };
+        let view_handle = self.views[i].handle;
+
+        // 생산자가 바뀌었으면(표면 재생성·채널 재개) 이전 버퍼는 쓸 수 없다
+        if (self.views[i].producer, self.views[i].generation) != (desc.producer_unique_id, desc.ring_generation) {
+            let view = &mut self.views[i];
+            view.producer = desc.producer_unique_id;
+            view.generation = desc.ring_generation;
+            let current = view.current;
+            let mut kept = Vec::new();
+            let mut gone = Vec::new();
+            for b in view.buffers.drain(..) {
+                // 붙어 있는 버퍼는 새 프레임을 붙일 때까지 남긴다
+                if Some(b.handle) == current {
+                    kept.push(b);
+                } else {
+                    gone.push(b);
+                }
+            }
+            view.buffers = kept;
+            if view.pending.is_some_and(|p| Some(p) != current) {
+                view.pending = None;
+            }
+            for b in gone {
+                self.queue_release(view_handle, &b, b.token, RELEASE_ORPHANED);
+                self.dead.push(b.handle);
+            }
+        }
+
+        // 아직 붙이지 않은 이전 프레임은 건너뛴다
+        let view = &mut self.views[i];
+        if let Some(p) = view.pending.take() {
+            if Some(p) != view.current {
+                if let Some(bi) = view.buffer_index(p) {
+                    let b = view.buffers[bi];
+                    view.buffers[bi].token = 0;
+                    self.queue_release(view_handle, &b, b.token, RELEASE_DROPPED);
+                }
+            }
+        }
+
+        let view = &mut self.views[i];
+        let found = view.buffers.iter().position(|b| {
+            b.producer == desc.producer_unique_id
+                && b.generation == desc.ring_generation
+                && b.image_id == desc.image_id
+        });
+        match found {
+            Some(bi) if view.buffers[bi].width == desc.width && view.buffers[bi].height == desc.height => {
+                let b = &mut view.buffers[bi];
+                if b.held || (b.token != 0 && Some(b.handle) == view.current) {
+                    // 생산자가 아직 돌려받지 않은 슬롯을 다시 썼다: 규칙 위반, 무시
+                    return ignore;
+                }
+                b.token = desc.release_token;
+                b.frame_seq = desc.frame_seq;
+                view.pending = Some(b.handle);
+                FrameAction {
+                    kind: ACTION_REUSE,
+                    buffer: b.handle,
+                }
+            }
+            Some(bi) => {
+                let b = view.buffers.remove(bi);
+                self.dead.push(b.handle);
+                FrameAction {
+                    kind: ACTION_IMPORT,
+                    buffer: 0,
+                }
+            }
+            None => FrameAction {
+                kind: ACTION_IMPORT,
+                buffer: 0,
+            },
+        }
+    }
+
+    /// `ACTION_IMPORT` 의 결과. `buffer` 가 0 이면 만들지 못했다.
+    pub fn import_done(&mut self, hwnd: usize, desc: &FrameDesc, buffer: usize) {
+        let Some(i) = self.views.iter().position(|v| v.hwnd == hwnd) else {
+            if buffer != 0 {
+                self.dead.push(buffer);
+            }
+            return;
+        };
+        let view_handle = self.views[i].handle;
+        let mut b = Buffer {
+            handle: buffer,
+            producer: desc.producer_unique_id,
+            generation: desc.ring_generation,
+            image_id: desc.image_id,
+            width: desc.width,
+            height: desc.height,
+            token: desc.release_token,
+            frame_seq: desc.frame_seq,
+            held: false,
+        };
+        if buffer == 0 {
+            let token = b.token;
+            b.token = 0;
+            self.queue_release(view_handle, &b, token, RELEASE_FAILED);
+            return;
+        }
+        let view = &mut self.views[i];
+        view.buffers.push(b);
+        view.pending = Some(buffer);
+    }
+
+    /// 하위 표면에서 버퍼를 뗐다(가려짐): 다시 보일 때 지금 버퍼를 다시 붙인다.
+    pub fn detach(&mut self, hwnd: usize) {
+        if let Some(v) = self.view_mut(hwnd) {
+            if v.pending.is_none() {
+                v.pending = v.current;
+            }
+            v.current = None;
+        }
+    }
+
+    /// 붙일 버퍼 (없으면 0). 붙이면 컴포지터가 들고 있는 것으로 본다.
+    pub fn present(&mut self, hwnd: usize) -> usize {
+        let Some(i) = self.views.iter().position(|v| v.hwnd == hwnd) else { return 0 };
+        let view_handle = self.views[i].handle;
+        let view = &mut self.views[i];
+        let Some(p) = view.pending.take() else { return 0 };
+        if let Some(bi) = view.buffer_index(p) {
+            view.buffers[bi].held = true;
+        }
+        let old = view.current.replace(p);
+        // 컴포지터가 이미 놓은 이전 버퍼(다시 붙이려다 밀린 것)는 여기서 돌려준다
+        if let Some(bi) = old.filter(|&o| o != p).and_then(|o| view.buffer_index(o)) {
+            let b = view.buffers[bi];
+            if !b.held && b.token != 0 {
+                view.buffers[bi].token = 0;
+                self.queue_release(view_handle, &b, b.token, RELEASE_PRESENTED);
+            }
+        }
+        p
+    }
+
+    /// 붙어 있는 버퍼의 크기 (없으면 0, 0)
+    pub fn current_size(&self, hwnd: usize) -> (u32, u32) {
+        self.views
+            .iter()
+            .find(|v| v.hwnd == hwnd)
+            .and_then(|v| {
+                let c = v.pending.or(v.current)?;
+                v.buffers.iter().find(|b| b.handle == c)
+            })
+            .map_or((0, 0), |b| (b.width, b.height))
+    }
+
+    /// 컴포지터가 버퍼를 놓았다. 지금 붙어 있는 버퍼면 다음 프레임 때까지 내용이 필요하지 않으므로
+    /// 슬롯을 돌려줘도 된다 (shm 은 컴포지터가 이미 복사했다).
+    pub fn buffer_released(&mut self, buffer: usize) {
+        let Some(i) = self
+            .views
+            .iter()
+            .position(|v| v.buffers.iter().any(|b| b.handle == buffer))
+        else {
+            return;
+        };
+        let view_handle = self.views[i].handle;
+        let view = &mut self.views[i];
+        let bi = view.buffer_index(buffer).unwrap_or_default();
+        let b = view.buffers[bi];
+        view.buffers[bi].held = false;
+        if !b.held || b.token == 0 || view.pending == Some(buffer) {
+            return;
+        }
+        view.buffers[bi].token = 0;
+        self.queue_release(view_handle, &b, b.token, RELEASE_PRESENTED);
+    }
+
+    /// 새 배치를 기록하고 바뀌었는지 돌려준다.
+    pub fn set_geometry(&mut self, hwnd: usize, geometry: Geometry) -> bool {
+        let Some(view) = self.view_mut(hwnd) else { return false };
+        if view.geometry == Some(geometry) {
+            return false;
+        }
+        view.geometry = Some(geometry);
+        true
+    }
+
+    /// 쌓기 순서(위에서 아래)가 바뀌었으면 기록하고 true.
+    /// 쌓기 순서(위에서 아래)가 바뀌었거나 `force` 면 `place_above` 요청들을 돌려준다.
+    /// 이 최상위 창의 view 이면서 지금 `parent_id` 표면에 붙어 있는 것만 넣는다: 그래야 기준이
+    /// 늘 진짜 형제거나 부모다.
+    pub fn restack(&mut self, toplevel: usize, parent_id: u32, order: &[usize], force: bool) -> Vec<Restack> {
+        let attached: Vec<usize> = order
+            .iter()
+            .copied()
+            .filter(|&h| {
+                parent_id != 0
+                    && self
+                        .views
+                        .iter()
+                        .any(|v| v.handle == h && v.toplevel == toplevel && v.parent_id == parent_id)
+            })
+            .collect();
+        let (unique, plan) = restack_plan(&attached);
+        let changed = match self.orders.iter_mut().find(|(t, _)| *t == toplevel) {
+            Some((_, old)) if *old == unique => false,
+            Some((_, old)) => {
+                *old = unique;
+                true
+            }
+            None => {
+                self.orders.push((toplevel, unique));
+                true
+            }
+        };
+        if changed || force {
+            plan
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// 이번 목록에 없던 view 를 빼고 C 가 지울 view 를 돌려준다.
+    pub fn end(&mut self, toplevel: usize, max: usize) -> Vec<usize> {
+        let mut removed = Vec::new();
+        while removed.len() < max {
+            let Some(i) = self.views.iter().position(|v| v.toplevel == toplevel && !v.seen) else {
+                break;
+            };
+            removed.push(self.remove_at(i));
+        }
+        if !self.has_views(toplevel) {
+            self.orders.retain(|(t, _)| *t != toplevel);
+        }
+        removed
+    }
+
+    /// 최상위 창이 사라진다: 그 view 를 모두 뺀다.
+    pub fn remove_toplevel(&mut self, toplevel: usize, max: usize) -> Vec<usize> {
+        self.begin(toplevel);
+        self.end(toplevel, max)
+    }
+
+    pub fn take_dead(&mut self, max: usize) -> Vec<usize> {
+        let n = self.dead.len().min(max);
+        self.dead.drain(..n).collect()
+    }
+
+    pub fn take_releases(&mut self, max: usize) -> Vec<ReleaseItem> {
+        let n = self.releases.len().min(max);
+        self.releases.drain(..n).collect()
+    }
+}
+
+static CONSUMER: Mutex<Consumer> = Mutex::new(Consumer::new());
+
+fn consumer() -> std::sync::MutexGuard<'static, Consumer> {
+    CONSUMER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 이 최상위 창에 view 가 있었는지.
+#[no_mangle]
+pub extern "C" fn winewayland_frames_begin(toplevel: usize) -> i32 {
+    ffi_guard("winewayland_frames_begin", 0, || i32::from(consumer().begin(toplevel)))
+}
+
+#[no_mangle]
+pub extern "C" fn winewayland_frames_has_views(toplevel: usize) -> i32 {
+    ffi_guard("winewayland_frames_has_views", 0, || i32::from(consumer().has_views(toplevel)))
+}
+
+#[no_mangle]
+pub extern "C" fn winewayland_frames_view(toplevel: usize, hwnd: usize) -> ViewLookup {
+    ffi_guard(
+        "winewayland_frames_view",
+        ViewLookup {
+            duplicate: 1,
+            ..Default::default()
+        },
+        || consumer().view(toplevel, hwnd),
+    )
+}
+
+#[no_mangle]
+pub extern "C" fn winewayland_frames_add_view(toplevel: usize, hwnd: usize, handle: usize) {
+    ffi_guard("winewayland_frames_add_view", (), || consumer().add_view(toplevel, hwnd, handle))
+}
+
+#[no_mangle]
+pub extern "C" fn winewayland_frames_needs_attach(hwnd: usize, parent_id: u32) -> i32 {
+    ffi_guard("winewayland_frames_needs_attach", 0, || {
+        i32::from(consumer().needs_attach(hwnd, parent_id))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn winewayland_frames_set_parent(hwnd: usize, parent_id: u32) {
+    ffi_guard("winewayland_frames_set_parent", (), || consumer().set_parent(hwnd, parent_id))
+}
+
+/// `fd_size` 가 음수면 fd 없이 온 설명자.
+///
+/// # Safety
+/// `desc` 는 읽을 수 있는 설명자.
+#[no_mangle]
+pub unsafe extern "C" fn winewayland_frames_frame(hwnd: usize, desc: *const FrameDesc, fd_size: i64) -> FrameAction {
+    ffi_guard("winewayland_frames_frame", FrameAction::default(), || {
+        if desc.is_null() {
+            return FrameAction::default();
+        }
+        let size = u64::try_from(fd_size).ok();
+        consumer().frame(hwnd, &*desc, size)
+    })
+}
+
+/// # Safety
+/// `desc` 는 읽을 수 있는 설명자.
+#[no_mangle]
+pub unsafe extern "C" fn winewayland_frames_import_done(hwnd: usize, desc: *const FrameDesc, buffer: usize) {
+    ffi_guard("winewayland_frames_import_done", (), || {
+        if !desc.is_null() {
+            consumer().import_done(hwnd, &*desc, buffer);
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn winewayland_frames_detach(hwnd: usize) {
+    ffi_guard("winewayland_frames_detach", (), || consumer().detach(hwnd))
+}
+
+#[no_mangle]
+pub extern "C" fn winewayland_frames_present(hwnd: usize) -> usize {
+    ffi_guard("winewayland_frames_present", 0, || consumer().present(hwnd))
+}
+
+/// # Safety
+/// `info`, `host` 는 읽을 수 있어야 한다.
+#[no_mangle]
+pub unsafe extern "C" fn winewayland_frames_geometry(
+    hwnd: usize,
+    info: *const FrameInfo,
+    host: *const HostGeometry,
+    changed: *mut i32,
+) -> Geometry {
+    ffi_guard("winewayland_frames_geometry", Geometry::default(), || {
+        let mut c = consumer();
+        let (w, h) = c.current_size(hwnd);
+        let g = compute_geometry(&*info, &*host, w, h);
+        *changed = i32::from(c.set_geometry(hwnd, g));
+        g
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn winewayland_frames_buffer_released(buffer: usize) {
+    ffi_guard("winewayland_frames_buffer_released", (), || consumer().buffer_released(buffer))
+}
+
+/// 쌓기 요청들을 `out` 에 (최대 `max` 개, `order` 길이 이상을 주면 다 들어간다).
+///
+/// # Safety
+/// `order` 는 `count` 개의 usize 를 읽고, `out` 은 `max` 개의 Restack 을 쓸 수 있어야 한다.
+#[no_mangle]
+pub unsafe extern "C" fn winewayland_frames_restack(
+    toplevel: usize,
+    parent_id: u32,
+    order: *const usize,
+    count: usize,
+    force: i32,
+    out: *mut Restack,
+    max: usize,
+) -> usize {
+    ffi_guard("winewayland_frames_restack", 0, || {
+        let slice = if count == 0 || order.is_null() {
+            &[][..]
+        } else {
+            std::slice::from_raw_parts(order, count)
+        };
+        let mut plan = consumer().restack(toplevel, parent_id, slice, force != 0);
+        // 다 못 담으면 아무것도 하지 않는다 (일부만 쌓으면 순서가 섞인다)
+        if plan.len() > max {
+            plan.clear();
+        }
+        copy_out(plan, out)
+    })
+}
+
+fn copy_out<T: Copy>(items: Vec<T>, out: *mut T) -> usize {
+    for (i, item) in items.iter().enumerate() {
+        // SAFETY: 호출자가 out 에 max 개 자리를 보장하고 items.len() <= max
+        unsafe { *out.add(i) = *item };
+    }
+    items.len()
+}
+
+/// 이번 목록에 없던 view 를 빼서 `out` 에 (최대 `max` 개). `max` 개를 채웠으면 다시 부른다.
+///
+/// # Safety
+/// `out` 은 `max` 개의 usize 를 쓸 수 있어야 한다.
+#[no_mangle]
+pub unsafe extern "C" fn winewayland_frames_end(toplevel: usize, out: *mut usize, max: usize) -> usize {
+    ffi_guard("winewayland_frames_end", 0, || copy_out(consumer().end(toplevel, max), out))
+}
+
+/// 최상위 창의 view 를 빼서 `out` 에 (최대 `max` 개). `max` 개를 채웠으면 다시 부른다.
+///
+/// # Safety
+/// `out` 은 `max` 개의 usize 를 쓸 수 있어야 한다.
+#[no_mangle]
+pub unsafe extern "C" fn winewayland_frames_remove_toplevel(toplevel: usize, out: *mut usize, max: usize) -> usize {
+    ffi_guard("winewayland_frames_remove_toplevel", 0, || {
+        copy_out(consumer().remove_toplevel(toplevel, max), out)
+    })
+}
+
+/// # Safety
+/// `out` 은 `max` 개의 usize 를 쓸 수 있어야 한다.
+#[no_mangle]
+pub unsafe extern "C" fn winewayland_frames_take_dead(out: *mut usize, max: usize) -> usize {
+    ffi_guard("winewayland_frames_take_dead", 0, || copy_out(consumer().take_dead(max), out))
+}
+
+/// # Safety
+/// `out` 은 `max` 개의 ReleaseItem 을 쓸 수 있어야 한다.
+#[no_mangle]
+pub unsafe extern "C" fn winewayland_frames_take_releases(out: *mut ReleaseItem, max: usize) -> usize {
+    ffi_guard("winewayland_frames_take_releases", 0, || {
+        copy_out(consumer().take_releases(max), out)
+    })
+}
+
+#[cfg(test)]
+#[path = "frames_tests.rs"]
+mod tests;

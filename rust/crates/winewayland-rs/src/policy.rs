@@ -18,10 +18,13 @@ pub const WS_POPUP: u32 = 0x8000_0000;
 pub const WS_CHILD: u32 = 0x4000_0000;
 pub const WS_MINIMIZE: u32 = 0x2000_0000;
 pub const WS_VISIBLE: u32 = 0x1000_0000;
+pub const WS_CLIPSIBLINGS: u32 = 0x0400_0000;
+pub const WS_CLIPCHILDREN: u32 = 0x0200_0000;
 pub const WS_MAXIMIZE: u32 = 0x0100_0000;
 pub const WS_CAPTION: u32 = 0x00C0_0000;
 pub const WS_SYSMENU: u32 = 0x0008_0000;
 pub const WS_THICKFRAME: u32 = 0x0004_0000;
+pub const WS_MINIMIZEBOX: u32 = 0x0002_0000;
 pub const WS_MAXIMIZEBOX: u32 = 0x0001_0000;
 
 // Win32 GWL_EXSTYLE 상수
@@ -130,9 +133,17 @@ pub fn decide_window_managed_base(input: ManagedInput) -> bool {
     false
 }
 
-/// `window.c`의 `data->resizeable` 판정.
-pub fn decide_window_resizeable(style: u32) -> bool {
-    (style & (WS_THICKFRAME | WS_MAXIMIZE | WS_MAXIMIZEBOX)) != 0
+/// `window.c`의 `data->resizeable` 판정. 아니면 xdg min/max 크기를 지금 크기로 고정한다.
+///
+/// 크기 테두리가 있거나 최대화된 창은 크기를 바꿀 수 있다. 테두리 없는 앱(FL Studio 메인 창)은
+/// 스스로 크기 테두리를 그리므로 최대화 버튼이 있으면 크기를 바꿀 수 있다고 본다. 단 owner 가 있는
+/// 테두리 없는 창은 대화상자다: WinForms 는 `FormBorderStyle.None` 이어도 `MaximizeBox` 기본값
+/// 때문에 `WS_MAXIMIZEBOX` 가 남는다 (교보eBook 로그인 창: 고정 크기에 맞춘 둥근 창 영역).
+pub fn decide_window_resizeable(style: u32, has_owner: bool) -> bool {
+    if (style & (WS_THICKFRAME | WS_MAXIMIZE)) != 0 {
+        return true;
+    }
+    (style & WS_MAXIMIZEBOX) != 0 && !has_owner
 }
 
 /// owner 를 사방에서 감싸는 테두리 없는 layered 창 = owner 의 그림자.
@@ -210,9 +221,9 @@ pub extern "C" fn winewayland_policy_is_managed(input: ManagedInput) -> i32 {
 }
 
 #[no_mangle]
-pub extern "C" fn winewayland_policy_is_resizeable(style: u32) -> i32 {
+pub extern "C" fn winewayland_policy_is_resizeable(style: u32, has_owner: i32) -> i32 {
     ffi_guard("winewayland_policy_is_resizeable", 0, || {
-        if decide_window_resizeable(style) { 1 } else { 0 }
+        i32::from(decide_window_resizeable(style, has_owner != 0))
     })
 }
 
@@ -547,9 +558,21 @@ mod tests {
     #[test]
     fn borderless_maximizebox_window_is_resizeable() {
         // FL Studio 같은 테두리 없는 최대화 버튼 창도 resizeable
-        assert!(decide_window_resizeable(WS_POPUP | WS_MAXIMIZEBOX));
-        assert!(decide_window_resizeable(WS_POPUP | WS_MAXIMIZE));
-        assert!(!decide_window_resizeable(WS_POPUP | WS_CAPTION));
+        assert!(decide_window_resizeable(WS_POPUP | WS_MINIMIZEBOX | WS_MAXIMIZEBOX, false));
+        assert!(decide_window_resizeable(WS_POPUP | WS_MAXIMIZEBOX, false));
+        assert!(decide_window_resizeable(WS_POPUP | WS_MAXIMIZE, false));
+        assert!(!decide_window_resizeable(WS_POPUP | WS_CAPTION, false));
+    }
+
+    #[test]
+    fn owned_borderless_dialog_keeps_its_size() {
+        // 교보eBook 로그인 창 (WinForms FormBorderStyle.None, owner = 메인 창): 0x16010000
+        let kyobo_login = WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN | WS_MAXIMIZEBOX;
+        assert!(!decide_window_resizeable(kyobo_login, true));
+        assert!(decide_window_resizeable(kyobo_login, false), "owner 가 없으면 앱 창");
+        // 크기 테두리가 있거나 최대화됐으면 owner 와 무관하게 크기를 바꾼다
+        assert!(decide_window_resizeable(WS_CAPTION | WS_THICKFRAME, true));
+        assert!(decide_window_resizeable(WS_POPUP | WS_MAXIMIZE | WS_MAXIMIZEBOX, true));
     }
 
     #[test]

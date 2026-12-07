@@ -22,7 +22,7 @@
 | [0012](#0012-win32u-vulkan-present) | win32u (`vulkan.c`, `window.c`) | 빈/숨긴 창 Vulkan present 생략(fence 시그널), 숨기기 전 진행 중 present 대기 (DXVK FIFO 멈춤 방지) |
 | [0013](#0013-uiautomationcore-pattern-properties) | uiautomationcore (`uia_client.c`, `uia_com_client.c`, `uia_ids.c`) | `ValuePattern`·`LegacyIAccessible` 문자열 프로퍼티 및 `GetCurrentPropertyValue` 지원 |
 | [0014](#0014-gdiplus) | gdiplus (`brush.c`, `graphics.c`) | 선형 그라데이션 회전 구현·경계 색 감김, 경로 그라데이션 브러시 변환 |
-| [0015](#0015-winewayland-foreign-surface) | win32u (`dce.c`), winewayland.drv (`foreign_surface.c`), `gdi_driver.h` | 다른 프로세스의 최상위 창 아래에 있는 창에 그린 GDI 그림 표시 |
+| [0015](#0015-winewayland-hwnd-frames) | wineserver (`window.c`, 프로토콜), win32u (`dce.c`), winewayland.drv (`hwnd_frames.c`), `gdi_driver.h`, `hwnd_dmabuf.h` | 다른 프로세스의 최상위 창 아래에 있는 창에 그린 GDI 그림 표시 (GE-Proton wineland 구조) |
 | [dxvk 0001](#dxvk-0001-d3d11-auto-generate-mips) | DXVK d3d11 | 큰 이미지를 작게 그릴 때 숨은 mipmap |
 
 ---
@@ -114,6 +114,7 @@ Windows의 UAC는 일반 실행 토큰에서 Administrators를 deny-only로 바�
 - owner 없는 최상위 도구 팝업(카카오톡 알림 등)용 포커스를 뺏지 않는 `wlr-layer-shell` 오버레이 역할(`wayland_surface_make_overlay_layer`). 앵커·마진은 `winewayland-rs` `compute_overlay_layer_layout`.
 - 의도적으로 미매핑된 창의 `set_window_surface_contents`는 최신 버퍼만 보관하고 `committed = TRUE`(flush 스핀 방지), `wayland_client_surface_attach`는 `wl_subsurface` 파괴 전 `wl_surface_attach(NULL)`+`commit`으로 마지막 Vulkan 버퍼 해제를 보장한다.
 - `wayland_surface_clear_role`이 `role_generation`을 올린다: `winewayland-rs`가 C와 같이 상태(컴포지터 전체화면, 크기 제한 캐시, 최소 추적 크기)를 초기화하는 신호다.
+- `wayland_surface_reconfigure` 끝에서 `wayland_frames_update`(0015)를 불러, 다른 프로세스가 그리는 자식 창의 위치가 최상위 창의 commit 과 함께 적용되게 한다 (크기 조절 중 어긋나지 않음).
 
 **확인**: `WINEDEBUG=+waylanddrv`에서 `using overlay layer`, `skipping map for minimized window` 로그.
 
@@ -141,6 +142,8 @@ Windows의 UAC는 일반 실행 토큰에서 Administrators를 deny-only로 바�
 - `SC_MOVE`/`SC_SIZE`/앱 드래그 이동을 `wayland_start_compositor_grab()` 헬퍼로 통합한다.
 - 0×0 빈 창 매핑 방지, owner 없는 팝업의 활성/근접 toplevel 부착, 트레이 메뉴 클릭 직후 layer-shell 전환을 수행한다.
 - 그림자 창(owner 를 사방 64px 이내로 감싸는 테두리 없는 layered 창, `is_owner_shadow`)은 toplevel 이 아니라 owner 의 subsurface 로 붙이고 입력을 받지 않는다. owner 가 화면에 없으면 띄우지 않는다.
+- 크기 고정 판정(`decide_window_resizeable`): 테두리 없는 창의 `WS_MAXIMIZEBOX` 는 owner 가 없을 때만(FL Studio 메인 창) 크기 조절 가능으로 본다. owner 가 있는 테두리 없는 창은 대화상자라 min=max 로 크기를 고정한다. WinForms `FormBorderStyle.None` 폼은 `MaximizeBox` 기본값 때문에 이 비트가 남아, 교보eBook 로그인 창(둥근 창 영역)이 niri 타일로 늘어나 영역 밖이 드러나고 웹뷰가 잘렸다.
+- `WM_WAYLAND_FRAMES_WAKE`·`wayland_window_config.client_rect`(0015 가 씀), 창 이동·숨김·파괴 때 `wayland_frames_window_changed`/`_destroyed` 호출.
 
 **확인**: `wm-rust-test` (`scenario_*`, `role_cleared_by_c_resets_state_on_next_configure`, `size_limits_ffi_resets_cache_for_new_toplevel` 등).
 
@@ -215,26 +218,29 @@ Windows의 UAC는 일반 실행 토큰에서 Administrators를 deny-only로 바�
 
 ---
 
-## 0015 winewayland-foreign-surface
+## 0015 winewayland-hwnd-frames
 
-**문제**: 교보eBook 로그인 창의 WebView2처럼, **다른 프로세스**의 창 아래에 자식 창을 만들어 그리면 화면에 아무것도 안 나온다.
+**문제**: 교보eBook 로그인 창의 WebView2처럼, **다른 프로세스**의 창 아래에 자식 창을 만들어 그리면 화면에 아무것도 안 나온다. 이전 구현(이름 있는 section + 윈도 메시지)은 창 크기 조절 때 자식 위치가 어긋나고 불안정했다.
 
 **원인**: X11은 남의 창에 바로 그리지만 Wayland 버퍼는 프로세스 안에만 있다. win32u는 이런 창의 DC에 그릴 표면을 주지 않았다.
 
-**수정**
-- `dlls/win32u/dce.c`: 최상위 창이 다른 프로세스에 있는 창의 DC에 쓸 표면을 드라이버가 줄 수 있게 한다 (`window_surface_set_foreign_provider`).
-- `foreign_surface.c`: 그리는 쪽은 픽셀을 이름 있는 section에 쓰고 최상위 창에 알린다. 보이는 쪽은 입력을 받지 않는 `wl_subsurface`에 얹는다.
+**수정** — 구조는 GE-Proton11-6 이 쓰는 wine-wineland(Erhan Bilgili, 브랜치 `wineland_20260713-reorg`)의 hwnd_dmabuf 다리를 따랐다 (`winewayland, win32u: Add cross-process dmabuf compositing`, `win32u: Forward foreign GDI window surfaces on Wayland`). GPU(dmabuf) 생산자, 호스트 그림 보존(punch-through), 다른 프로세스의 owned 팝업은 가져오지 않았다.
+- wineserver (`server/window.c`, `protocol.def` 끝에 요청 4개, 프로토콜 973): 창마다 소켓쌍 채널을 두고, 생산자(`hwnd_dmabuf_get_channel`/`release_channel`)와 최상위 창 프로세스만 가져갈 수 있는 수신자 끝(`hwnd_dmabuf_claim_channel`)을 준다. `hwnd_list_dmabuf_frames` 는 최상위 창 아래에서 다른 프로세스가 그리는 창을 위→아래 순으로, 최상위 client 기준 좌표와 보이는 영역(창 영역·형제 가림 반영)과 함께 돌려준다. 요청을 끝에 붙여 다시 빌드하지 않는 모듈의 요청 번호는 그대로다 (ntdll·wineserver 는 0001 이 함께 빌드).
+- `include/wine/hwnd_dmabuf.h`: release 구조체와 서버 요청 래퍼. 설명자·목록 구조체는 `protocol.def` (GE 와 같은 배치).
+- `dlls/win32u/dce.c`: 최상위 창이 다른 프로세스인 창의 client DC 에 드라이버가 표면을 준다 (`window_surface_set_foreign_provider`, window DC 는 제외). `window_surface_register_foreign` 으로 그 표면을 idle flush 목록에 넣어, 수신자가 슬롯을 늦게 돌려줘 못 보낸 프레임을 다시 보낸다.
+- `hwnd_frames.c` 생산자: 창마다 공유 메모리 슬롯 3개, 설명자와 슬롯 fd 를 `SCM_RIGHTS` 로 보내고 최상위 창을 깨운다 (`WM_WAYLAND_FRAMES_WAKE`). 크기가 바뀌면 새 표면(새 생산자 id·세대)을 만든다.
+- `hwnd_frames.c` 수신자: 깨우거나 최상위 창이 reconfigure 할 때 서버 목록을 받아 창마다 입력을 받지 않는 `wl_subsurface`(+ viewport)에 슬롯을 `wl_shm` 버퍼로 얹고, 컴포지터가 놓으면 슬롯을 돌려준다. 붙이기 전에 밀린 프레임은 DROPPED, 사라진 창은 ORPHANED 로 돌려준다.
+- 판정은 `winewayland-rs` `frames.rs` ([rust/PATCHES.md](rust/PATCHES.md)). C 는 소켓·section·Wayland 호출만 한다.
 - 커서(`wayland_pointer.c`, 0009): 다른 프로세스의 커서 핸들은 읽을 수 없어서, 포인터 아래 창에 커서 모양을 물어본다.
-- 형식·검증·배치·목록은 `winewayland-rs`의 `foreign.rs` ([rust/PATCHES.md](rust/PATCHES.md)). wineserver 프로토콜은 바꾸지 않는다.
-- 공유 메모리로 GDI 표면을 넘기는 아이디어는 Erhan Bilgili의 wine-wineland 패치(`win32u: Forward foreign GDI window surfaces on Wayland`)를 따랐다.
 
-**한계**: 형제 창끼리의 겹침 순서·가림은 반영하지 않는다. 불투명만 된다. 그리는 프로세스가 죽으면 마지막 그림이 남을 수 있다.
-그릴 때마다 전체를 복사한다. 웹의 사용자 지정 커서는 화살표로 보인다.
+**Wayland 프로토콜**: 2026-12-08 첫 시험에서 서버 목록 버그로 같은 창이 여러 번 와 `wl_subsurface.place_above(자기 자신)` 이 나갔고, smithay 0.7.0 이 프로토콜 오류 대신 패닉해 niri 가 죽었다 (smithay 쪽 보고서는 `.cache/handoff/smithay-subsurface-reorder-panic.md`). 지금은 쌓기 요청을 `frames.rs` 가 만들어 기준이 늘 부모이거나 같은 부모에 붙은 다른 view 이고, 같은 창이 두 번 오면 건너뛴다. `wp_viewport.set_source` 는 고정소수점으로 계산해 늘 버퍼 안에 있다. 단위 테스트로 고정.
 
-**WebView2**: 이 패치만으로는 GPU 그리기가 되지 않는다. 시험한 prefix에서는 `msedgewebview2.exe`에만 내장 `dxgi`·`d3d11`·`d3d10core`를
+**한계**: 호스트가 자식 위에 그린 GDI 그림은 가려진다 (자식이 위). 불투명만 된다. GPU 로 그리는 생산자는 지원하지 않는다. 웹의 사용자 지정 커서는 화살표로 보인다.
+
+**WebView2**: GPU 그리기는 되지 않는다. 시험한 prefix에서는 `msedgewebview2.exe`에만 내장 `dxgi`·`d3d11`·`d3d10core`를
 쓰도록 DllOverrides를 따로 넣었다 (prefix 설정이며 패치에 들어 있지 않다). GPU 경로가 실패한 뒤 소프트웨어 그리기로 넘어가서 처음 뜨는 데 오래 걸린다.
 
-**확인**: 2개·3개 프로세스로 자식 창에 그리는 시험 프로그램과 교보eBook 로그인 창 (2026-12-08). 로그는 `WINEDEBUG=+waylanddrv`.
+**확인** (2026-12-08, 중첩 niri 안에서): 1·2·3 프로세스가 자식 창에 그리는 시험 프로그램 6칸 표시와 크기 조절, 교보eBook 로그인 창 표시 (0010 의 고정 크기 판정과 함께). 로그는 `WINEDEBUG=+waylanddrv` (`producer_flush`, `wayland_frames_update`).
 
 ---
 

@@ -1,5 +1,5 @@
 diff --git a/dlls/winewayland.drv/wayland_surface.c b/dlls/winewayland.drv/wayland_surface.c
-index 9b6bcb5..c955ee2 100644
+index 9b6bcb5..4e8d88c 100644
 --- a/dlls/winewayland.drv/wayland_surface.c
 +++ b/dlls/winewayland.drv/wayland_surface.c
 @@ -34,6 +34,27 @@
@@ -762,7 +762,7 @@ index 9b6bcb5..c955ee2 100644
  /**********************************************************************
   *          wayland_surface_reconfigure
   *
-@@ -896,15 +1456,20 @@ BOOL wayland_surface_reconfigure(struct wayland_surface *surface)
+@@ -896,18 +1456,25 @@ BOOL wayland_surface_reconfigure(struct wayland_surface *surface)
      switch (surface->role)
      {
      case WAYLAND_SURFACE_ROLE_NONE:
@@ -786,7 +786,12 @@ index 9b6bcb5..c955ee2 100644
      }
  
      wayland_surface_reconfigure_size(surface, rect.right - rect.left, rect.bottom - rect.top);
-@@ -1418,6 +1983,11 @@ void wayland_client_surface_attach(struct wayland_client_surface *client, HWND t
++    /* windows drawn by other processes move with this commit */
++    wayland_frames_update(surface, FALSE);
+ 
+     return TRUE;
+ }
+@@ -1418,6 +1985,11 @@ void wayland_client_surface_attach(struct wayland_client_surface *client, HWND t
      {
          if (client->wl_subsurface)
          {

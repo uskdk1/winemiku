@@ -1,5 +1,5 @@
 diff --git a/dlls/winewayland.drv/Makefile.in b/dlls/winewayland.drv/Makefile.in
-index 411d045..ba151ae 100644
+index 411d045..dd50d42 100644
 --- a/dlls/winewayland.drv/Makefile.in
 +++ b/dlls/winewayland.drv/Makefile.in
 @@ -1,7 +1,7 @@
@@ -15,7 +15,7 @@ index 411d045..ba151ae 100644
  	cursor-shape-v1.xml \
  	display.c \
  	dllmain.c \
-+	foreign_surface.c \
++	hwnd_frames.c \
  	fractional-scale-v1.xml \
  	opengl.c \
  	pointer-constraints-unstable-v1.xml \

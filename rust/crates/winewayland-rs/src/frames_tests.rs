@@ -1,0 +1,600 @@
+use super::*;
+
+fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RawRect {
+    RawRect {
+        left,
+        top,
+        right,
+        bottom,
+    }
+}
+
+#[test]
+fn layouts_match_c() {
+    // protocol.def / hwnd_dmabuf.h 와 같아야 한다
+    assert_eq!(std::mem::size_of::<FrameDesc>(), 184);
+    assert_eq!(std::mem::offset_of!(FrameDesc, modifier), 104);
+    assert_eq!(std::mem::offset_of!(FrameDesc, release_token), 128);
+    assert_eq!(std::mem::size_of::<Release>(), 64);
+    assert_eq!(std::mem::size_of::<FrameInfo>(), 88);
+    assert_eq!(std::mem::offset_of!(FrameInfo, visible), 64);
+}
+
+#[test]
+fn producer_rejects_bad_sizes() {
+    assert!(Producer::new(0, 10).is_none());
+    assert!(Producer::new(10, -1).is_none());
+    assert!(Producer::new(8193, 10).is_none());
+    let p = Producer::new(100, 50).unwrap();
+    assert_eq!((p.stride, p.size), (400, 20000));
+}
+
+#[test]
+fn producer_first_copy_is_full_then_damage() {
+    let mut p = Producer::new(100, 50).unwrap();
+    p.channel_opened();
+    let (slot, copy) = p.begin().unwrap();
+    assert_eq!((slot, copy), (0, rect(0, 0, 100, 50)));
+    let desc = p.commit(slot, rect(10, 10, 20, 20)).unwrap();
+    assert_eq!(desc.image_id, 0);
+    assert_eq!(desc.dirty_count, 1);
+    assert_eq!(desc.dirty_rects[0], [10, 10, 20, 20]);
+    assert_eq!(desc.flags, FLAG_SHM | FLAG_STABLE_SLOT);
+    assert!(desc_is_valid(&desc, Some(p.size as u64)));
+
+    // 슬롯 1 은 처음이라 전체, 슬롯 0 은 돌려받은 뒤 그 사이 손상만
+    p.add_damage(rect(0, 0, 5, 5));
+    let (slot1, copy1) = p.begin().unwrap();
+    assert_eq!((slot1, copy1), (1, rect(0, 0, 100, 50)));
+    let d1 = p.commit(slot1, rect(0, 0, 5, 5)).unwrap();
+    p.add_damage(rect(50, 40, 200, 200));
+    let rel = Release {
+        producer_unique_id: desc.producer_unique_id,
+        release_token: desc.release_token,
+        image_id: 0,
+        ring_generation: desc.ring_generation,
+        ..Default::default()
+    };
+    assert!(p.release(&rel));
+    assert!(!p.release(&rel), "토큰은 한 번만");
+    let (slot0, copy0) = p.begin().unwrap();
+    assert_eq!(slot0, 0);
+    // 슬롯 0 은 (0,0,5,5) 와 (50,40,100,50) 을 놓쳤다
+    assert_eq!(copy0, rect(0, 0, 100, 50));
+    assert_ne!(d1.release_token, desc.release_token);
+}
+
+#[test]
+fn producer_ring_full_and_stale_release() {
+    let mut p = Producer::new(10, 10).unwrap();
+    p.channel_opened();
+    let mut descs = Vec::new();
+    for _ in 0..RING_SIZE {
+        let (s, _) = p.begin().unwrap();
+        descs.push(p.commit(s, rect(0, 0, 10, 10)).unwrap());
+    }
+    assert!(p.begin().is_none(), "모두 들고 있으면 기다린다");
+
+    // 다른 생산자·세대의 release 는 무시
+    let mut rel = Release {
+        producer_unique_id: descs[1].producer_unique_id,
+        release_token: descs[1].release_token,
+        image_id: 1,
+        ring_generation: descs[1].ring_generation + 1,
+        ..Default::default()
+    };
+    assert!(!p.release(&rel));
+    rel.ring_generation = descs[1].ring_generation;
+    rel.producer_unique_id += 1000;
+    assert!(!p.release(&rel));
+
+    // 채널을 다시 열면 모두 비고 새 id·세대
+    let old = (descs[0].producer_unique_id, descs[0].ring_generation);
+    p.channel_opened();
+    let (s, _) = p.begin().unwrap();
+    let d = p.commit(s, rect(0, 0, 1, 1)).unwrap();
+    assert_ne!((d.producer_unique_id, d.ring_generation), old);
+}
+
+#[test]
+fn producer_publish_failed_frees_slot() {
+    let mut p = Producer::new(10, 10).unwrap();
+    p.channel_opened();
+    let (s, _) = p.begin().unwrap();
+    p.commit(s, rect(0, 0, 1, 1)).unwrap();
+    p.publish_failed(s);
+    assert_eq!(p.begin().unwrap().0, s);
+}
+
+fn desc(producer: u64, generation: u32, image_id: u32, token: u64) -> FrameDesc {
+    let mut d = FrameDesc {
+        version: DESC_VERSION_V1,
+        flags: FLAG_SHM | FLAG_STABLE_SLOT,
+        width: 10,
+        height: 10,
+        fourcc: SHM_XRGB8888,
+        stride: 40,
+        producer_unique_id: producer,
+        ring_generation: generation,
+        image_id,
+        release_token: token,
+        ..Default::default()
+    };
+    d.frame_seq = token as u32;
+    d
+}
+
+#[test]
+fn desc_validation() {
+    let d = desc(1, 1, 0, 1);
+    assert!(desc_is_valid(&d, Some(400)));
+    assert!(!desc_is_valid(&d, Some(399)), "fd 가 작음");
+    let mut bad = d;
+    bad.stride = 39;
+    assert!(!desc_is_valid(&bad, None));
+    bad = d;
+    bad.flags = FLAG_SHM;
+    assert!(!desc_is_valid(&bad, None), "안정 슬롯만 받는다");
+    bad = d;
+    bad.width = 0;
+    assert!(!desc_is_valid(&bad, None));
+    bad = d;
+    bad.fourcc = 0;
+    assert!(!desc_is_valid(&bad, None));
+    bad = d;
+    bad.release_token = 0;
+    assert!(!desc_is_valid(&bad, None));
+}
+
+const TOP: usize = 0x100;
+const HWND: usize = 0x200;
+const VIEW: usize = 0xa000;
+
+fn consumer_with_view() -> Consumer {
+    let mut c = Consumer::new();
+    c.begin(TOP);
+    assert_eq!(c.view(TOP, HWND), ViewLookup::default());
+    c.add_view(TOP, HWND, VIEW);
+    c
+}
+
+#[test]
+fn consumer_imports_then_reuses_slot() {
+    let mut c = consumer_with_view();
+    let d0 = desc(7, 1, 0, 1);
+    assert_eq!(c.frame(HWND, &d0, Some(400)).kind, ACTION_IMPORT);
+    c.import_done(HWND, &d0, 0xb0);
+    assert_eq!(c.present(HWND), 0xb0);
+    assert_eq!(c.current_size(HWND), (10, 10));
+
+    // 슬롯 1 의 새 프레임: 가져와 붙이면 컴포지터가 슬롯 0 을 놓는다
+    let d1 = desc(7, 1, 1, 2);
+    assert_eq!(c.frame(HWND, &d1, Some(400)).kind, ACTION_IMPORT);
+    c.import_done(HWND, &d1, 0xb1);
+    assert_eq!(c.present(HWND), 0xb1);
+    c.buffer_released(0xb0);
+    let rel = c.take_releases(8);
+    assert_eq!(rel.len(), 1);
+    assert_eq!(rel[0].view, VIEW);
+    assert_eq!(rel[0].release.release_token, 1);
+    assert_eq!(rel[0].release.image_id, 0);
+    assert_eq!(rel[0].release.flags, RELEASE_PRESENTED);
+
+    // 슬롯 0 을 다시 쓰면 같은 버퍼를 다시 쓴다
+    let d2 = desc(7, 1, 0, 3);
+    assert_eq!(
+        c.frame(HWND, &d2, None),
+        FrameAction {
+            kind: ACTION_REUSE,
+            buffer: 0xb0
+        }
+    );
+    assert_eq!(c.present(HWND), 0xb0);
+    assert!(c.take_dead(8).is_empty());
+}
+
+#[test]
+fn consumer_drops_unpresented_frame() {
+    let mut c = consumer_with_view();
+    let d0 = desc(7, 1, 0, 1);
+    c.frame(HWND, &d0, Some(400));
+    c.import_done(HWND, &d0, 0xb0);
+    // 붙이기 전에 다음 프레임이 왔다
+    let d1 = desc(7, 1, 1, 2);
+    c.frame(HWND, &d1, Some(400));
+    c.import_done(HWND, &d1, 0xb1);
+    let rel = c.take_releases(8);
+    assert_eq!(rel.len(), 1);
+    assert_eq!((rel[0].release.release_token, rel[0].release.flags), (1, RELEASE_DROPPED));
+    assert_eq!(c.present(HWND), 0xb1);
+    // 슬롯 0 을 다시 받으면 그대로 쓸 수 있다
+    let d2 = desc(7, 1, 0, 3);
+    assert_eq!(c.frame(HWND, &d2, None).kind, ACTION_REUSE);
+}
+
+#[test]
+fn consumer_new_producer_drops_old_buffers() {
+    let mut c = consumer_with_view();
+    for (slot, token, buf) in [(0, 1, 0xb0), (1, 2, 0xb1)] {
+        let d = desc(7, 1, slot, token);
+        c.frame(HWND, &d, Some(400));
+        c.import_done(HWND, &d, buf);
+        c.present(HWND);
+    }
+    c.buffer_released(0xb0);
+    c.take_releases(8);
+
+    // 표면이 다시 만들어져 생산자가 바뀌었다
+    let d = desc(8, 1, 0, 1);
+    assert_eq!(c.frame(HWND, &d, Some(400)).kind, ACTION_IMPORT);
+    // 붙어 있는 0xb1 은 남기고 0xb0 은 지운다
+    assert_eq!(c.take_dead(8), vec![0xb0]);
+    c.import_done(HWND, &d, 0xc0);
+    assert_eq!(c.present(HWND), 0xc0);
+    c.buffer_released(0xb1);
+    let rel = c.take_releases(8);
+    assert_eq!(rel.len(), 1);
+    assert_eq!(rel[0].release.producer_unique_id, 7);
+}
+
+#[test]
+fn consumer_ignores_reuse_of_held_slot() {
+    let mut c = consumer_with_view();
+    let d0 = desc(7, 1, 0, 1);
+    c.frame(HWND, &d0, Some(400));
+    c.import_done(HWND, &d0, 0xb0);
+    c.present(HWND);
+    // 돌려받지 않은 슬롯 0 을 다시 보냈다
+    assert_eq!(c.frame(HWND, &desc(7, 1, 0, 2), None).kind, ACTION_IGNORE);
+}
+
+#[test]
+fn consumer_size_change_reimports() {
+    let mut c = consumer_with_view();
+    let d0 = desc(7, 1, 0, 1);
+    c.frame(HWND, &d0, Some(400));
+    c.import_done(HWND, &d0, 0xb0);
+    c.present(HWND);
+    c.buffer_released(0xb0);
+    c.take_releases(8);
+    let mut d1 = desc(7, 1, 0, 2);
+    d1.width = 20;
+    d1.stride = 80;
+    d1.height = 5;
+    assert_eq!(c.frame(HWND, &d1, Some(400)).kind, ACTION_IMPORT);
+    assert_eq!(c.take_dead(8), vec![0xb0]);
+}
+
+#[test]
+fn consumer_failed_import_releases() {
+    let mut c = consumer_with_view();
+    let d0 = desc(7, 1, 2, 5);
+    c.frame(HWND, &d0, Some(400));
+    c.import_done(HWND, &d0, 0);
+    let rel = c.take_releases(8);
+    assert_eq!((rel[0].release.image_id, rel[0].release.flags), (2, RELEASE_FAILED));
+    assert_eq!(c.present(HWND), 0);
+}
+
+#[test]
+fn consumer_end_removes_unseen_and_orphans() {
+    let mut c = consumer_with_view();
+    let d0 = desc(7, 1, 0, 1);
+    c.frame(HWND, &d0, Some(400));
+    c.import_done(HWND, &d0, 0xb0);
+    c.present(HWND);
+    assert_eq!(c.end(TOP, 8), Vec::<usize>::new(), "이번에 봤으면 남는다");
+    c.begin(TOP);
+    assert_eq!(c.end(TOP, 8), vec![VIEW]);
+    assert_eq!(c.take_dead(8), vec![0xb0]);
+    let rel = c.take_releases(8);
+    assert_eq!(rel[0].release.flags, RELEASE_ORPHANED);
+    assert!(!c.has_views(TOP));
+}
+
+#[test]
+fn consumer_end_in_batches() {
+    let mut c = Consumer::new();
+    for i in 0..5 {
+        c.add_view(TOP, HWND + i, VIEW + i);
+    }
+    let mut all = Vec::new();
+    loop {
+        let part = c.remove_toplevel(TOP, 2);
+        if part.is_empty() {
+            break;
+        }
+        all.extend(part);
+    }
+    assert_eq!(all.len(), 5);
+}
+
+#[test]
+fn consumer_view_moved_to_other_toplevel() {
+    let mut c = consumer_with_view();
+    assert_eq!(c.view(TOP + 1, HWND), ViewLookup { stale: VIEW, ..Default::default() });
+    assert!(!c.has_views(TOP));
+}
+
+#[test]
+fn consumer_reattach_presents_again() {
+    let mut c = consumer_with_view();
+    assert!(c.needs_attach(HWND, 3));
+    c.set_parent(HWND, 3);
+    assert!(!c.needs_attach(HWND, 3));
+    let d0 = desc(7, 1, 0, 1);
+    c.frame(HWND, &d0, Some(400));
+    c.import_done(HWND, &d0, 0xb0);
+    c.present(HWND);
+    // 부모 표면이 바뀌었다: 같은 버퍼를 다시 붙인다
+    c.set_parent(HWND, 4);
+    c.buffer_released(0xb0); // 옛 표면과 함께 놓였다
+    assert!(c.take_releases(8).is_empty(), "다시 붙일 버퍼는 아직 돌려주지 않는다");
+    assert_eq!(c.present(HWND), 0xb0);
+    // 새 프레임이 오고 나서 컴포지터가 놓으면 돌려준다
+    let d1 = desc(7, 1, 1, 2);
+    c.frame(HWND, &d1, Some(400));
+    c.import_done(HWND, &d1, 0xb1);
+    c.present(HWND);
+    c.buffer_released(0xb0);
+    let rel = c.take_releases(8);
+    assert_eq!(rel.len(), 1);
+    assert_eq!(rel[0].release.release_token, 1);
+}
+
+#[test]
+fn consumer_present_returns_already_released_previous() {
+    let mut c = consumer_with_view();
+    let d0 = desc(7, 1, 0, 1);
+    c.frame(HWND, &d0, Some(400));
+    c.import_done(HWND, &d0, 0xb0);
+    c.present(HWND);
+    c.set_parent(HWND, 2);
+    c.buffer_released(0xb0); // pending 이라 보류
+    // 다시 붙이기 전에 새 프레임이 왔다: 0xb0 은 pending 에서 밀려 DROPPED 처리 없이 current 로 남는다
+    let d1 = desc(7, 1, 1, 2);
+    c.frame(HWND, &d1, Some(400));
+    c.import_done(HWND, &d1, 0xb1);
+    assert_eq!(c.present(HWND), 0xb1);
+    let rel = c.take_releases(8);
+    assert_eq!(rel.len(), 1, "놓인 이전 버퍼의 토큰을 돌려준다");
+    assert_eq!(rel[0].release.release_token, 1);
+}
+
+#[test]
+fn geometry_full_and_clipped() {
+    let host = HostGeometry {
+        client_x: 8,
+        client_y: 30,
+        client_width: 400,
+        client_height: 300,
+    };
+    let mut info = FrameInfo {
+        client: rect(10, 20, 110, 70),
+        visible: rect(10, 20, 110, 70),
+        visible_rects: 1,
+        ..Default::default()
+    };
+    let g = compute_geometry(&info, &host, 100, 50);
+    assert_eq!(g.visible, 1);
+    assert_eq!(g.full_source, 1);
+    assert_eq!(g.dst, rect(18, 50, 118, 100));
+
+    // 최상위 client 영역 밖으로 나간 부분은 잘린다
+    info.client = rect(350, 280, 450, 330);
+    info.visible = info.client;
+    let g = compute_geometry(&info, &host, 100, 50);
+    assert_eq!(g.full_source, 0);
+    assert_eq!(g.dst, rect(358, 310, 408, 330));
+    assert_eq!((g.src_x, g.src_y, g.src_width, g.src_height), (0, 0, 50 * 256, 20 * 256));
+
+    // 가려진 부분(보이는 영역)으로도 잘린다
+    info.client = rect(0, 0, 100, 50);
+    info.visible = rect(0, 10, 100, 50);
+    let g = compute_geometry(&info, &host, 100, 50);
+    assert_eq!(g.dst, rect(8, 40, 108, 80));
+    assert_eq!((g.src_y, g.src_height), (10 * 256, 40 * 256));
+}
+
+#[test]
+fn geometry_scales_during_resize_and_hides() {
+    let host = HostGeometry {
+        client_x: 0,
+        client_y: 0,
+        client_width: 400,
+        client_height: 300,
+    };
+    let mut info = FrameInfo {
+        client: rect(0, 0, 200, 100),
+        visible: rect(0, 0, 200, 100),
+        visible_rects: 1,
+        ..Default::default()
+    };
+    // 창은 커졌는데 버퍼는 아직 옛 크기: 창 크기로 늘인다
+    let g = compute_geometry(&info, &host, 100, 50);
+    assert_eq!(g.dst, rect(0, 0, 200, 100));
+    assert_eq!((g.src_width, g.src_height), (100 * 256, 50 * 256));
+
+    info.visible_rects = 0;
+    assert_eq!(compute_geometry(&info, &host, 100, 50).visible, 0);
+    info.visible_rects = 1;
+    info.client = rect(500, 0, 600, 10);
+    info.visible = info.client;
+    assert_eq!(compute_geometry(&info, &host, 100, 10).visible, 0);
+}
+
+#[test]
+fn geometry_change_and_order_tracking() {
+    let mut c = consumer_with_view();
+    let g = Geometry {
+        visible: 1,
+        dst: rect(0, 0, 1, 1),
+        ..Default::default()
+    };
+    assert!(c.set_geometry(HWND, g));
+    assert!(!c.set_geometry(HWND, g));
+    c.set_parent(HWND, 5);
+    assert_eq!(c.restack(TOP, 5, &[VIEW], false), vec![Restack { view: VIEW, below: 0 }]);
+    assert!(c.restack(TOP, 5, &[VIEW], false).is_empty(), "그대로면 요청 없음");
+    assert_eq!(c.restack(TOP, 5, &[VIEW], true).len(), 1, "다시 붙였으면 강제로");
+}
+
+// 2026-12-08 niri 를 죽인 경우: 서버 목록의 모든 창이 같은 값으로 와서 같은 view 가 쌓기 순서에
+// 여러 번 들어가 place_above(view, view) 가 나갔다.
+#[test]
+fn duplicate_window_in_list_is_skipped() {
+    let mut c = consumer_with_view();
+    c.begin(TOP);
+    assert_eq!(c.view(TOP, HWND).view, VIEW);
+    assert_eq!(c.view(TOP, HWND), ViewLookup { duplicate: 1, ..Default::default() });
+    // 같은 hwnd·handle 을 두 번 넣지 않는다
+    c.add_view(TOP, HWND, VIEW + 1);
+    c.add_view(TOP, HWND + 1, VIEW);
+    assert_eq!(c.views.len(), 1);
+}
+
+#[test]
+fn restack_never_places_relative_to_itself() {
+    for order in [vec![1, 1, 1, 1], vec![3, 2, 3, 1, 2, 0], vec![0, 0], vec![7], vec![]] {
+        let (unique, plan) = restack_plan(&order);
+        let mut placed = vec![0usize];
+        for r in &plan {
+            assert_ne!(r.view, r.below, "{order:?}");
+            assert!(placed.contains(&r.below), "기준은 부모(0)이거나 먼저 놓은 view: {order:?}");
+            assert!(!placed.contains(&r.view), "한 view 를 두 번 놓지 않는다: {order:?}");
+            placed.push(r.view);
+        }
+        assert_eq!(plan.len(), unique.len());
+    }
+    // 위에서 아래 [3,2,1] → 1 을 부모 위, 2 를 1 위, 3 을 2 위
+    let (_, plan) = restack_plan(&[3, 2, 1]);
+    assert_eq!(
+        plan,
+        vec![
+            Restack { view: 1, below: 0 },
+            Restack { view: 2, below: 1 },
+            Restack { view: 3, below: 2 }
+        ]
+    );
+}
+
+#[test]
+fn restack_only_attached_views_of_this_parent() {
+    let mut c = Consumer::new();
+    c.add_view(TOP, HWND, VIEW);
+    c.add_view(TOP, HWND + 1, VIEW + 1);
+    c.add_view(TOP + 1, HWND + 2, VIEW + 2);
+    c.set_parent(HWND, 9);
+    c.set_parent(HWND + 2, 9);
+    // VIEW+1 은 아직 안 붙었고, VIEW+2 는 다른 최상위 창, 0xdead 는 모르는 값
+    let plan = c.restack(TOP, 9, &[VIEW + 1, VIEW, VIEW + 2, 0xdead, VIEW], true);
+    assert_eq!(plan, vec![Restack { view: VIEW, below: 0 }]);
+    assert!(c.restack(TOP, 0, &[VIEW], true).is_empty(), "부모 id 0 이면 없음");
+}
+
+fn assert_source_in_buffer(g: &Geometry, bw: u32, bh: u32) {
+    if g.visible == 0 {
+        return;
+    }
+    assert!(g.dst.right > g.dst.left && g.dst.bottom > g.dst.top, "{g:?}");
+    if g.full_source != 0 {
+        return;
+    }
+    assert!(g.src_x >= 0 && g.src_y >= 0, "{g:?}");
+    assert!(g.src_width > 0 && g.src_height > 0, "{g:?}");
+    assert!(g.src_x as i64 + g.src_width as i64 <= bw as i64 * 256, "{g:?}");
+    assert!(g.src_y as i64 + g.src_height as i64 <= bh as i64 * 256, "{g:?}");
+}
+
+#[test]
+fn geometry_source_stays_in_buffer_for_any_input() {
+    let host = HostGeometry {
+        client_x: 3,
+        client_y: 25,
+        client_width: 997,
+        client_height: 661,
+    };
+    let edges = [i32::MIN, -100_000, -7, -1, 0, 1, 3, 199, 333, 660, 661, 996, 997, 1000, 70_000, i32::MAX];
+    let sizes = [(1u32, 1u32), (3, 7), (300, 200), (8192, 8192)];
+    let mut n = 0;
+    for &l in &edges {
+        for &r in &edges {
+            for &(bw, bh) in &sizes {
+                let info = FrameInfo {
+                    client: rect(l, l / 2, r, r / 3),
+                    visible: rect(l.saturating_add(1), i32::MIN, r, i32::MAX),
+                    visible_rects: 1,
+                    ..Default::default()
+                };
+                assert_source_in_buffer(&compute_geometry(&info, &host, bw, bh), bw, bh);
+                n += 1;
+            }
+        }
+    }
+    assert!(n > 1000);
+    // 서버가 독(0x55555555) 값을 준 경우도
+    let poison = FrameInfo {
+        hwnd: 0x5555_5555,
+        client: rect(0x5555_5555, 0x5555_5555, 0x5555_5555, 0x5555_5555),
+        visible: rect(0x5555_5555, 0x5555_5555, 0x5555_5555, 0x5555_5555),
+        visible_rects: 0x5555_5555,
+        ..Default::default()
+    };
+    assert_eq!(compute_geometry(&poison, &host, 10, 10).visible, 0);
+    // 버퍼 크기가 비정상이면 숨긴다
+    let ok = FrameInfo {
+        client: rect(0, 0, 10, 10),
+        visible: rect(0, 0, 10, 10),
+        visible_rects: 1,
+        ..Default::default()
+    };
+    assert_eq!(compute_geometry(&ok, &host, 0, 10).visible, 0);
+    assert_eq!(compute_geometry(&ok, &host, 8193, 10).visible, 0);
+}
+
+#[test]
+fn geometry_fractional_scale_rounds_inside() {
+    // 창 3픽셀 중 가운데만 보이고 버퍼는 7픽셀: 7/3 비율이 1/256 로 떨어지지 않는다
+    let host = HostGeometry {
+        client_x: 0,
+        client_y: 0,
+        client_width: 2,
+        client_height: 100,
+    };
+    let info = FrameInfo {
+        client: rect(-1, 0, 2, 3),
+        visible: rect(-1, 0, 2, 3),
+        visible_rects: 1,
+        ..Default::default()
+    };
+    let g = compute_geometry(&info, &host, 7, 7);
+    assert_eq!(g.visible, 1);
+    assert_source_in_buffer(&g, 7, 7);
+}
+
+#[test]
+fn producer_registry_reuses_same_size() {
+    let mut r = ProducerRegistry::new();
+    assert_eq!(r.lookup(HWND, 10, 10), Lookup::default());
+    r.store(HWND, 10, 10, 0x50);
+    assert_eq!(r.lookup(HWND, 10, 10), Lookup { current: 0x50, stale: 0 });
+    // 크기가 바뀌면 빼서 돌려준다
+    assert_eq!(r.lookup(HWND, 20, 10), Lookup { current: 0, stale: 0x50 });
+    assert_eq!(r.lookup(HWND, 20, 10), Lookup::default());
+    r.store(HWND, 20, 10, 0x60);
+    assert_eq!(r.take(HWND), 0x60);
+    assert_eq!(r.take(HWND), 0);
+}
+
+#[test]
+fn consumer_detach_presents_again_when_shown() {
+    let mut c = consumer_with_view();
+    let d0 = desc(7, 1, 0, 1);
+    c.frame(HWND, &d0, Some(400));
+    c.import_done(HWND, &d0, 0xb0);
+    assert_eq!(c.present(HWND), 0xb0);
+    c.detach(HWND);
+    c.buffer_released(0xb0);
+    assert!(c.take_releases(8).is_empty(), "다시 보일 때 쓸 버퍼라 아직 돌려주지 않는다");
+    assert_eq!(c.present(HWND), 0xb0);
+}
