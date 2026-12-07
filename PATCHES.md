@@ -21,6 +21,7 @@
 | [0011](#0011-win32u-window-from-point-iconic-client) | win32u (`window.c`) | `WindowFromPoint` 데스크톱 폴백 NULL 반환, 최소화(`WS_MINIMIZE`) 창 client rect 비움 |
 | [0012](#0012-win32u-vulkan-present) | win32u (`vulkan.c`, `window.c`) | 빈/숨긴 창 Vulkan present 생략(fence 시그널), 숨기기 전 진행 중 present 대기 (DXVK FIFO 멈춤 방지) |
 | [0013](#0013-uiautomationcore-pattern-properties) | uiautomationcore (`uia_client.c`, `uia_com_client.c`, `uia_ids.c`) | `ValuePattern`·`LegacyIAccessible` 문자열 프로퍼티 및 `GetCurrentPropertyValue` 지원 |
+| [0014](#0014-gdiplus-rotate-line-transform) | gdiplus (`brush.c`) | `GdipRotateLineTransform` 구현 (선형 그라데이션 회전) |
 | [dxvk 0001](#dxvk-0001-d3d11-auto-generate-mips) | DXVK d3d11 | 큰 이미지를 작게 그릴 때 숨은 mipmap |
 
 ---
@@ -192,6 +193,18 @@ Windows의 UAC는 일반 실행 토큰에서 Administrators를 deny-only로 바�
 - `uia_com_client.c`: `uia_element_GetCurrentPropertyValue()`를 `uia_element_GetCurrentPropertyValueEx(..., FALSE, ...)`로 위임한다.
 
 **확인**: `WINEDEBUG=+uiautomation` 및 `IUIAutomationElement::GetCurrentPropertyValue(UIA_ValueValuePropertyId, ...)`로 Qt6 `TextArea` 본문 텍스트 조회 확인.
+
+---
+
+## 0014 gdiplus-rotate-line-transform
+
+**문제**: 교보eBook(.NET Framework) 리더가 그림자를 그리다 `System.NotImplementedException: LinearGradientBrush.RotateTransform`으로 종료한다.
+
+**원인**: Wine의 `GdipRotateLineTransform`이 `NotImplemented`를 돌려주는 스텁이었다 (Scale·Translate·Multiply는 구현돼 있음).
+
+**수정** (`dlls/gdiplus/brush.c`): 다른 변환 함수처럼 `GdipRotateMatrix(&brush->transform, ...)`를 호출한다.
+
+**확인**: 교보eBook의 이용안내 창이 예외 없이 뜬다 (2026-12-07).
 
 ---
 
