@@ -133,7 +133,7 @@ Windows의 UAC는 일반 실행 토큰에서 Administrators를 deny-only로 바�
 
 **문제**: 팝업/그림자/장식 창의 managed 오판, 0×0 빈 창(Delphi `TApplication`) 매핑, owner 없는 팝업의 독립 창화, 앱 자체 드래그 이동, 크기·전체화면·최대화·리사이즈 configure 상태 전이 충돌, 카카오톡 알림 팝업의 타일링·포커스 탈취와 겹친 알림의 잘못된 부착, 트레이로 숨긴 창이 `SW_SHOWMINNOACTIVE`로 다시 튀어나옴, 트레이에서 다시 연 창의 최소 크기 소실.
 
-**수정** (`dlls/winewayland.drv/window.c`, `waylanddrv.h`, `rust/crates/winewayland-rs/src/{geom,policy,window_state}.rs` — 상세는 [rust/PATCHES.md](rust/PATCHES.md#winewayland-rs) 참고)
+**수정** (`dlls/winewayland.drv/window.c`, `waylanddrv.h`, `rust/crates/winewayland-rs/src/{geom,policy,window_state,toplevel,owner}.rs` — 상세는 [rust/PATCHES.md](rust/PATCHES.md#winewayland-rs) 참고)
 - `managed`/`resizeable`, 팝업 부착(`can_attach_popup_to_toplevel`: 관리 창에만), 독립 오버레이 팝업 판정, 최소화 창 미매핑(`should_skip_minimized_map`)은 `winewayland-rs` 정책 함수를 부른다.
 - `wayland_configure_window`는 입력을 모아 `WinState` 상태 머신(`winewayland_win_state_on_configure`)의 결정을 적용한다. 컴포지터 전체화면·최소 추적 크기·크기 제한 캐시의 원본은 `WinState`(`wayland_win_data` 소유, `wayland_surface`는 `rs_state`를 빌려 씀)이고 C에는 복사본을 두지 않는다. 결정 실패 시에도 configure 크기로 리사이즈 후 ack, 배리어 이후 크기 불변 ack는 C의 현재 `processing.serial`이 같을 때만.
 - `ConfigureInput`/각 FFI에 `role_generation`을 넘겨 역할 해제(창 숨김·재매핑) 시 Rust 상태도 초기화된다.

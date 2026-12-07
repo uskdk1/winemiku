@@ -59,7 +59,9 @@
   6. **표면 역할·클릭 통과 결정 (`policy.rs`, `patches/0010-winewayland-window.patch`)**:
      - `window.c` `wayland_win_data_create_wayland_surface` 의 분기 사슬을 `decide_surface` 로 이전. C 는 입력 수집과 Wayland 호출만 함. 트레이 메뉴 위치는 조회가 값을 소모하므로 `wants_tray_menu_pos` 가 참일 때만 C 가 읽어 넘김. 안 쓰게 된 FFI(`is_overlay_popup`, `should_skip_minimized_map`) 삭제.
      - **검증**: `wm-rust-test`, 이전 C 분기와 입력 1,048,576 조합 대조 불일치 0건.
-     - **아직 C**: 최대화·전체화면 상태 판정(`wayland_win_data_get_config`), 상태 해제·설정 순서(`wayland_surface_update_state_toplevel`), 팝업 owner 선택(`WAYLAND_WindowPosChanged`).
+  7. **toplevel 상태·owner 결정 (`toplevel.rs`, `owner.rs`, `patches/0010-winewayland-window.patch`)**:
+     - 최대화·전체화면 판정, 상태 해제·설정 순서, configure 후 최대화 스타일 맞춤을 `toplevel.rs` 로, owner·팝업 부착 대상 선택과 앱 자체 드래그 판정을 `owner.rs` 로 이전. C 는 창 목록 순회·사각형 수집과 Win32/Wayland 호출을 함.
+     - **검증**: `wm-rust-test`, 이전 C 와 159,752 조합 대조 불일치 0건.
 - **다음 개선·검토 메모**
   - `compositor_fullscreen`이 앱의 일시적 크기 변경으로 조기 해제되는 현상(`window.c` 기존 동작)과 `wayland_learn_work_area()`의 `rcWork` 바 위치 추측 한계는 별도 커밋으로 개선 예정.
   - 배포(CI/Cachix) 연결 시 `wiku/lib/mkWine.nix`에 `moduleAttrs ? (_: { })` 옵션 추가 필요.
