@@ -17,8 +17,8 @@ _wm_tree() {
 
 # 소스 받기 + nixpkgs 패치 + patches/*.patch 적용 + configure
 wm-prepare() {
-    if [ -d "$WM_SRC" ]; then
-        echo "$WM_SRC 가 이미 있음. 다시 하려면 지우고 실행" >&2
+    if _wm_tree >/dev/null 2>&1; then
+        echo "$(_wm_tree) 가 이미 있음. 다시 하려면 옮기거나 지우고 실행" >&2
         return 1
     fi
     mkdir -p "$WM_SRC"
@@ -27,7 +27,14 @@ wm-prepare() {
         cd "$WM_SRC"
         unpackPhase
         cd "$sourceRoot"
+        # wine-staging 의 적용 스크립트는 git apply 를 쓴다. git 이 상위의 이 저장소를 찾으면
+        # src/ 아래 파일을 오류 없이 건너뛰어 staging 이 통째로 빠지므로 탐색을 막는다.
+        export GIT_CEILING_DIRECTORIES="$WM_SRC"
         patchPhase
+        # 위의 set -e 는 && 앞에서는 듣지 않으니 적용됐는지 직접 확인한다
+        if [[ "${prePatch:-}" == *patchinstall.py* ]] && ! grep -q __wine_staging dlls/ntdll/loader.c; then
+            echo "wine-staging 패치가 적용되지 않음" >&2; exit 1
+        fi
         # 수정 내역 추적용 git 기준점
         git init -q
         git add -A
