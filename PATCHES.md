@@ -22,6 +22,7 @@
 | [0012](#0012-win32u-vulkan-present) | win32u (`vulkan.c`, `window.c`) | 빈/숨긴 창 Vulkan present 생략(fence 시그널), 숨기기 전 진행 중 present 대기 (DXVK FIFO 멈춤 방지) |
 | [0013](#0013-uiautomationcore-pattern-properties) | uiautomationcore (`uia_client.c`, `uia_com_client.c`, `uia_ids.c`) | `ValuePattern`·`LegacyIAccessible` 문자열 프로퍼티 및 `GetCurrentPropertyValue` 지원 |
 | [0014](#0014-gdiplus) | gdiplus (`brush.c`, `graphics.c`) | 선형 그라데이션 회전 구현·경계 색 감김, 경로 그라데이션 브러시 변환 |
+| [0015](#0015-winewayland-foreign-surface) | win32u (`dce.c`), winewayland.drv (`foreign_surface.c`), `gdi_driver.h` | 다른 프로세스의 최상위 창 아래에 있는 창에 그린 GDI 그림 표시 |
 | [dxvk 0001](#dxvk-0001-d3d11-auto-generate-mips) | DXVK d3d11 | 큰 이미지를 작게 그릴 때 숨은 mipmap |
 
 ---
@@ -211,6 +212,29 @@ Windows의 UAC는 일반 실행 토큰에서 Administrators를 deny-only로 바�
 - 모서리: 경로 그라데이션 브러시를 `GdipSetPathGradientTransform` 으로 옮겨 네 곳을 칠하는데 변환이 무시돼 왼쪽 위만 그려졌다. 브러시 경로와 중심점에 변환을 적용한다.
 - 얇은 진한 선: 90도 회전한 선형 그라데이션은 시작점의 위치가 부동소수점 오차로 0 바로 아래가 되어 끝 색으로 감겼다. 끝에 붙은 값은 시작으로 본다.
 - 확인: 앱과 같은 순서로 그린 그림자의 불투명도 (모서리 `57 0 0 0` → `57 60 64 60`, 위쪽 바깥 줄 `100` → `0`)와 교보eBook 화면.
+
+---
+
+## 0015 winewayland-foreign-surface
+
+**문제**: 교보eBook 로그인 창의 WebView2처럼, **다른 프로세스**의 창 아래에 자식 창을 만들어 그리면 화면에 아무것도 안 나온다.
+
+**원인**: X11은 남의 창에 바로 그리지만 Wayland 버퍼는 프로세스 안에만 있다. win32u는 이런 창의 DC에 그릴 표면을 주지 않았다.
+
+**수정**
+- `dlls/win32u/dce.c`: 최상위 창이 다른 프로세스에 있는 창의 DC에 쓸 표면을 드라이버가 줄 수 있게 한다 (`window_surface_set_foreign_provider`).
+- `foreign_surface.c`: 그리는 쪽은 픽셀을 이름 있는 section에 쓰고 최상위 창에 알린다. 보이는 쪽은 입력을 받지 않는 `wl_subsurface`에 얹는다.
+- 커서(`wayland_pointer.c`, 0009): 다른 프로세스의 커서 핸들은 읽을 수 없어서, 포인터 아래 창에 커서 모양을 물어본다.
+- 형식·검증·배치·목록은 `winewayland-rs`의 `foreign.rs` ([rust/PATCHES.md](rust/PATCHES.md)). wineserver 프로토콜은 바꾸지 않는다.
+- 공유 메모리로 GDI 표면을 넘기는 아이디어는 Erhan Bilgili의 wine-wineland 패치(`win32u: Forward foreign GDI window surfaces on Wayland`)를 따랐다.
+
+**한계**: 형제 창끼리의 겹침 순서·가림은 반영하지 않는다. 불투명만 된다. 그리는 프로세스가 죽으면 마지막 그림이 남을 수 있다.
+그릴 때마다 전체를 복사한다. 웹의 사용자 지정 커서는 화살표로 보인다.
+
+**WebView2**: 이 패치만으로는 GPU 그리기가 되지 않는다. 시험한 prefix에서는 `msedgewebview2.exe`에만 내장 `dxgi`·`d3d11`·`d3d10core`를
+쓰도록 DllOverrides를 따로 넣었다 (prefix 설정이며 패치에 들어 있지 않다). GPU 경로가 실패한 뒤 소프트웨어 그리기로 넘어가서 처음 뜨는 데 오래 걸린다.
+
+**확인**: 2개·3개 프로세스로 자식 창에 그리는 시험 프로그램과 교보eBook 로그인 창 (2026-12-08). 로그는 `WINEDEBUG=+waylanddrv`.
 
 ---
 

@@ -2,6 +2,7 @@
 //!
 //! Wine의 `winewayland.so`에 정적 링크(`libwinewayland_rs.a`)된다.
 
+pub mod foreign;
 pub mod geom;
 pub mod owner;
 pub mod policy;

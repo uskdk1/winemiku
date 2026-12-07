@@ -62,6 +62,9 @@
   7. **toplevel 상태·owner 결정 (`toplevel.rs`, `owner.rs`, `patches/0010-winewayland-window.patch`)**:
      - 최대화·전체화면 판정, 상태 해제·설정 순서, configure 후 최대화 스타일 맞춤을 `toplevel.rs` 로, owner·팝업 부착 대상 선택과 앱 자체 드래그 판정을 `owner.rs` 로 이전. C 는 창 목록 순회·사각형 수집과 Win32/Wayland 호출을 함.
      - **검증**: `wm-rust-test`, 이전 C 와 159,752 조합 대조 불일치 0건.
+  8. **다른 프로세스 창 표시 (`foreign.rs`, `patches/0015-winewayland-foreign-surface.patch`)**:
+     - section 형식·검증·이름·배치와, 그리는 쪽 표면 목록·보이는 쪽 하위 표면 목록(재사용 판정, 겹침 순서, 버퍼 번갈아 쓰기)을 가짐. C 는 section·표면·버퍼를 만들고 부르기만 함.
+     - FFI 에서 HWND 와 C 객체 주소는 `uintptr_t`, 0 은 없음. 객체 해제는 C 몫이고 Rust 는 목록에서 뺀 주소를 돌려줌.
 - **다음 개선·검토 메모**
   - `compositor_fullscreen`이 앱의 일시적 크기 변경으로 조기 해제되는 현상(`window.c` 기존 동작)과 `wayland_learn_work_area()`의 `rcWork` 바 위치 추측 한계는 별도 커밋으로 개선 예정.
   - 배포(CI/Cachix) 연결 시 `wiku/lib/mkWine.nix`에 `moduleAttrs ? (_: { })` 옵션 추가 필요.

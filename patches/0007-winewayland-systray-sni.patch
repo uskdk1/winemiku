@@ -1,5 +1,5 @@
 diff --git a/dlls/winewayland.drv/Makefile.in b/dlls/winewayland.drv/Makefile.in
-index 411d045..48c5798 100644
+index 411d045..ba151ae 100644
 --- a/dlls/winewayland.drv/Makefile.in
 +++ b/dlls/winewayland.drv/Makefile.in
 @@ -1,7 +1,7 @@
@@ -11,7 +11,15 @@ index 411d045..48c5798 100644
  IMPORTS = user32 win32u
  
  VER_FILEDESCRIPTION_STR = "Wine Wayland driver"
-@@ -26,11 +26,13 @@ SOURCES = \
+@@ -12,6 +12,7 @@ SOURCES = \
+ 	cursor-shape-v1.xml \
+ 	display.c \
+ 	dllmain.c \
++	foreign_surface.c \
+ 	fractional-scale-v1.xml \
+ 	opengl.c \
+ 	pointer-constraints-unstable-v1.xml \
+@@ -26,11 +27,13 @@ SOURCES = \
  	wayland_output.c \
  	wayland_pointer.c \
  	wayland_surface.c \
@@ -555,7 +563,7 @@ index 0000000..cec3a44
 +    return STATUS_UNSUCCESSFUL;
 +}
 diff --git a/dlls/winewayland.drv/waylanddrv_main.c b/dlls/winewayland.drv/waylanddrv_main.c
-index 275a390..2f7c6d0 100644
+index 275a390..75857ed 100644
 --- a/dlls/winewayland.drv/waylanddrv_main.c
 +++ b/dlls/winewayland.drv/waylanddrv_main.c
 @@ -35,11 +35,13 @@ char *process_name = NULL;
@@ -572,7 +580,23 @@ index 275a390..2f7c6d0 100644
      .pReleaseKbdTables = WAYLAND_ReleaseKbdTables,
      .pSetCursor = WAYLAND_SetCursor,
      .pSetCursorPos = WAYLAND_SetCursorPos,
-@@ -128,6 +130,8 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
+@@ -92,6 +94,7 @@ static NTSTATUS waylanddrv_unix_init(void *arg)
+     /* Set the user driver functions now so that they are available during
+      * our initialization. We clear them on error. */
+     __wine_set_user_driver(&waylanddrv_funcs, WINE_GDI_DRIVER_VERSION);
++    window_surface_set_foreign_provider(wayland_create_foreign_surface);
+ 
+     wayland_init_process_name();
+ 
+@@ -100,6 +103,7 @@ static NTSTATUS waylanddrv_unix_init(void *arg)
+     return 0;
+ 
+ err:
++    window_surface_set_foreign_provider(NULL);
+     __wine_set_user_driver(NULL, WINE_GDI_DRIVER_VERSION);
+     return STATUS_UNSUCCESSFUL;
+ }
+@@ -128,6 +132,8 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
      waylanddrv_unix_init,
      waylanddrv_unix_read_events,
      waylanddrv_unix_init_clipboard,
@@ -581,7 +605,7 @@ index 275a390..2f7c6d0 100644
  };
  
  C_ASSERT(ARRAYSIZE(__wine_unix_call_funcs) == waylanddrv_unix_func_count);
-@@ -139,6 +143,8 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
+@@ -139,6 +145,8 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
      waylanddrv_unix_init,
      waylanddrv_unix_read_events,
      waylanddrv_unix_init_clipboard,
