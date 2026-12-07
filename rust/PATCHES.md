@@ -53,6 +53,13 @@
   4. **오버레이 팝업·최소화 매핑 정책 (`geom.rs`, `policy.rs`, `patches/0008-winewayland-surface.patch`, `patches/0010-winewayland-window.patch`)**:
      - `can_attach_popup_to_toplevel`(unmanaged 팝업 재부착 방지), `is_standalone_overlay_popup`(독립 알림 팝업 판정), `should_skip_minimized_map`(최소화 미매핑 유지), `compute_overlay_layer_layout`(모니터별 `wlr-layer-shell` 앵커·마진 계산) 추가.
      - **검증**: `wm-rust-test` 전체 28개 단위 테스트 통과, 카카오톡 알림 팝업 배치·중첩 및 트레이 숨김/복귀 확인.
+  5. **owner 그림자 창 (`policy.rs`, `patches/0010-winewayland-window.patch`)**:
+     - `is_owner_shadow` 추가, `ManagedInput.is_owner_shadow` 면 이전에 managed 였어도 비관리. .NET WinForms 식 그림자 폼이 owner 와 따로 떠다니던 문제.
+     - **검증**: `wm-rust-test`, 교보eBook 로그인·종료 팝업 그림자.
+  6. **표면 역할·클릭 통과 결정 (`policy.rs`, `patches/0010-winewayland-window.patch`)**:
+     - `window.c` `wayland_win_data_create_wayland_surface` 의 분기 사슬을 `decide_surface` 로 이전. C 는 입력 수집과 Wayland 호출만 함. 트레이 메뉴 위치는 조회가 값을 소모하므로 `wants_tray_menu_pos` 가 참일 때만 C 가 읽어 넘김. 안 쓰게 된 FFI(`is_overlay_popup`, `should_skip_minimized_map`) 삭제.
+     - **검증**: `wm-rust-test`, 이전 C 분기와 입력 1,048,576 조합 대조 불일치 0건.
+     - **아직 C**: 최대화·전체화면 상태 판정(`wayland_win_data_get_config`), 상태 해제·설정 순서(`wayland_surface_update_state_toplevel`), 팝업 owner 선택(`WAYLAND_WindowPosChanged`).
 - **다음 개선·검토 메모**
   - `compositor_fullscreen`이 앱의 일시적 크기 변경으로 조기 해제되는 현상(`window.c` 기존 동작)과 `wayland_learn_work_area()`의 `rcWork` 바 위치 추측 한계는 별도 커밋으로 개선 예정.
   - 배포(CI/Cachix) 연결 시 `wiku/lib/mkWine.nix`에 `moduleAttrs ? (_: { })` 옵션 추가 필요.

@@ -21,7 +21,7 @@
 | [0011](#0011-win32u-window-from-point-iconic-client) | win32u (`window.c`) | `WindowFromPoint` 데스크톱 폴백 NULL 반환, 최소화(`WS_MINIMIZE`) 창 client rect 비움 |
 | [0012](#0012-win32u-vulkan-present) | win32u (`vulkan.c`, `window.c`) | 빈/숨긴 창 Vulkan present 생략(fence 시그널), 숨기기 전 진행 중 present 대기 (DXVK FIFO 멈춤 방지) |
 | [0013](#0013-uiautomationcore-pattern-properties) | uiautomationcore (`uia_client.c`, `uia_com_client.c`, `uia_ids.c`) | `ValuePattern`·`LegacyIAccessible` 문자열 프로퍼티 및 `GetCurrentPropertyValue` 지원 |
-| [0014](#0014-gdiplus-rotate-line-transform) | gdiplus (`brush.c`) | `GdipRotateLineTransform` 구현 (선형 그라데이션 회전) |
+| [0014](#0014-gdiplus) | gdiplus (`brush.c`, `graphics.c`) | 선형 그라데이션 회전 구현·경계 색 감김, 경로 그라데이션 브러시 변환 |
 | [dxvk 0001](#dxvk-0001-d3d11-auto-generate-mips) | DXVK d3d11 | 큰 이미지를 작게 그릴 때 숨은 mipmap |
 
 ---
@@ -139,6 +139,7 @@ Windows의 UAC는 일반 실행 토큰에서 Administrators를 deny-only로 바�
 - `ConfigureInput`/각 FFI에 `role_generation`을 넘겨 역할 해제(창 숨김·재매핑) 시 Rust 상태도 초기화된다.
 - `SC_MOVE`/`SC_SIZE`/앱 드래그 이동을 `wayland_start_compositor_grab()` 헬퍼로 통합한다.
 - 0×0 빈 창 매핑 방지, owner 없는 팝업의 활성/근접 toplevel 부착, 트레이 메뉴 클릭 직후 layer-shell 전환을 수행한다.
+- 그림자 창(owner 를 사방 64px 이내로 감싸는 테두리 없는 layered 창, `is_owner_shadow`)은 toplevel 이 아니라 owner 의 subsurface 로 붙이고 입력을 받지 않는다. owner 가 화면에 없으면 띄우지 않는다.
 
 **확인**: `wm-rust-test` (`scenario_*`, `role_cleared_by_c_resets_state_on_next_configure`, `size_limits_ffi_resets_cache_for_new_toplevel` 등).
 
@@ -196,7 +197,7 @@ Windows의 UAC는 일반 실행 토큰에서 Administrators를 deny-only로 바�
 
 ---
 
-## 0014 gdiplus-rotate-line-transform
+## 0014 gdiplus
 
 **문제**: 교보eBook(.NET Framework) 리더가 그림자를 그리다 `System.NotImplementedException: LinearGradientBrush.RotateTransform`으로 종료한다.
 
@@ -205,6 +206,11 @@ Windows의 UAC는 일반 실행 토큰에서 Administrators를 deny-only로 바�
 **수정** (`dlls/gdiplus/brush.c`): 다른 변환 함수처럼 `GdipRotateMatrix(&brush->transform, ...)`를 호출한다.
 
 **확인**: 교보eBook의 이용안내 창이 예외 없이 뜬다 (2026-12-07).
+
+**그림자가 깨져 보이던 문제** (2026-12-08, `dlls/gdiplus/graphics.c`)
+- 모서리: 경로 그라데이션 브러시를 `GdipSetPathGradientTransform` 으로 옮겨 네 곳을 칠하는데 변환이 무시돼 왼쪽 위만 그려졌다. 브러시 경로와 중심점에 변환을 적용한다.
+- 얇은 진한 선: 90도 회전한 선형 그라데이션은 시작점의 위치가 부동소수점 오차로 0 바로 아래가 되어 끝 색으로 감겼다. 끝에 붙은 값은 시작으로 본다.
+- 확인: 앱과 같은 순서로 그린 그림자의 불투명도 (모서리 `57 0 0 0` → `57 60 64 60`, 위쪽 바깥 줄 `100` → `0`)와 교보eBook 화면.
 
 ---
 

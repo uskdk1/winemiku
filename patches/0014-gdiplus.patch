@@ -1,0 +1,85 @@
+diff --git a/dlls/gdiplus/brush.c b/dlls/gdiplus/brush.c
+index 1972262..cbd9b8a 100644
+--- a/dlls/gdiplus/brush.c
++++ b/dlls/gdiplus/brush.c
+@@ -2222,15 +2222,10 @@ GpStatus WINGDIPAPI GdipGetLineRectI(GpLineGradient *brush, GpRect *rect)
+ GpStatus WINGDIPAPI GdipRotateLineTransform(GpLineGradient* brush,
+     REAL angle, GpMatrixOrder order)
+ {
+-    static int calls;
+-
+     TRACE("(%p,%0.2f,%u)\n", brush, angle, order);
+ 
+     if(!brush || brush->brush.bt != BrushTypeLinearGradient)
+         return InvalidParameter;
+ 
+-    if(!(calls++))
+-        FIXME("(%p, %.2f, %d) stub\n", brush, angle, order);
+-
+-    return NotImplemented;
++    return GdipRotateMatrix(&brush->transform, angle, order);
+ }
+diff --git a/dlls/gdiplus/graphics.c b/dlls/gdiplus/graphics.c
+index 93b44f6..356a7b2 100644
+--- a/dlls/gdiplus/graphics.c
++++ b/dlls/gdiplus/graphics.c
+@@ -793,6 +793,9 @@ static ARGB blend_line_gradient(GpLineGradient* brush, REAL position)
+     {
+         position = fmodf(position, 1.0f);
+         if (position < 0.0f) position += 1.0f;
++        /* a rounding error just below the start (e.g. after a 90 degree rotation)
++         * must not wrap around to the end color */
++        if (position > 1.0f - 1e-4f) position = 0.0f;
+     }
+     else /* WrapModeFlip* */
+     {
+@@ -1650,7 +1653,6 @@ static GpStatus brush_fill_pixels(GpGraphics *graphics, GpBrush *brush,
+         INT min_y, max_y, min_x, max_x;
+         INT x, y;
+         ARGB outer_color;
+-        static BOOL transform_fixme_once;
+ 
+         if (fill->focus.X != 0.0 || fill->focus.Y != 0.0)
+         {
+@@ -1680,22 +1682,22 @@ static GpStatus brush_fill_pixels(GpGraphics *graphics, GpBrush *brush,
+                 FIXME("path gradient preset blend not implemented\n");
+         }
+ 
+-        if (!transform_fixme_once)
+-        {
+-            BOOL is_identity=TRUE;
+-            GdipIsMatrixIdentity(&fill->transform, &is_identity);
+-            if (!is_identity)
+-            {
+-                FIXME("path gradient transform not implemented\n");
+-                transform_fixme_once = TRUE;
+-            }
+-        }
+-
+         stat = GdipClonePath(fill->path, &flat_path);
+ 
+         if (stat != Ok)
+             return stat;
+ 
++        /* the brush transform maps the brush path and center point to world coordinates */
++        center_point = fill->center;
++        stat = GdipTransformPath(flat_path, &fill->transform);
++        if (stat == Ok)
++            stat = GdipTransformMatrixPoints(&fill->transform, &center_point, 1);
++        if (stat != Ok)
++        {
++            GdipDeletePath(flat_path);
++            return stat;
++        }
++
+         stat = get_graphics_transform(graphics, WineCoordinateSpaceGdiDevice,
+             CoordinateSpaceWorld, &world_to_device);
+         if (stat == Ok)
+@@ -1704,7 +1706,6 @@ static GpStatus brush_fill_pixels(GpGraphics *graphics, GpBrush *brush,
+ 
+             if (stat == Ok)
+             {
+-                center_point = fill->center;
+                 stat = GdipTransformMatrixPoints(&world_to_device, &center_point, 1);
+             }
+ 

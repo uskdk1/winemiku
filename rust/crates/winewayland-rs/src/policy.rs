@@ -10,6 +10,9 @@ use wine_ffi::ffi_guard;
 /// 비관리 팝업이 인접 toplevel에 붙을 수 있는 최대 여유 거리 (px).
 pub const POPUP_OWNER_SLACK: i32 = 16;
 
+/// 그림자 창이 owner 보다 한쪽으로 더 클 수 있는 최대 폭 (px).
+pub const SHADOW_MAX_MARGIN: i32 = 64;
+
 // Win32 GWL_STYLE 상수 (Windows ABI 고정값)
 pub const WS_POPUP: u32 = 0x8000_0000;
 pub const WS_CHILD: u32 = 0x4000_0000;
@@ -43,10 +46,15 @@ pub struct ManagedInput {
     pub is_active: u32,
     pub has_owned_popups: u32,
     pub was_managed: u32,
+    pub is_owner_shadow: u32,
 }
 
 /// `window.c`의 `is_window_managed()` + `keep_managed`와 동일한 판단.
 pub fn decide_window_managed(input: ManagedInput) -> bool {
+    // 그림자 창은 이전에 managed 였어도 toplevel 로 남기지 않는다
+    if input.is_owner_shadow != 0 {
+        return false;
+    }
     let base = decide_window_managed_base(input);
     if !base && (input.style & WS_VISIBLE) != 0 {
         input.was_managed != 0
@@ -125,6 +133,42 @@ pub fn decide_window_managed_base(input: ManagedInput) -> bool {
 /// `window.c`의 `data->resizeable` 판정.
 pub fn decide_window_resizeable(style: u32) -> bool {
     (style & (WS_THICKFRAME | WS_MAXIMIZE | WS_MAXIMIZEBOX)) != 0
+}
+
+/// owner 를 사방에서 감싸는 테두리 없는 layered 창 = owner 의 그림자.
+///
+/// `WS_POPUP`/`WS_CHILD` 도 `WS_EX_TRANSPARENT` 도 없이 per-pixel alpha 만 쓰는 그림자 폼
+/// (.NET WinForms 드롭 섀도우 등)은 toplevel 이 되면 owner 와 따로 떠다닌다.
+/// owner 가 있는 창에만 호출한다.
+pub fn is_owner_shadow(style: u32, ex_style: u32, rect: RawRect, owner_rect: RawRect) -> bool {
+    if (ex_style & WS_EX_LAYERED) == 0 || (ex_style & WS_EX_APPWINDOW) != 0 {
+        return false;
+    }
+    if (style & WS_CAPTION) == WS_CAPTION || (style & (WS_THICKFRAME | WS_SYSMENU)) != 0 {
+        return false;
+    }
+    if owner_rect.left >= owner_rect.right || owner_rect.top >= owner_rect.bottom {
+        return false;
+    }
+    let margins = [
+        owner_rect.left.saturating_sub(rect.left),
+        owner_rect.top.saturating_sub(rect.top),
+        rect.right.saturating_sub(owner_rect.right),
+        rect.bottom.saturating_sub(owner_rect.bottom),
+    ];
+    margins.iter().all(|m| (0..=SHADOW_MAX_MARGIN).contains(m)) && margins.iter().any(|m| *m > 0)
+}
+
+#[no_mangle]
+pub extern "C" fn winewayland_policy_is_owner_shadow(
+    style: u32,
+    ex_style: u32,
+    rect: RawRect,
+    owner_rect: RawRect,
+) -> i32 {
+    ffi_guard("winewayland_policy_is_owner_shadow", 0, || {
+        i32::from(is_owner_shadow(style, ex_style, rect, owner_rect))
+    })
 }
 
 /// 비관리 팝업을 후보 toplevel의 subsurface로 부착해도 되는지 판정한다.
@@ -213,39 +257,133 @@ pub fn is_standalone_overlay_popup(
         && (ex_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) != 0
 }
 
-#[no_mangle]
-pub extern "C" fn winewayland_policy_is_overlay_popup(
-    managed: i32,
-    has_owner_surface: i32,
-    style: u32,
-    ex_style: u32,
-) -> i32 {
-    ffi_guard("winewayland_policy_is_overlay_popup", 0, || {
-        if is_standalone_overlay_popup(managed != 0, has_owner_surface != 0, style, ex_style) {
-            1
-        } else {
-            0
-        }
-    })
-}
-
 /// 아직 화면에 매핑되지 않은 창(`!has_active_role`)이 `WS_MINIMIZE` 상태로 표시될 때
 /// (예: 트레이에 숨은 창에 `SW_SHOWMINNOACTIVE` 호출) Wayland toplevel 생성을 건너뛸지 판정한다.
 pub fn should_skip_minimized_map(style: u32, has_active_role: bool) -> bool {
     (style & WS_MINIMIZE) != 0 && !has_active_role
 }
 
+/// `enum wayland_surface_role` (`waylanddrv.h`) 와 같은 값.
+pub const ROLE_NONE: u32 = 0;
+pub const ROLE_TOPLEVEL: u32 = 1;
+pub const ROLE_SUBSURFACE: u32 = 2;
+pub const ROLE_LAYER: u32 = 3;
+
+/// 창의 Wayland 표면 종류를 정하는 데 필요한 사실들. 불리언은 0/1.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SurfaceInput {
+    pub style: u32,
+    pub ex_style: u32,
+    pub window_rect: RawRect,
+    pub layered_attribs_set: u32,
+    pub managed: u32,
+    pub is_owner_shadow: u32,
+    /// 화면에 있는(역할 있는) owner 표면이 있음
+    pub has_owner_surface: u32,
+    pub has_layer_shell: u32,
+    /// 지금 살아 있는 역할 객체가 있음
+    pub has_active_role: u32,
+    /// 그중 layer surface (생성 대기 포함)
+    pub has_active_layer: u32,
+    pub active_layer_is_overlay: u32,
+    /// 트레이 메뉴 위치를 얻었음. `wants_tray_menu_pos` 가 참일 때만 조회한다
+    pub has_tray_menu_pos: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SurfaceDecision {
+    pub role: u32,
+    pub overlay_layer: u32,
+    /// 입력을 받지 않고 아래 창으로 통과시킨다
+    pub click_through: u32,
+}
+
+/// 보이지 않거나 크기가 없거나, 숨은 채 최소화로 표시되는 창은 띄우지 않는다.
+/// 빈 창은 toplevel 이 되면 컴포지터가 크기를 정해 버리고(Delphi 의 0x0 TApplication),
+/// 최소화를 무시하는 컴포지터에서는 최소화 창이 그대로 나타난다.
+fn is_unmappable(input: &SurfaceInput) -> bool {
+    let visible = (input.style & WS_VISIBLE) != 0
+        && ((input.ex_style & WS_EX_LAYERED) == 0 || input.layered_attribs_set != 0);
+    let rect = input.window_rect;
+    !visible
+        || rect.left >= rect.right
+        || rect.top >= rect.bottom
+        || should_skip_minimized_map(input.style, input.has_active_role != 0)
+}
+
+/// 트레이 아이콘 클릭 직후의 첫 팝업(트레이 메뉴)이 될 수 있는 창인지.
+/// 위치 조회는 값을 소모하므로 이 조건일 때만 한다.
+pub fn wants_tray_menu_pos(input: &SurfaceInput) -> bool {
+    !is_unmappable(input)
+        && input.has_active_layer == 0
+        && input.managed == 0
+        && input.has_layer_shell != 0
+        && (input.style & (WS_POPUP | WS_CHILD)) == WS_POPUP
+        && (input.ex_style & WS_EX_TRANSPARENT) == 0
+}
+
+fn decide_surface_role(input: &SurfaceInput) -> (u32, bool) {
+    let click_through_overlay =
+        (input.ex_style & (WS_EX_LAYERED | WS_EX_TRANSPARENT)) == (WS_EX_LAYERED | WS_EX_TRANSPARENT);
+
+    if is_unmappable(input) {
+        return (ROLE_NONE, false);
+    }
+    // 이미 layer surface 면 그대로
+    if input.has_active_layer != 0 {
+        return (ROLE_LAYER, input.active_layer_is_overlay != 0);
+    }
+    // 트레이 메뉴는 클릭한 자리에 layer surface 로
+    if wants_tray_menu_pos(input) && input.has_tray_menu_pos != 0 {
+        return (ROLE_LAYER, false);
+    }
+    if input.has_owner_surface != 0 {
+        return (ROLE_SUBSURFACE, false);
+    }
+    // owner 가 화면에 없는 그림자는 감쌀 대상이 없다
+    if input.is_owner_shadow != 0 {
+        return (ROLE_NONE, false);
+    }
+    // owner 없는 topmost 팝업(알림 토스트)은 위치를 지정할 수 있는 overlay layer 로
+    if input.has_layer_shell != 0
+        && is_standalone_overlay_popup(input.managed != 0, false, input.style, input.ex_style)
+    {
+        return (ROLE_LAYER, true);
+    }
+    // 자식·장식 창은 owner 가 없어도 독립 창이 되면 안 된다
+    if input.managed == 0 && ((input.style & WS_CHILD) != 0 || click_through_overlay) {
+        return (ROLE_NONE, false);
+    }
+    (ROLE_TOPLEVEL, false)
+}
+
+/// 창의 표면 종류와 입력 통과 여부를 정한다.
+pub fn decide_surface(input: &SurfaceInput) -> SurfaceDecision {
+    let (role, overlay_layer) = decide_surface_role(input);
+    // 클릭 통과: layered+transparent 창(Windows 와 같음)과 owner 위에 겹치는 그림자
+    let click_through = input.is_owner_shadow != 0
+        || (input.ex_style & (WS_EX_LAYERED | WS_EX_TRANSPARENT))
+            == (WS_EX_LAYERED | WS_EX_TRANSPARENT);
+    SurfaceDecision {
+        role,
+        overlay_layer: u32::from(overlay_layer),
+        click_through: u32::from(click_through),
+    }
+}
+
 #[no_mangle]
-pub extern "C" fn winewayland_policy_should_skip_minimized_map(
-    style: u32,
-    has_active_role: i32,
-) -> i32 {
-    ffi_guard("winewayland_policy_should_skip_minimized_map", 0, || {
-        if should_skip_minimized_map(style, has_active_role != 0) {
-            1
-        } else {
-            0
-        }
+pub extern "C" fn winewayland_policy_wants_tray_menu_pos(input: SurfaceInput) -> i32 {
+    ffi_guard("winewayland_policy_wants_tray_menu_pos", 0, || {
+        i32::from(wants_tray_menu_pos(&input))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn winewayland_policy_decide_surface(input: SurfaceInput) -> SurfaceDecision {
+    ffi_guard("winewayland_policy_decide_surface", SurfaceDecision::default(), || {
+        decide_surface(&input)
     })
 }
 
@@ -292,6 +430,106 @@ mod tests {
             ..Default::default()
         };
         assert!(!decide_window_managed(overlay));
+    }
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RawRect {
+        RawRect { left, top, right, bottom }
+    }
+
+    fn shown(style: u32, ex_style: u32) -> SurfaceInput {
+        SurfaceInput {
+            style: style | WS_VISIBLE,
+            ex_style,
+            window_rect: rect(10, 10, 110, 110),
+            layered_attribs_set: 1,
+            has_layer_shell: 1,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn hidden_empty_or_minimized_windows_get_no_role() {
+        let base = shown(WS_CAPTION, 0);
+        assert_eq!(decide_surface(&base).role, ROLE_TOPLEVEL);
+        let hidden = SurfaceInput { style: WS_CAPTION, ..base };
+        let empty = SurfaceInput { window_rect: rect(0, 0, 0, 0), ..base };
+        let unset_layered = SurfaceInput { ex_style: WS_EX_LAYERED, layered_attribs_set: 0, ..base };
+        let minimized = SurfaceInput { style: base.style | WS_MINIMIZE, ..base };
+        for input in [hidden, empty, unset_layered, minimized] {
+            assert_eq!(decide_surface(&input).role, ROLE_NONE);
+        }
+        // 이미 떠 있던 창의 최소화는 그대로 둔다
+        let mapped = SurfaceInput { has_active_role: 1, ..minimized };
+        assert_eq!(decide_surface(&mapped).role, ROLE_TOPLEVEL);
+    }
+
+    #[test]
+    fn tray_menu_position_is_only_asked_for_unmanaged_popups() {
+        let menu = shown(WS_POPUP, 0);
+        assert!(wants_tray_menu_pos(&menu));
+        assert!(!wants_tray_menu_pos(&SurfaceInput { managed: 1, ..menu }));
+        assert!(!wants_tray_menu_pos(&SurfaceInput { has_layer_shell: 0, ..menu }));
+        assert!(!wants_tray_menu_pos(&SurfaceInput { has_active_layer: 1, ..menu }));
+        assert!(!wants_tray_menu_pos(&shown(WS_POPUP, WS_EX_TRANSPARENT)));
+        let placed = SurfaceInput { has_tray_menu_pos: 1, has_owner_surface: 1, ..menu };
+        assert_eq!(decide_surface(&placed).role, ROLE_LAYER);
+        assert_eq!(decide_surface(&placed).overlay_layer, 0);
+    }
+
+    #[test]
+    fn role_follows_layer_owner_toast_and_decoration_rules() {
+        let layer = SurfaceInput { has_active_layer: 1, active_layer_is_overlay: 1, ..shown(WS_POPUP, 0) };
+        assert_eq!(decide_surface(&layer).role, ROLE_LAYER);
+        assert_eq!(decide_surface(&layer).overlay_layer, 1);
+        let owned = SurfaceInput { has_owner_surface: 1, ..shown(WS_POPUP, 0) };
+        assert_eq!(decide_surface(&owned).role, ROLE_SUBSURFACE);
+        let toast = shown(WS_POPUP, WS_EX_TOPMOST | WS_EX_TOOLWINDOW);
+        assert_eq!(decide_surface(&toast).role, ROLE_LAYER);
+        assert_eq!(decide_surface(&toast).overlay_layer, 1);
+        assert_eq!(decide_surface(&shown(WS_CHILD, 0)).role, ROLE_NONE);
+        let clickthrough = shown(WS_POPUP, WS_EX_LAYERED | WS_EX_TRANSPARENT);
+        assert_eq!(decide_surface(&clickthrough), SurfaceDecision { role: ROLE_NONE, overlay_layer: 0, click_through: 1 });
+    }
+
+    #[test]
+    fn owner_shadow_attaches_to_owner_or_stays_hidden_and_takes_no_input() {
+        let shadow = SurfaceInput { is_owner_shadow: 1, ..shown(0, WS_EX_LAYERED) };
+        assert_eq!(decide_surface(&shadow), SurfaceDecision { role: ROLE_NONE, overlay_layer: 0, click_through: 1 });
+        let attached = SurfaceInput { has_owner_surface: 1, ..shadow };
+        assert_eq!(decide_surface(&attached), SurfaceDecision { role: ROLE_SUBSURFACE, overlay_layer: 0, click_through: 1 });
+    }
+
+    #[test]
+    fn layered_window_surrounding_owner_is_its_shadow() {
+        // 교보eBook 로그인 창(455x716)과 그 그림자(사방 15px) 실측값
+        let owner = rect(221, 0, 676, 716);
+        let shadow = rect(206, -15, 691, 731);
+        assert!(is_owner_shadow(0x1601_0000, 0x0009_0000, shadow, owner));
+        // 이전에 managed 였어도 비관리
+        let input = ManagedInput {
+            style: 0x1601_0000,
+            ex_style: 0x0009_0000,
+            was_managed: 1,
+            is_owner_shadow: 1,
+            ..Default::default()
+        };
+        assert!(!decide_window_managed(input));
+    }
+
+    #[test]
+    fn ordinary_owned_windows_are_not_shadows() {
+        let owner = rect(100, 100, 500, 500);
+        let around = rect(90, 90, 510, 510);
+        let layered = WS_EX_LAYERED;
+        // layered 가 아니거나 제목줄·크기 조절 테두리·APPWINDOW 가 있으면 일반 창
+        assert!(!is_owner_shadow(WS_VISIBLE, 0, around, owner));
+        assert!(!is_owner_shadow(WS_CAPTION, layered, around, owner));
+        assert!(!is_owner_shadow(WS_THICKFRAME, layered, around, owner));
+        assert!(!is_owner_shadow(WS_VISIBLE, layered | WS_EX_APPWINDOW, around, owner));
+        // owner 와 같은 크기, 한 변이 안쪽, 너무 큰 창(전체 화면 가림막)은 그림자가 아니다
+        assert!(!is_owner_shadow(WS_VISIBLE, layered, owner, owner));
+        assert!(!is_owner_shadow(WS_VISIBLE, layered, rect(110, 90, 510, 510), owner));
+        assert!(!is_owner_shadow(WS_VISIBLE, layered, rect(0, 0, 1920, 1080), owner));
     }
 
     #[test]
