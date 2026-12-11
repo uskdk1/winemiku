@@ -251,15 +251,16 @@ pub struct Events {
 }
 
 impl Events {
+    /// 토큰 출력이 NULL 이어도 등록한다 (해제하지 않을 이벤트에 NULL 을 넘기는 앱이 있다: Google Drive.
+    /// 진짜 WebView2 는 허용하고, E_POINTER 를 돌려주면 Drive 는 치명 오류로 보고 재시작을 반복했다)
     pub unsafe fn add(&self, name: &'static str, handler: *mut c_void, token: *mut EventRegistrationToken) -> HRESULT {
-        if token.is_null() {
-            return E_POINTER;
-        }
         let Some(h) = ComPtr::from_borrowed(handler) else { return E_INVALIDARG };
         let id = self.next.get() + 1;
         self.next.set(id);
         self.map.borrow_mut().entry(name).or_default().push((id, h));
-        (*token).value = id;
+        if !token.is_null() {
+            (*token).value = id;
+        }
         S_OK
     }
 

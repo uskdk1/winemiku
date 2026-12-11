@@ -113,6 +113,75 @@ pub fn cursor_to_idc(name: &str) -> u16 {
     }
 }
 
+/// %XX 풀기 (UTF-8 이 아니면 None)
+pub fn percent_decode(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let h = s.get(i + 1..i + 3)?;
+            out.push(u8::from_str_radix(h, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// 파일 URL 경로 부분으로 쓸 수 있게 %XX 로 감싸기 ('/' 와 안전한 문자는 그대로)
+pub fn percent_encode_path(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    for &c in s.as_bytes() {
+        if c.is_ascii_alphanumeric() || b"/-._~!$&'()*+,;=:@".contains(&c) {
+            o.push(c as char);
+        } else {
+            o.push_str(&format!("%{c:02X}"));
+        }
+    }
+    o
+}
+
+/// 윈도 드라이브 ↔ 유닉스 경로 대응 (Wine 의 dosdevices). 예: ('C', "/home/u/.wine/drive_c"), ('Z', "/")
+pub type DriveMap = [(char, String)];
+
+/// 앱의 `file:///C:/a%20b/x.html?q#f` → 엔진용 `file:///…/drive_c/a%20b/x.html?q#f`. 파일 URL 이 아니거나 모르는 드라이브면 None
+pub fn win_file_uri_to_unix(uri: &str, drives: &DriveMap) -> Option<String> {
+    let rest = uri.strip_prefix("file:///").or_else(|| uri.strip_prefix("file://localhost/"))?;
+    let split = rest.find(['?', '#']).unwrap_or(rest.len());
+    let (path, tail) = rest.split_at(split);
+    let path = percent_decode(path)?;
+    let mut ch = path.chars();
+    let letter = ch.next()?.to_ascii_uppercase();
+    if ch.next()? != ':' {
+        return None;
+    }
+    let after = ch.as_str().replace('\\', "/");
+    let root = &drives.iter().find(|(l, _)| *l == letter)?.1;
+    let unix = format!("{}/{}", root.trim_end_matches('/'), after.trim_start_matches('/'));
+    Some(format!("file://{}{tail}", percent_encode_path(&unix)))
+}
+
+/// 엔진의 `file:///…/drive_c/x.html` → 앱에 보여 줄 `file:///C:/x.html`. 대응하는 드라이브가 없으면 None
+/// (가장 긴 유닉스 경로가 맞는 드라이브를 고른다: Z: 는 "/" 라 모든 경로에 맞으므로)
+pub fn unix_file_uri_to_win(uri: &str, drives: &DriveMap) -> Option<String> {
+    let rest = uri.strip_prefix("file://")?;
+    let split = rest.find(['?', '#']).unwrap_or(rest.len());
+    let (path, tail) = rest.split_at(split);
+    let path = percent_decode(path)?;
+    let (letter, root) = drives
+        .iter()
+        .filter(|(_, r)| {
+            let r = r.trim_end_matches('/');
+            path == r || path.starts_with(&format!("{r}/"))
+        })
+        .max_by_key(|(_, r)| r.trim_end_matches('/').len())?;
+    let after = &path[root.trim_end_matches('/').len()..];
+    Some(format!("file:///{letter}:{}{tail}", percent_encode_path(if after.is_empty() { "/" } else { after })))
+}
+
 /// 문자열 → JSON 문자열 리터럴
 pub fn json_string(s: &str) -> String {
     let mut o = String::with_capacity(s.len() + 2);
@@ -202,6 +271,26 @@ mod tests {
         assert_eq!(scancode_to_keycode(0x1e, false), 38); // A → KEY_A(30)+8
         assert_eq!(scancode_to_keycode(0x4b, true), 113); // Left → KEY_LEFT(105)+8
         assert_eq!(scancode_to_keycode(0, false), 0);
+    }
+
+    #[test]
+    fn file_uris() {
+        let d = vec![('C', "/p/drive_c".to_string()), ('Z', "/".to_string())];
+        let app = "file:///C:/Program%20Files/Google/Drive%20File%20System/134.0.1.0/html/home_dialog_ko.html";
+        let eng = win_file_uri_to_unix(app, &d).unwrap();
+        assert_eq!(eng, "file:///p/drive_c/Program%20Files/Google/Drive%20File%20System/134.0.1.0/html/home_dialog_ko.html");
+        assert_eq!(unix_file_uri_to_win(&eng, &d).unwrap(), app);
+        // 쿼리·조각 보존, 역슬래시, 소문자 드라이브, 한글
+        assert_eq!(
+            win_file_uri_to_unix("file:///c:\\dir\\한글.html?x=1#y", &d).unwrap(),
+            "file:///p/drive_c/dir/%ED%95%9C%EA%B8%80.html?x=1#y"
+        );
+        // drive_c 밖은 Z:
+        assert_eq!(unix_file_uri_to_win("file:///tmp/a.html", &d).unwrap(), "file:///Z:/tmp/a.html");
+        // 파일 URL 이 아니거나 모르는 드라이브
+        assert_eq!(win_file_uri_to_unix("https://x/", &d), None);
+        assert_eq!(win_file_uri_to_unix("file:///D:/x", &d), None);
+        assert_eq!(unix_file_uri_to_win("https://x/", &d), None);
     }
 
     #[test]

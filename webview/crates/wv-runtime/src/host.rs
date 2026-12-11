@@ -111,6 +111,31 @@ pub fn unix_path(win: &str) -> Option<String> {
     }
 }
 
+/// 이 prefix 의 드라이브 문자 → 유닉스 경로 (처음 쓸 때 한 번 만든다)
+pub fn drive_map() -> &'static [(char, String)] {
+    static MAP: std::sync::OnceLock<Vec<(char, String)>> = std::sync::OnceLock::new();
+    MAP.get_or_init(|| {
+        let mask = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
+        (0..26u8)
+            .filter(|i| mask & (1 << i) != 0)
+            .filter_map(|i| {
+                let l = (b'A' + i) as char;
+                unix_path(&format!("{l}:\\")).map(|p| (l, p))
+            })
+            .collect()
+    })
+}
+
+/// 앱 URI → 엔진 URI (윈도 파일 URL 만 바뀐다)
+pub fn uri_to_engine(uri: &str) -> String {
+    wv_proto::conv::win_file_uri_to_unix(uri, drive_map()).unwrap_or_else(|| uri.to_string())
+}
+
+/// 엔진 URI → 앱 URI (유닉스 파일 URL 만 바뀐다)
+pub fn uri_to_app(uri: &str) -> String {
+    wv_proto::conv::unix_file_uri_to_win(uri, drive_map()).unwrap_or_else(|| uri.to_string())
+}
+
 /// 유닉스 경로 → Wine 의 Z: 경로
 pub fn z_path(unix: &str) -> String {
     format!("Z:{}", unix.replace('/', "\\"))

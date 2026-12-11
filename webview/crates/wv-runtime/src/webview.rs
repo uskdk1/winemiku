@@ -3,7 +3,7 @@
 //! 호스트(wm-webview-host)가 연결돼 있으면 요청을 보내고, 호스트 이벤트([`on_host`])를 WebView2 이벤트로 바꾼다.
 //! 호스트가 없으면 탐색 이벤트 순서만 흉내 내고 스크립트는 "null" 을 돌려준다 (시험용).
 
-use crate::host::HostConn;
+use crate::host::{uri_to_app, uri_to_engine, HostConn};
 use crate::surface::Surface;
 use crate::{args, env, settings, ui};
 use std::cell::{Cell, RefCell};
@@ -232,7 +232,7 @@ unsafe extern "system" fn navigate(this: *mut c_void, uri: LPCWSTR) -> HRESULT {
     let w = me(this);
     let nav = w.next_nav_id();
     if w.conn.is_some() {
-        w.send(ToHost::Navigate { view: w.view, nav, uri });
+        w.send(ToHost::Navigate { view: w.view, nav, uri: uri_to_engine(&uri) });
     } else {
         fake_navigation(this, nav, uri);
     }
@@ -369,11 +369,11 @@ pub fn on_host(conn: u32, m: ToClient) {
     match m {
         ToClient::Frame { seq, shm, width, height, stride, .. } => w.surface.show_frame(seq, &shm, width, height, stride),
         ToClient::NavigationStarting { nav, decision, uri, user_initiated, redirected, .. } => {
-            let allow = navigation_starting(this, nav, &uri, user_initiated, redirected);
+            let allow = navigation_starting(this, nav, &uri_to_app(&uri), user_initiated, redirected);
             w.send(ToHost::Decide { view, decision, allow });
         }
         ToClient::SourceChanged { uri, new_document, .. } => {
-            *w.source.borrow_mut() = uri;
+            *w.source.borrow_mut() = uri_to_app(&uri);
             source_changed(this, new_document);
         }
         ToClient::ContentLoading { nav, .. } => content_loading(this, nav),
@@ -409,7 +409,7 @@ pub fn on_host(conn: u32, m: ToClient) {
                 unsafe { com_call!(h.as_ptr(), ICoreWebView2ExecuteScriptCompletedHandler, Invoke, S_OK, s.as_ptr()) };
             }
         }
-        ToClient::WebMessage { source, json, .. } => args::with(args::WebMessage { source, json }, |a| {
+        ToClient::WebMessage { source, json, .. } => args::with(args::WebMessage { source: uri_to_app(&source), json }, |a| {
             fire!(w.events, "WebMessageReceived", ICoreWebView2WebMessageReceivedEventHandler, this, a)
         }),
         ToClient::NewWindowRequested { uri, .. } => wvlog!("미구현 NewWindowRequested {uri}"),
