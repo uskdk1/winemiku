@@ -133,6 +133,8 @@
         wine-miku = winemiku.wine-full;
         # 패치가 건드리는 모듈만 빌드한 결과 (dll·so·wineserver)
         wine-miku-modules = winemiku.modules;
+        # WebView2 → WebKit 번역 계층(webview/)이 쓰는 WPE WebKit
+        wpewebkit = pkgs.callPackage ./webview/nix/wpewebkit.nix { };
       };
 
       # 개발 셸: wine 빌드 의존성 전부 + Rust 툴체인 + 실행용 vanilla wine + 헬퍼 함수
@@ -158,6 +160,27 @@
             source ${./scripts/dev.sh}
           '';
         });
+
+        # WebView2 → WebKit 번역 계층 개발 셸 (webview/):
+        # Windows PE DLL(x86_64-pc-windows-gnu)과 리눅스 호스트를 같은 cargo 로 빌드한다
+        webview = pkgs.mkShell {
+          nativeBuildInputs = [
+            pkgs.git
+            pkgs.pkgsCross.mingwW64.buildPackages.rustc
+            pkgs.pkgsCross.mingwW64.buildPackages.gcc
+            pkgs.cargo
+            pkgs.clippy
+            pkgs.rustfmt
+            pkgs.rust-analyzer
+            pkgs.pkg-config
+          ];
+          # mingw pthread 는 Windows 대상 링크에만 (buildInputs 에 두면 리눅스 링크에 섞인다)
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER = "x86_64-w64-mingw32-gcc";
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS = "-L native=${pkgs.pkgsCross.mingwW64.windows.pthreads}/lib";
+          shellHook = ''
+            source ${./scripts/dev.sh}
+          '';
+        };
 
         # 경량 개발 셸: patches/ 변경 시 wine-miku-modules 재빌드 없이 Rust 테스트·wm-build 즉시 실행
         rust = wine-vanilla.overrideAttrs (o: {

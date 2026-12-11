@@ -1,0 +1,45 @@
+# WPE WebKit(webview/nix/wpewebkit.nix)을 빌드해서 winemiku.cachix.org 에 올린다.
+# nixpkgs 캐시에 없는 큰 빌드(4코어 러너에서 수 시간)라 build.yml 과 분리했다:
+#  - WPE 정의나 flake.lock 이 바뀔 때만 돈다 (webview/ 의 다른 코드 변경으로는 안 돈다)
+#  - 새 푸시가 와도 진행 중인 빌드를 취소하지 않는다
+#  - 러너 기본 여유 디스크(약 14GB)로는 모자라 미리 설치된 도구를 지운다
+name: wpewebkit
+
+on:
+  push:
+    branches: [webview-webkit]
+    paths:
+      - flake.lock
+      - webview/nix/**
+      - .github/workflows/wpewebkit.yml
+  workflow_dispatch:
+
+concurrency:
+  group: wpewebkit-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/share/boost /usr/local/share/powershell
+          sudo docker image prune --all --force || true
+          df -h /
+
+      - uses: actions/checkout@v4
+
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            accept-flake-config = true
+
+      - uses: cachix/cachix-action@v16
+        with:
+          name: winemiku
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+
+      - name: Build
+        run: nix build --print-build-logs .#wpewebkit

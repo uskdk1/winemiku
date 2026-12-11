@@ -6,13 +6,14 @@ name: build
 
 on:
   push:
-    branches: [master, rustwaylanddrv]
+    branches: [master, rustwaylanddrv, webview-webkit]
     paths:
       - flake.nix
       - flake.lock
       - patches/**
       - rust/**
       - scripts/**
+      - webview/**
       - .github/workflows/build.yml
   pull_request:
     paths:
@@ -21,6 +22,7 @@ on:
       - patches/**
       - rust/**
       - scripts/**
+      - webview/**
   workflow_dispatch:
 
 concurrency:
