@@ -38,7 +38,7 @@ pub struct WebView {
     script_handlers: RefCell<HashMap<u64, ComPtr>>,
     cookie_handlers: RefCell<HashMap<u64, ComPtr>>,
     scripts: RefCell<Vec<(String, String)>>,
-    host_objects: RefCell<Vec<String>>,
+    host_objects: crate::dispatch::HostObjects,
     resource_filters: RefCell<Vec<(String, COREWEBVIEW2_WEB_RESOURCE_CONTEXT)>>,
     virtual_hosts: RefCell<Vec<(String, String, COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND)>>,
     events: Events,
@@ -359,7 +359,8 @@ pub fn on_host(conn: u32, m: ToClient) {
         | ToClient::WindowCloseRequested { view }
         | ToClient::Cursor { view, .. }
         | ToClient::ProcessFailed { view, .. }
-        | ToClient::Cookies { view, .. } => *view,
+        | ToClient::Cookies { view, .. }
+        | ToClient::HostCall { view, .. } => *view,
     };
     let Some(p) = VIEWS.with(|v| v.borrow().get(&(conn, view)).copied()) else { return };
     let this = p as *mut c_void;
@@ -418,6 +419,10 @@ pub fn on_host(conn: u32, m: ToClient) {
         }
         ToClient::Cursor { name, .. } => w.surface.set_cursor(&name),
         ToClient::ProcessFailed { reason, .. } => wvlog!("웹 프로세스 실패 {reason} (ProcessFailed 미구현)"),
+        ToClient::HostCall { req, json, .. } => {
+            let reply = w.host_objects.handle(&json);
+            w.send(ToHost::HostReply { view, req, json: reply });
+        }
         ToClient::Cookies { req, cookies, .. } => {
             wvlog!("쿠키 {}개 받음", cookies.len());
             if let Some(h) = w.cookie_handlers.borrow_mut().remove(&req) {
@@ -497,16 +502,15 @@ unsafe extern "system" fn post_string(this: *mut c_void, s: LPCWSTR) -> HRESULT 
     S_OK
 }
 
-unsafe extern "system" fn add_host_object(this: *mut c_void, name: LPCWSTR, _obj: *mut VARIANT) -> HRESULT {
+unsafe extern "system" fn add_host_object(this: *mut c_void, name: LPCWSTR, obj: *mut VARIANT) -> HRESULT {
     let name = from_wide(name);
-    wvlog!("AddHostObjectToScript({name}) — 아직 스크립트에 노출 안 함");
-    me(this).host_objects.borrow_mut().push(name);
-    S_OK
+    let hr = me(this).host_objects.add(name.clone(), obj);
+    wvlog!("AddHostObjectToScript({name}) → {hr:#x}");
+    hr
 }
 
 unsafe extern "system" fn remove_host_object(this: *mut c_void, name: LPCWSTR) -> HRESULT {
-    let name = from_wide(name);
-    me(this).host_objects.borrow_mut().retain(|n| *n != name);
+    me(this).host_objects.remove(&from_wide(name));
     S_OK
 }
 

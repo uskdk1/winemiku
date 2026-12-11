@@ -204,3 +204,24 @@ extern "C" {
     pub fn webkit_web_context_set_web_process_extensions_initialization_user_data(ctx: Ptr, data: Ptr);
     pub fn g_variant_new_string(s: *const c_char) -> Ptr;
 }
+
+// 사용자 스킴 (호스트 객체 동기 호출)
+pub type SchemeCallback = unsafe extern "C" fn(req: Ptr, data: Ptr);
+extern "C" {
+    pub fn webkit_web_context_register_uri_scheme(ctx: Ptr, scheme: *const c_char, cb: SchemeCallback, data: Ptr, destroy: Ptr);
+    pub fn webkit_web_context_get_security_manager(ctx: Ptr) -> Ptr;
+    pub fn webkit_security_manager_register_uri_scheme_as_cors_enabled(sm: Ptr, scheme: *const c_char);
+    pub fn webkit_security_manager_register_uri_scheme_as_secure(sm: Ptr, scheme: *const c_char);
+    pub fn webkit_uri_scheme_request_get_web_view(req: Ptr) -> Ptr;
+    pub fn webkit_uri_scheme_request_get_http_body(req: Ptr) -> Ptr;
+    pub fn webkit_uri_scheme_request_finish_with_response(req: Ptr, resp: Ptr);
+    pub fn webkit_uri_scheme_response_new(stream: Ptr, len: i64) -> Ptr;
+    pub fn webkit_uri_scheme_response_set_content_type(resp: Ptr, ct: *const c_char);
+    pub fn webkit_uri_scheme_response_set_http_headers(resp: Ptr, headers: Ptr);
+    pub fn soup_message_headers_new(ty: c_int) -> Ptr;
+    pub fn soup_message_headers_append(h: Ptr, name: *const c_char, value: *const c_char);
+    pub fn g_input_stream_read_all(s: Ptr, buf: *mut u8, count: usize, read: *mut usize, c: Ptr, err: *mut *mut GError) -> gboolean;
+    pub fn g_bytes_new(data: *const u8, len: usize) -> Ptr;
+    pub fn g_bytes_unref(b: Ptr);
+    pub fn g_memory_input_stream_new_from_bytes(b: Ptr) -> Ptr;
+}

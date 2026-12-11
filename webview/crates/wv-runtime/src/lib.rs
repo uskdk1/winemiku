@@ -13,6 +13,7 @@ mod props;
 mod args;
 mod controller;
 mod cookies;
+mod dispatch;
 mod entry;
 mod env;
 mod host;

@@ -22,6 +22,7 @@ macro_rules! log {
 }
 
 mod cookies;
+mod hostcall;
 
 /// `window.chrome.webview` 흉내 (문서 시작 때 모든 프레임에)
 const POLYFILL: &str = r#"(function () {
@@ -73,6 +74,11 @@ struct Host {
     user_agent: String,
     views: HashMap<ViewId, View>,
     by_wpe: HashMap<usize, ViewId>,
+    /// WebKitWebView 포인터 → 뷰 (wm-host 스킴 요청이 어느 뷰에서 왔는지)
+    by_wv: HashMap<usize, ViewId>,
+    /// DLL 의 HostReply 를 기다리는 wm-host 스킴 요청 (g_object_ref 한 WebKitURISchemeRequest)
+    host_calls: HashMap<u64, Ptr>,
+    next_host_call: u64,
     decisions: HashMap<u64, Ptr>,
     next_decision: u64,
     next_engine_nav: u64,
@@ -145,6 +151,7 @@ fn main() {
             std::process::exit(1);
         }
         setup_web_process_extension();
+        hostcall::register();
         let data = c(&format!("{data_dir}/data"));
         let cache = c(&format!("{data_dir}/cache"));
         let session = webkit_network_session_new(data.as_ptr(), cache.as_ptr());
@@ -158,6 +165,9 @@ fn main() {
                 user_agent,
                 views: HashMap::new(),
                 by_wpe: HashMap::new(),
+                by_wv: HashMap::new(),
+                host_calls: HashMap::new(),
+                next_host_call: 1,
                 decisions: HashMap::new(),
                 next_decision: 1,
                 next_engine_nav: 1 << 48,
@@ -384,6 +394,7 @@ fn handle(m: ToHost) {
             ToHost::SetCookie { cookie, .. } => cookies::set(&cookie),
             ToHost::DeleteCookies { name, uri, domain, path, .. } => cookies::delete(name, &uri, domain, path),
             ToHost::DeleteAllCookies { .. } => cookies::delete(String::new(), "", String::new(), String::new()),
+            ToHost::HostReply { view, req, json } => hostcall::reply(view, req, &json),
         }
     }
 }
@@ -429,7 +440,7 @@ unsafe fn create_view(id: ViewId, width: u32, height: u32, _scale: f64) {
     let ucm = webkit_user_content_manager_new();
     webkit_user_content_manager_register_script_message_handler(ucm, c"wmWebView".as_ptr(), std::ptr::null());
     // chrome.webview + navigator.userAgentData (Chromium 전용 API, WebView2 와 같은 brands)
-    let poly = c(&format!("{}\n{POLYFILL}", wv_proto::identity::user_agent_data_js()));
+    let poly = c(&format!("{}\n{POLYFILL}\n{}", wv_proto::identity::user_agent_data_js(), wv_proto::hostobj::JS));
     let us = webkit_user_script_new(
         poly.as_ptr(),
         WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
@@ -473,6 +484,7 @@ unsafe fn create_view(id: ViewId, width: u32, height: u32, _scale: f64) {
     }
     with(|h| {
         h.by_wpe.insert(wpe as usize, id);
+        h.by_wv.insert(wv as usize, id);
         h.views.insert(
             id,
             View {
@@ -499,6 +511,7 @@ unsafe fn destroy_view(id: ViewId) {
         let v = h.views.remove(&id);
         if let Some(v) = &v {
             h.by_wpe.remove(&(v.wpe as usize));
+            h.by_wv.remove(&(v.wv as usize));
         }
         v
     })

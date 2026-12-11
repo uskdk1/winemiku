@@ -17,6 +17,8 @@
 
 pub mod conv;
 pub mod identity;
+pub mod hostobj;
+pub mod json;
 
 use std::io::{self, Read, Write};
 
@@ -72,6 +74,8 @@ pub enum ToHost {
     /// 조건에 맞는 쿠키 삭제. 빈 문자열은 조건 없음. uri 는 그 URI 로 보내지는 쿠키만
     DeleteCookies { view: ViewId, name: String, uri: String, domain: String, path: String },
     DeleteAllCookies { view: ViewId },
+    /// ToClient::HostCall 에 대한 답 (json 은 [`hostobj`] 응답 형식)
+    HostReply { view: ViewId, req: u64, json: String },
 }
 
 /// 쿠키 (WebView2 ICoreWebView2Cookie 와 같은 뜻)
@@ -108,6 +112,9 @@ pub enum ToClient {
     Cursor { view: ViewId, name: String },
     ProcessFailed { view: ViewId, reason: String },
     Cookies { view: ViewId, req: u64, cookies: Vec<Cookie> },
+    /// 페이지 JS 가 호스트 객체를 불렀다 (동기 XHR 로 기다리는 중). json 은 [`hostobj`] 요청 형식.
+    /// DLL 은 HostReply 로 답해야 페이지가 계속된다
+    HostCall { view: ViewId, req: u64, json: String },
 }
 
 // ---- 부호화 ----
@@ -325,6 +332,7 @@ messages!(ToHost {
     28 SetCookie { view: u32, cookie: cookie }
     29 DeleteCookies { view: u32, name: str, uri: str, domain: str, path: str }
     30 DeleteAllCookies { view: u32 }
+    31 HostReply { view: u32, req: u64, json: str }
 });
 
 messages!(ToClient {
@@ -344,6 +352,7 @@ messages!(ToClient {
     14 Cursor { view: u32, name: str }
     15 ProcessFailed { view: u32, reason: str }
     16 Cookies { view: u32, req: u64, cookies: cookies }
+    17 HostCall { view: u32, req: u64, json: str }
 });
 
 #[cfg(test)]
