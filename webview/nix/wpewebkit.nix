@@ -16,6 +16,7 @@
   pcre2,
   libffi,
   util-linux,
+  fontconfig,
 }:
 
 (webkitgtk_6_0.override {
@@ -47,6 +48,7 @@
       pcre2
       libffi
       util-linux
+      fontconfig
     ];
     # gtk4 는 필요 없다
     propagatedBuildInputs = [
