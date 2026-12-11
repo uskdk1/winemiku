@@ -23,6 +23,7 @@ macro_rules! log {
 
 mod cookies;
 mod hostcall;
+mod resource;
 
 /// `window.chrome.webview` 흉내 (문서 시작 때 모든 프레임에)
 const POLYFILL: &str = r#"(function () {
@@ -65,6 +66,10 @@ struct View {
     busy: bool,
     /// busy 동안 들어온 최신 프레임
     pending_frame: Option<(Vec<u8>, i32, i32)>,
+    /// WebResourceRequested 필터 (줄 단위)
+    filters: String,
+    /// 앱 응답으로 띄우는 문서 주소 (그 탐색 결정은 다시 가로채지 않는다)
+    alt_uri: Option<String>,
 }
 
 struct Host {
@@ -81,7 +86,9 @@ struct Host {
     next_host_call: u64,
     /// window.open 으로 생기는 새 엔진 뷰 번호 (POPUP_VIEW_BASE 부터)
     next_popup_view: ViewId,
-    decisions: HashMap<u64, Ptr>,
+    /// 앱의 결정을 기다리는 탐색: 결정 번호 → (WebKitPolicyDecision, 뷰, 주소, 메인 프레임으로 볼지)
+    decisions: HashMap<u64, (Ptr, ViewId, String, bool)>,
+    res: resource::State,
     next_decision: u64,
     next_engine_nav: u64,
     main_loop: Ptr,
@@ -154,9 +161,11 @@ fn main() {
         }
         setup_web_process_extension();
         hostcall::register();
+        resource::register();
         let data = c(&format!("{data_dir}/data"));
         let cache = c(&format!("{data_dir}/cache"));
         let session = webkit_network_session_new(data.as_ptr(), cache.as_ptr());
+        cookies::setup(session, &format!("{data_dir}/data"));
         let main_loop = g_main_loop_new(std::ptr::null_mut(), 0);
         let out = stream.try_clone().expect("소켓 복제");
         HOST.with(|h| {
@@ -172,6 +181,7 @@ fn main() {
                 next_host_call: 1,
                 next_popup_view: POPUP_VIEW_BASE,
                 decisions: HashMap::new(),
+                res: resource::State::default(),
                 next_decision: 1,
                 next_engine_nav: 1 << 48,
                 main_loop,
@@ -292,13 +302,21 @@ fn handle(m: ToHost) {
             ToHost::GoBack { view } => view_call(view, webkit_web_view_go_back),
             ToHost::GoForward { view } => view_call(view, webkit_web_view_go_forward),
             ToHost::Decide { decision, allow, .. } => {
-                if let Some(d) = with(|h| h.decisions.remove(&decision)).flatten() {
-                    if allow {
-                        webkit_policy_decision_use(d)
+                if let Some((d, view, uri, main)) = with(|h| h.decisions.remove(&decision)).flatten() {
+                    let filtered = main
+                        && allow
+                        && with(|h| h.views.get(&view).is_some_and(|v| resource::matches(&v.filters, &uri))).unwrap_or(false);
+                    if filtered {
+                        // 문서 요청을 앱(WebResourceRequested)에 묻는다: 결정은 답이 올 때까지 붙잡아 둔다
+                        resource::start_main(view, uri, d);
                     } else {
-                        webkit_policy_decision_ignore(d)
+                        if allow {
+                            webkit_policy_decision_use(d)
+                        } else {
+                            webkit_policy_decision_ignore(d)
+                        }
+                        g_object_unref(d);
                     }
-                    g_object_unref(d);
                 }
             }
             ToHost::ExecuteScript { view, req, script } => {
@@ -407,6 +425,25 @@ fn handle(m: ToHost) {
             ToHost::DeleteCookies { name, uri, domain, path, .. } => cookies::delete(name, &uri, domain, path),
             ToHost::DeleteAllCookies { .. } => cookies::delete(String::new(), "", String::new(), String::new()),
             ToHost::HostReply { view, req, json } => hostcall::reply(view, req, &json),
+            ToHost::SetResourceFilters { view, filters } => {
+                log!("뷰 {view:#x} 리소스 필터 {:?}", filters.lines().collect::<Vec<_>>());
+                let wv = with(|h| {
+                    h.views.get_mut(&view).map(|v| {
+                        v.filters = filters.clone();
+                        v.wv
+                    })
+                })
+                .flatten();
+                if let Some(wv) = wv {
+                    resource::push_filters(wv, &filters);
+                }
+            }
+            ToHost::ResourceResponse { req, status, reason, headers, body, .. } => {
+                resource::response(req, status, &reason, &headers, &body)
+            }
+            ToHost::ResourceContinue { req, uri, method, headers, body, .. } => {
+                resource::continue_(req, uri, method, headers, body)
+            }
         }
     }
 }
@@ -536,6 +573,8 @@ unsafe fn new_engine_view(id: ViewId, related: Ptr, width: u32, height: u32) -> 
                 seq: 0,
                 busy: false,
                 pending_frame: None,
+                filters: String::new(),
+                alt_uri: None,
             },
         );
     });
@@ -562,6 +601,7 @@ unsafe fn destroy_view(id: ViewId) {
         if let Some(s) = v.shm {
             let _ = std::fs::remove_file(s.path);
         }
+        resource::drop_view(id);
         log!("뷰 {id} 닫음");
     }
 }
@@ -575,7 +615,18 @@ unsafe extern "C" fn on_load_changed(wv: Ptr, event: c_int, data: Ptr) {
     let nav = with(|h| h.views.get(&id).map(|v| v.nav)).flatten().unwrap_or(0);
     match event {
         WEBKIT_LOAD_STARTED => {
-            with(|h| h.views.get_mut(&id).map(|v| v.failed = false));
+            let filters = with(|h| {
+                h.views.get_mut(&id).map(|v| {
+                    v.failed = false;
+                    v.filters.clone()
+                })
+            })
+            .flatten()
+            .unwrap_or_default();
+            // 새 웹 프로세스일 수 있으니 필터를 다시 보낸다 (하위 리소스 요청보다 먼저 도착)
+            if !filters.is_empty() {
+                resource::push_filters(wv, &filters);
+            }
         }
         WEBKIT_LOAD_COMMITTED => {
             send(ToClient::SourceChanged { view: id, uri: cstr(webkit_web_view_get_uri(wv)), new_document: true });
@@ -626,7 +677,8 @@ unsafe extern "C" fn on_load_failed(_wv: Ptr, _event: c_int, uri: *const c_char,
     .flatten()
     .unwrap_or(0);
     let (code, msg) = if err.is_null() { (0, String::new()) } else { ((*err).code, cstr((*err).message)) };
-    log!("뷰 {id} 로드 실패 {} ({code}: {msg})", cstr(uri));
+    let dom = if err.is_null() { String::new() } else { cstr(g_quark_to_string((*err).domain)) };
+    log!("뷰 {id} 로드 실패 {} ({dom} {code}: {msg})", cstr(uri));
     send(ToClient::NavigationCompleted { view: id, nav, success: false, http_status: 0, error: code });
     1 // WebKit 오류 페이지를 띄우지 않는다 (그 로드의 완료가 성공으로 한 번 더 가지 않게)
 }
@@ -641,11 +693,20 @@ unsafe extern "C" fn on_decide_policy(_wv: Ptr, decision: Ptr, ty: c_int, data: 
     let uri = cstr(webkit_uri_request_get_uri(webkit_navigation_action_get_request(action)));
     let user = webkit_navigation_action_is_user_gesture(action) != 0;
     let redirect = webkit_navigation_action_is_redirect(action) != 0;
+    let nav_type = webkit_navigation_action_get_navigation_type(action);
+    // 앱 응답(WebResourceRequested)으로 띄우는 문서: 이미 NavigationStarting 을 냈으니 그대로 진행
+    let alt = with(|h| h.views.get_mut(&id).is_some_and(|v| v.alt_uri.as_deref() == Some(uri.as_str()) && v.alt_uri.take().is_some()));
+    if alt == Some(true) {
+        return 0;
+    }
     let Some((nav, dec)) = with(|h| {
         let dec = h.next_decision;
         h.next_decision += 1;
         let engine_nav = h.next_engine_nav;
         let v = h.views.get_mut(&id)?;
+        // 메인 프레임 추정: WebKit 이 프레임을 알려 주지 않는다. 앱의 Navigate 이거나 링크·폼·앞뒤·새로고침이면 메인으로 본다
+        // (iframe src·스크립트 location 변경은 OTHER: 그 경우 리소스 필터는 웹 프로세스 확장 쪽에서 처리)
+        let main = v.pending_nav.is_some() || nav_type != WEBKIT_NAVIGATION_TYPE_OTHER;
         let nav = match v.pending_nav.take() {
             Some(n) => n,
             None => {
@@ -654,7 +715,7 @@ unsafe extern "C" fn on_decide_policy(_wv: Ptr, decision: Ptr, ty: c_int, data: 
             }
         };
         v.nav = nav;
-        h.decisions.insert(dec, g_object_ref(decision));
+        h.decisions.insert(dec, (g_object_ref(decision), id, uri.clone(), main));
         Some((nav, dec))
     })
     .flatten() else {
@@ -752,26 +813,17 @@ pub unsafe extern "C" fn wm_rs_frame(wpe: Ptr, data: *const u8, size: usize, wid
     }
 }
 
-/// 시험용: WM_WEBVIEW_DUMP=<경로> 면 최신 프레임을 PPM(RGB)으로 1초에 한 번까지 덮어써 저장 (BGRA 가정).
+/// 시험용: WM_WEBVIEW_DUMP=<경로> 면 프레임마다 PPM(RGB)으로 덮어써 저장 (BGRA 가정).
 /// 프레임 수도 같이 센다 (<경로>.count 파일)
 fn dump_frame(px: &[u8], width: i32, height: i32) {
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::Mutex;
-    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     static COUNT: AtomicU64 = AtomicU64::new(0);
     let Some(path) = std::env::var_os("WM_WEBVIEW_DUMP") else { return };
     let n = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
     if width <= 0 || height <= 0 {
         return;
     }
-    {
-        let mut last = LAST.lock().unwrap();
-        if last.is_some_and(|t| t.elapsed().as_millis() < 1000) {
-            return;
-        }
-        *last = Some(std::time::Instant::now());
-    }
-    let _ = std::fs::write(format!("{}.count", path.to_string_lossy()), format!("{n} {width}x{height}\n"));
+    let _ =std::fs::write(format!("{}.count", path.to_string_lossy()), format!("{n} {width}x{height}\n"));
     let mut out = format!("P6\n{width} {height}\n255\n").into_bytes();
     let stride = px.len() / height as usize;
     for y in 0..height as usize {

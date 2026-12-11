@@ -113,6 +113,82 @@ pub fn cursor_to_idc(name: &str) -> u16 {
     }
 }
 
+/// WebView2 리소스 필터: `*` 는 아무 문자열(빈 것 포함). 대소문자는 구분 안 함 (스킴·호스트 때문에)
+pub fn uri_matches(pattern: &str, uri: &str) -> bool {
+    let p: Vec<char> = pattern.to_lowercase().chars().collect();
+    let s: Vec<char> = uri.to_lowercase().chars().collect();
+    // 반복 백트래킹 글롭 매칭
+    let (mut i, mut j, mut star, mut mark) = (0usize, 0usize, None::<usize>, 0usize);
+    while j < s.len() {
+        if i < p.len() && p[i] != '*' && p[i] == s[j] {
+            i += 1;
+            j += 1;
+        } else if i < p.len() && p[i] == '*' {
+            star = Some(i);
+            mark = j;
+            i += 1;
+        } else if let Some(st) = star {
+            i = st + 1;
+            mark += 1;
+            j = mark;
+        } else {
+            return false;
+        }
+    }
+    while i < p.len() && p[i] == '*' {
+        i += 1;
+    }
+    i == p.len()
+}
+
+/// 가상 호스트 URI → 폴더 안 상대 경로 ("a/b.html"). 호스트가 다르거나 폴더 밖(..)으로 나가면 None
+pub fn virtual_host_path(host: &str, uri: &str) -> Option<String> {
+    let rest = uri.strip_prefix("https://").or_else(|| uri.strip_prefix("http://"))?;
+    let (h, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let h = h.split('@').next_back()?.split(':').next()?;
+    if !h.eq_ignore_ascii_case(host) {
+        return None;
+    }
+    let path = path.split(['?', '#']).next().unwrap_or("");
+    let path = percent_decode(path)?;
+    let mut parts = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => return None,
+            s if s.contains('\\') => return None,
+            s => parts.push(s),
+        }
+    }
+    Some(if parts.is_empty() { "index.html".into() } else { parts.join("/") })
+}
+
+/// 파일 확장자 → Content-Type
+pub fn mime_for(path: &str) -> &'static str {
+    match path.rsplit('.').next().unwrap_or("").to_ascii_lowercase().as_str() {
+        "html" | "htm" | "xhtml" => "text/html; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" => "application/json",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "ico" => "image/x-icon",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        "txt" => "text/plain; charset=utf-8",
+        "xml" => "application/xml",
+        "wasm" => "application/wasm",
+        "mp4" => "video/mp4",
+        "mp3" => "audio/mpeg",
+        _ => "application/octet-stream",
+    }
+}
+
 /// UTF-16 단위 위치 → 글자(char) 단위 위치 (IME 커서: Windows 는 UTF-16, WPE 는 글자)
 pub fn utf16_to_char_index(s: &str, u16_off: u32) -> u32 {
     let mut n = 0u32;
@@ -283,6 +359,28 @@ mod tests {
         assert_eq!(scancode_to_keycode(0x1e, false), 38); // A → KEY_A(30)+8
         assert_eq!(scancode_to_keycode(0x4b, true), 113); // Left → KEY_LEFT(105)+8
         assert_eq!(scancode_to_keycode(0, false), 0);
+    }
+
+    #[test]
+    fn filters() {
+        assert!(uri_matches("http://book.local/*", "http://book.local/a/b.png"));
+        assert!(uri_matches("HTTP://Book.Local/*", "http://book.local/"));
+        assert!(uri_matches("*", "https://x/"));
+        assert!(uri_matches("*.png", "https://x/y.png"));
+        assert!(uri_matches("https://*/api/*", "https://a.b/api/v1"));
+        assert!(!uri_matches("http://book.local/*", "https://book.local/a"));
+        assert!(!uri_matches("http://book.local/*", "http://book.local.evil/a"));
+        assert!(!uri_matches("*.png", "https://x/y.png?z"));
+    }
+
+    #[test]
+    fn virtual_hosts() {
+        assert_eq!(virtual_host_path("app.local", "https://app.local/a/b%20c.js?x#y").as_deref(), Some("a/b c.js"));
+        assert_eq!(virtual_host_path("app.local", "http://APP.local/").as_deref(), Some("index.html"));
+        assert_eq!(virtual_host_path("app.local", "https://app.local/../secret"), None);
+        assert_eq!(virtual_host_path("app.local", "https://app.local/%2e%2e/secret"), None);
+        assert_eq!(virtual_host_path("app.local", "https://other/x"), None);
+        assert_eq!(mime_for("a/b.WOFF2"), "font/woff2");
     }
 
     #[test]

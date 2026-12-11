@@ -141,3 +141,6 @@ dependencies = [
 [[package]]
 name = "wv-webext"
 version = "0.1.0"
+dependencies = [
+ "wv-proto",
+]

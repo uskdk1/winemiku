@@ -19,6 +19,7 @@ mod env;
 mod host;
 mod popup;
 mod profile;
+mod resource;
 mod settings;
 mod surface;
 mod ui;

@@ -74,6 +74,7 @@ com_class!(Environment, ICoreWebView2Environment15, |vt| {
     ICoreWebView2Environment15::fill_events::<Environment>(vt);
     set!(vt, ICoreWebView2Environment15, CreateCoreWebView2Controller, create_controller);
     set!(vt, ICoreWebView2Environment15, CreateCoreWebView2ControllerWithOptions, create_controller_with_options);
+    set!(vt, ICoreWebView2Environment15, CreateWebResourceResponse, create_web_resource_response);
     str_getter!(vt, ICoreWebView2Environment15, Environment, get_BrowserVersionString, |_me| BROWSER_VERSION);
     str_getter!(vt, ICoreWebView2Environment15, Environment, get_UserDataFolder, |me| me.user_data_folder.borrow().clone());
 });
@@ -105,4 +106,15 @@ unsafe extern "system" fn create_controller_with_options(
     // 프로필 이름·InPrivate 등은 아직 무시
     wvlog!("CreateCoreWebView2ControllerWithOptions(options={options:?}) → 옵션 무시");
     create_controller(this, parent, handler)
+}
+
+unsafe extern "system" fn create_web_resource_response(
+    _this: *mut c_void,
+    content: *mut c_void,
+    status: i32,
+    reason: LPCWSTR,
+    headers: LPCWSTR,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    wv_com::strings::out_val(out, crate::resource::create_response(content, status, reason, headers))
 }

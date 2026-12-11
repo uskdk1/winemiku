@@ -37,6 +37,7 @@ pub const WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START: c_int = 0;
 pub type AsyncReady = unsafe extern "C" fn(source: Ptr, res: Ptr, data: Ptr);
 
 extern "C" {
+    pub fn g_quark_to_string(q: u32) -> *const c_char;
     // GLib
     pub fn g_main_loop_new(ctx: Ptr, running: gboolean) -> Ptr;
     pub fn g_main_loop_run(l: Ptr);
@@ -230,4 +231,10 @@ extern "C" {
 extern "C" {
     pub fn wm_im_set_preedit(view: Ptr, text: *const c_char, cursor: c_uint);
     pub fn wm_im_commit(view: Ptr, text: *const c_char);
+}
+
+// WebKitNavigationType
+pub const WEBKIT_NAVIGATION_TYPE_OTHER: c_int = 5;
+extern "C" {
+    pub fn webkit_navigation_action_get_navigation_type(a: Ptr) -> c_int;
 }

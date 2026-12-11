@@ -33,6 +33,7 @@ struct State {
     url: String,
     controller: Option<ComPtr>,
     webview: Option<ComPtr>,
+    env: Option<ComPtr>,
 }
 
 fn state<R>(f: impl FnOnce(&mut State) -> R) -> R {
@@ -62,6 +63,60 @@ com_class!(ScriptDone, ICoreWebView2ExecuteScriptCompletedHandler, |vt| {
     set!(vt, ICoreWebView2ExecuteScriptCompletedHandler, Invoke, script_done);
 });
 
+/// WV_SAMPLE_FILTER: *://res.local/* 요청에 직접 만든 내용으로 응답
+struct ResHandler;
+com_class!(ResHandler, ICoreWebView2WebResourceRequestedEventHandler, |vt| {
+    set!(vt, ICoreWebView2WebResourceRequestedEventHandler, Invoke, res_requested);
+});
+
+#[link(name = "shlwapi")]
+extern "system" {
+    fn SHCreateMemStream(data: *const u8, len: u32) -> *mut c_void;
+}
+
+unsafe extern "system" fn res_requested(_this: *mut c_void, _sender: *mut c_void, args: *mut c_void) -> HRESULT {
+    let mut req = std::ptr::null_mut();
+    com_call!(args, ICoreWebView2WebResourceRequestedEventArgs, get_Request, &mut req);
+    let Some(req) = ComPtr::from_owned(req) else { return S_OK };
+    let mut u: LPWSTR = std::ptr::null_mut();
+    com_call!(req.as_ptr(), ICoreWebView2WebResourceRequest, get_Uri, &mut u);
+    let uri = from_wide(u);
+    say!("WebResourceRequested {uri}");
+    if uri.contains("addhdr") {
+        // 응답은 안 하고 요청 머리글만 고친다 (인증 머리글 붙이는 앱 흉내)
+        let mut h = std::ptr::null_mut();
+        com_call!(req.as_ptr(), ICoreWebView2WebResourceRequest, get_Headers, &mut h);
+        if let Some(h) = ComPtr::from_owned(h) {
+            let (n, v) = (wide("X-Test"), wide("app"));
+            com_call!(h.as_ptr(), ICoreWebView2HttpRequestHeaders, SetHeader, n.as_ptr(), v.as_ptr());
+        }
+        return S_OK;
+    }
+    if !uri.contains("://res.local/") {
+        return S_OK; // 응답 안 함 → 원래 주소에서 받는다
+    }
+    let (ct, body) = if uri.ends_with(".svg") {
+        ("image/svg+xml", r##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120"><circle cx="60" cy="60" r="50" fill="#e53935"/></svg>"##.to_string())
+    } else {
+        ("text/html; charset=utf-8", format!(
+            "<!doctype html><meta charset=utf-8><body style='font:22px sans-serif;background:#fff8e1;margin:24px'>\
+             <h2>앱이 만든 응답</h2><p>요청: {uri}</p><p>location: <b id=l></b></p><img src='dot.svg'>\
+             <script>document.getElementById('l').textContent=location.href</script>"
+        ))
+    };
+    let Some(env) = state(|s| s.env.clone()) else { return S_OK };
+    let stream = SHCreateMemStream(body.as_ptr(), body.len() as u32);
+    let headers = wide(&format!("Content-Type: {ct}"));
+    let reason = wide("OK");
+    let mut resp = std::ptr::null_mut();
+    com_call!(env.as_ptr(), ICoreWebView2Environment, CreateWebResourceResponse, stream, 200, reason.as_ptr(), headers.as_ptr(), &mut resp);
+    drop(ComPtr::from_owned(stream));
+    if let Some(resp) = ComPtr::from_owned(resp) {
+        com_call!(args, ICoreWebView2WebResourceRequestedEventArgs, put_Response, resp.as_ptr());
+    }
+    S_OK
+}
+
 unsafe extern "system" fn env_done(_this: *mut c_void, hr: HRESULT, env: *mut c_void) -> HRESULT {
     say!("환경 생성 완료 hr={hr:#x} env={env:?}");
     if hr < 0 || env.is_null() {
@@ -72,7 +127,10 @@ unsafe extern "system" fn env_done(_this: *mut c_void, hr: HRESULT, env: *mut c_
     if com_call!(env, ICoreWebView2Environment, get_BrowserVersionString, &mut ver) >= 0 {
         say!("BrowserVersionString={}", from_wide(ver));
     }
-    let hwnd = state(|s| s.hwnd);
+    let hwnd = state(|s| {
+        s.env = ComPtr::from_borrowed(env);
+        s.hwnd
+    });
     let h = Obj::new(CtlDone);
     let r = com_call!(env, ICoreWebView2Environment, CreateCoreWebView2Controller, hwnd, h);
     drop(ComPtr::from_owned(h));
@@ -108,6 +166,23 @@ unsafe extern "system" fn ctl_done(_this: *mut c_void, hr: HRESULT, ctl: *mut c_
     let h = Obj::new(NavCompleted);
     com_call!(wv.as_ptr(), ICoreWebView2, add_NavigationCompleted, h, &mut tok);
     drop(ComPtr::from_owned(h));
+
+    // 시험 모드: 가상 호스트 폴더 / 리소스 가로채기
+    if let Ok(folder) = std::env::var("WV_SAMPLE_VHOST") {
+        if let Some(wv3) = wv.query(&ICoreWebView2_3::IID) {
+            let (h, f) = (wide("app.local"), wide(&folder));
+            let r = com_call!(wv3.as_ptr(), ICoreWebView2_3, SetVirtualHostNameToFolderMapping, h.as_ptr(), f.as_ptr(), COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW);
+            say!("SetVirtualHostNameToFolderMapping(app.local → {folder}) → {r:#x}");
+        }
+    }
+    if let Ok(pat) = std::env::var("WV_SAMPLE_FILTER") {
+        // "1" 이면 res.local 만, 아니면 그 값을 필터로 (예: "*" — 응답은 res.local 만 하고 나머지는 원래대로)
+        let f = wide(if pat == "1" { "*://res.local/*" } else { &pat });
+        com_call!(wv.as_ptr(), ICoreWebView2, AddWebResourceRequestedFilter, f.as_ptr(), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+        let h = Obj::new(ResHandler);
+        com_call!(wv.as_ptr(), ICoreWebView2, add_WebResourceRequested, h, &mut tok);
+        drop(ComPtr::from_owned(h));
+    }
 
     let u = wide(&url);
     let r = com_call!(wv.as_ptr(), ICoreWebView2, Navigate, u.as_ptr());

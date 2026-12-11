@@ -10,3 +10,4 @@ name = "wm_webview_webext"
 crate-type = ["cdylib"]
 
 [dependencies]
+wv-proto.workspace = true

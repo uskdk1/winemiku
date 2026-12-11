@@ -139,6 +139,7 @@ impl WebView {
         for (id, script) in w.scripts.borrow().iter() {
             c.send(ToHost::AddUserScript { view: pending, id: id.clone(), script: script.clone() });
         }
+        w.push_filters();
         wvlog!("새 창 뷰 {pending:#x} 를 WebView(뷰 {old}) 에 붙임");
         replay_pending(c.id, pending);
         true
@@ -199,6 +200,16 @@ impl WebView {
         if let Some(c) = &self.conn {
             c.send(m);
         }
+    }
+
+    /// 앱 리소스 필터 + 가상 호스트(http/https 둘 다)를 호스트에 보낸다
+    fn push_filters(&self) {
+        let mut lines: Vec<String> = self.resource_filters.borrow().iter().map(|(u, _)| u.clone()).collect();
+        for (host, _, _) in self.virtual_hosts.borrow().iter() {
+            lines.push(format!("http://{host}/*"));
+            lines.push(format!("https://{host}/*"));
+        }
+        self.send(ToHost::SetResourceFilters { view: self.view.get(), filters: lines.join("\n") });
     }
 
     fn next_nav_id(&self) -> u64 {
@@ -412,7 +423,8 @@ pub fn on_host(conn: u32, m: ToClient) {
         | ToClient::ProcessFailed { view, .. }
         | ToClient::Cookies { view, .. }
         | ToClient::HostCall { view, .. }
-        | ToClient::ImeCursorArea { view, .. } => *view,
+        | ToClient::ImeCursorArea { view, .. }
+        | ToClient::ResourceRequest { view, .. } => *view,
     };
     let Some(p) = VIEWS.with(|v| v.borrow().get(&(conn, view)).copied()) else {
         // 아직 WebView 에 안 붙은 새 창 뷰: 붙일 때까지 모아 둔다 (프레임은 마지막 것만)
@@ -456,6 +468,7 @@ pub fn on_host(conn: u32, m: ToClient) {
             navigation_completed(this, nav, success, http_status, status);
         }
         ToClient::TitleChanged { title, .. } => {
+            wvlog!("제목: {title}");
             *w.title.borrow_mut() = title;
             fire!(w.events, "DocumentTitleChanged", ICoreWebView2DocumentTitleChangedEventHandler, this, std::ptr::null_mut());
         }
@@ -487,6 +500,9 @@ pub fn on_host(conn: u32, m: ToClient) {
         }
         ToClient::Cursor { name, .. } => w.surface.set_cursor(&name),
         ToClient::ImeCursorArea { x, y, width, height, .. } => w.surface.set_ime_area(x, y, width, height),
+        ToClient::ResourceRequest { req, uri, method, headers, main, body, .. } => {
+            resource_requested(this, req, crate::resource::RawRequest { uri: uri_to_app(&uri), method, headers, body }, main)
+        }
         ToClient::ProcessFailed { reason, .. } => wvlog!("웹 프로세스 실패 {reason} (ProcessFailed 미구현)"),
         ToClient::HostCall { req, json, .. } => {
             let reply = w.host_objects.handle(&json);
@@ -506,7 +522,56 @@ pub fn on_host(conn: u32, m: ToClient) {
     }
 }
 
-/// 호스트 연결이 끊김
+/// 필터에 걸린 요청: 가상 호스트면 폴더에서 바로, 앱 필터면 WebResourceRequested (지연이면 Complete 때) 뒤 답한다.
+/// 앱이 응답을 안 주면 앱이 고쳤을 수 있는 요청으로 ResourceContinue (호스트가 원래대로 받는다)
+fn resource_requested(this: *mut c_void, req: u64, raw: crate::resource::RawRequest, main: bool) {
+    wvlog!("리소스 요청 #{req} {} {} (문서={main}, 본문 {}B)", raw.method, raw.uri, raw.body.len());
+    use crate::resource;
+    let w = me(this);
+    let reply = move |w: &WebView, (status, reason, headers, body): (i32, String, String, Vec<u8>)| {
+        w.send(ToHost::ResourceResponse { view: w.view.get(), req, status, reason, headers, body });
+    };
+    let go_on = move |w: &WebView, r: resource::RawRequest| {
+        w.send(ToHost::ResourceContinue { view: w.view.get(), req, uri: uri_to_engine(&r.uri), method: r.method, headers: r.headers, body: r.body });
+    };
+    let vh = w.virtual_hosts.borrow().iter().find_map(|(h, f, _)| conv::virtual_host_path(h, &raw.uri).map(|rel| (f.clone(), rel)));
+    if let Some((folder, rel)) = vh {
+        reply(w, resource::virtual_host_file(&folder, &rel));
+        return;
+    }
+    if !w.resource_filters.borrow().iter().any(|(f, _)| conv::uri_matches(f, &raw.uri)) {
+        go_on(w, raw);
+        return;
+    }
+    let request = Obj::new(resource::Request::from_raw(raw));
+    let a = Obj::new(resource::RequestedArgs {
+        request: unsafe { ComPtr::from_owned(request).unwrap() },
+        response: RefCell::new(None),
+        deferral: RefCell::new(None),
+        context: if main { COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT } else { COREWEBVIEW2_WEB_RESOURCE_CONTEXT_OTHER },
+    });
+    let args = unsafe { ComPtr::from_owned(a).unwrap() };
+    fire!(w.events, "WebResourceRequested", ICoreWebView2WebResourceRequestedEventHandler, this, args.as_ptr());
+    let finish = move |this: *mut c_void, args: &ComPtr| {
+        let a = unsafe { &Obj::<resource::RequestedArgs>::from_this(args.as_ptr()).inner };
+        let resp = a.response.borrow().clone();
+        match resp {
+            Some(r) => reply(me(this), unsafe { resource::response_parts(&r) }),
+            None => go_on(me(this), unsafe { resource::Request::to_raw(&a.request) }),
+        }
+    };
+    let deferral = unsafe { Obj::<resource::RequestedArgs>::from_this(args.as_ptr()) }.inner.deferral.borrow().clone();
+    match deferral {
+        Some(d) => {
+            let keep = unsafe { ComPtr::from_borrowed(this).unwrap() };
+            let a2 = args.clone();
+            let slot = &unsafe { Obj::<args::Deferral>::from_this(d.as_ptr()) }.inner.on_complete;
+            *slot.borrow_mut() = Some(Box::new(move || finish(keep.as_ptr(), &a2)));
+        }
+        None => finish(this, &args),
+    }
+}
+
 /// 모아 둔 새 창 메시지 재생 (이제 VIEWS 에 붙어 있다)
 fn replay_pending(conn: u32, view: ViewId) {
     if let Some(q) = PENDING.with(|p| p.borrow_mut().remove(&(conn, view))) {
@@ -656,8 +721,9 @@ unsafe extern "system" fn add_resource_filter(
     ctx: COREWEBVIEW2_WEB_RESOURCE_CONTEXT,
 ) -> HRESULT {
     let uri = from_wide(uri);
-    wvlog!("AddWebResourceRequestedFilter({uri}, {ctx}) — 아직 가로채지 않음");
+    wvlog!("AddWebResourceRequestedFilter({uri}, {ctx})");
     me(this).resource_filters.borrow_mut().push((uri, ctx));
+    me(this).push_filters();
     S_OK
 }
 
@@ -668,6 +734,7 @@ unsafe extern "system" fn remove_resource_filter(
 ) -> HRESULT {
     let uri = from_wide(uri);
     me(this).resource_filters.borrow_mut().retain(|(u, c)| !(*u == uri && *c == ctx));
+    me(this).push_filters();
     S_OK
 }
 
@@ -678,13 +745,15 @@ unsafe extern "system" fn set_virtual_host(
     access: COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND,
 ) -> HRESULT {
     let (host, folder) = (from_wide(host), from_wide(folder));
-    wvlog!("SetVirtualHostNameToFolderMapping({host} → {folder}, {access}) — 아직 연결 안 함");
+    wvlog!("SetVirtualHostNameToFolderMapping({host} → {folder}, {access})");
     me(this).virtual_hosts.borrow_mut().push((host, folder, access));
+    me(this).push_filters();
     S_OK
 }
 
 unsafe extern "system" fn clear_virtual_host(this: *mut c_void, host: LPCWSTR) -> HRESULT {
     let host = from_wide(host);
     me(this).virtual_hosts.borrow_mut().retain(|(h, _, _)| *h != host);
+    me(this).push_filters();
     S_OK
 }

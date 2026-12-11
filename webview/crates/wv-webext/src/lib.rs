@@ -5,19 +5,58 @@
 //! 모든 요청에 헤더를 붙이는 API 가 없어서, 웹 페이지의 `send-request` 시그널에서 붙인다.
 //!
 //! 붙일 헤더는 호스트가 초기화 데이터(GVariant 문자열, "이름: 값" 줄들)로 넘긴다. 값은 wv_proto::identity 에서 정한다.
+//!
+//! WebResourceRequested: 호스트가 페이지 메시지 "wm-filters"(한 줄에 하나)로 필터를 보낸다. 필터에 맞는 요청은
+//! 주소를 `wm-res://r/?<원래 주소>` 로 바꿔, 호스트의 사용자 스킴 처리기(→ DLL → 앱)가 응답하게 한다.
 
+use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_ulong, c_void, CStr, CString};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 type Ptr = *mut c_void;
 
 extern "C" {
+    fn webkit_web_page_get_uri(page: Ptr) -> *const c_char;
     fn g_variant_get_string(v: Ptr, len: *mut usize) -> *const c_char;
     fn g_signal_connect_data(inst: Ptr, sig: *const c_char, cb: *const c_void, data: Ptr, destroy: *const c_void, flags: c_int)
         -> c_ulong;
     fn webkit_uri_request_get_uri(r: Ptr) -> *const c_char;
+    fn webkit_uri_request_set_uri(r: Ptr, uri: *const c_char);
     fn webkit_uri_request_get_http_headers(r: Ptr) -> Ptr;
     fn soup_message_headers_replace(h: Ptr, name: *const c_char, value: *const c_char);
+    fn webkit_user_message_get_name(m: Ptr) -> *const c_char;
+    fn webkit_user_message_get_parameters(m: Ptr) -> Ptr;
+}
+
+/// 페이지(WebKitWebPage 주소) → 리소스 필터
+static FILTERS: OnceLock<Mutex<HashMap<usize, Vec<String>>>> = OnceLock::new();
+
+fn filters() -> &'static Mutex<HashMap<usize, Vec<String>>> {
+    FILTERS.get_or_init(Default::default)
+}
+
+/// 바꿀 주소. 우리 스킴이거나 필터에 안 맞으면 None
+pub fn rewrite(uri: &str, filters: &[String]) -> Option<String> {
+    if uri.starts_with("wm-res:") || uri.starts_with("wm-host:") || uri.starts_with("data:") || uri.starts_with("blob:") {
+        return None;
+    }
+    filters
+        .iter()
+        .any(|f| wv_proto::conv::uri_matches(f, uri))
+        .then(|| format!("wm-res://r/?{}", encode_component(uri)))
+}
+
+/// URL 구성 요소용 %XX (영숫자와 -_.~ 만 그대로)
+pub fn encode_component(s: &str) -> String {
+    let mut o = String::with_capacity(s.len() * 3);
+    for &c in s.as_bytes() {
+        if c.is_ascii_alphanumeric() || b"-_.~".contains(&c) {
+            o.push(c as char);
+        } else {
+            o.push_str(&format!("%{c:02X}"));
+        }
+    }
+    o
 }
 
 /// (이름, 값) — 확장이 처음 불릴 때 한 번 정한다
@@ -57,13 +96,43 @@ pub unsafe extern "C" fn webkit_web_process_extension_initialize_with_user_data(
 
 unsafe extern "C" fn on_page_created(_ext: Ptr, page: Ptr, _data: Ptr) {
     g_signal_connect_data(page, c"send-request".as_ptr(), on_send_request as *const c_void, std::ptr::null_mut(), std::ptr::null(), 0);
+    g_signal_connect_data(page, c"user-message-received".as_ptr(), on_user_message as *const c_void, std::ptr::null_mut(), std::ptr::null(), 0);
 }
 
-unsafe extern "C" fn on_send_request(_page: Ptr, request: Ptr, _redirected: Ptr, _data: Ptr) -> c_int {
+/// 호스트의 페이지 메시지 "wm-filters"
+unsafe extern "C" fn on_user_message(page: Ptr, msg: Ptr, _data: Ptr) -> c_int {
+    let name = webkit_user_message_get_name(msg);
+    if name.is_null() || CStr::from_ptr(name).to_bytes() != b"wm-filters" {
+        return 0;
+    }
+    let p = webkit_user_message_get_parameters(msg);
+    let s = if p.is_null() { String::new() } else { CStr::from_ptr(g_variant_get_string(p, std::ptr::null_mut())).to_string_lossy().into_owned() };
+    let list: Vec<String> = s.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
+    if let Ok(mut m) = filters().lock() {
+        m.insert(page as usize, list);
+    }
+    1
+}
+
+unsafe extern "C" fn on_send_request(page: Ptr, request: Ptr, redirected: Ptr, _data: Ptr) -> c_int {
     let uri = webkit_uri_request_get_uri(request);
-    static FIRST: std::sync::Once = std::sync::Once::new();
-    FIRST.call_once(|| eprintln!("wm-webview-webext: 첫 요청 {}", if uri.is_null() { "?".into() } else { CStr::from_ptr(uri).to_string_lossy() }));
-    if uri.is_null() || !wants_hints(&CStr::from_ptr(uri).to_string_lossy()) {
+    if uri.is_null() {
+        return 0;
+    }
+    let u = CStr::from_ptr(uri).to_string_lossy().into_owned();
+    // 메인 문서 요청은 바꾸지 않는다: 호스트가 탐색 결정에서 이미 가로챘고(앱 응답은 load_bytes 로 띄움),
+    // 바꾸면 문서 주소가 wm-res 가 된다. 페이지 주소는 메인 프레임의 임시 로드 시작 때 요청 주소로 바뀌어 있다
+    let page_uri = webkit_web_page_get_uri(page);
+    let is_main_doc = !page_uri.is_null() && CStr::from_ptr(page_uri).to_bytes() == u.as_bytes();
+    // 리디렉트는 바꾸지 않는다: 바꾼 요청(wm-res)의 리디렉트는 호스트가 따라가므로 여기 오는 것은 바꾸지 않은 요청이고,
+    // 사용자 스킴으로의 리디렉트는 WebKit 이 막는다. (문서 리디렉트는 호스트가 탐색 결정에서 가로챈다)
+    let skip = is_main_doc || !redirected.is_null();
+    let new = if skip { None } else { filters().lock().ok().and_then(|m| rewrite(&u, m.get(&(page as usize))?)) };
+    if let Some(n) = new.and_then(|n| CString::new(n).ok()) {
+        webkit_uri_request_set_uri(request, n.as_ptr());
+        return 0;
+    }
+    if !wants_hints(&u) {
         return 0;
     }
     let h = webkit_uri_request_get_http_headers(request);
@@ -87,5 +156,14 @@ mod tests {
         assert!(wants_hints("https://a.b/"));
         assert!(!wants_hints("http://a.b/"));
         assert!(!wants_hints("data:text/html,x"));
+    }
+
+    #[test]
+    fn rewrites() {
+        let f = vec!["http://book.local/*".to_string()];
+        assert_eq!(rewrite("http://book.local/a b.png", &f).as_deref(), Some("wm-res://r/?http%3A%2F%2Fbook.local%2Fa%20b.png"));
+        assert_eq!(rewrite("https://other/x", &f), None);
+        assert_eq!(rewrite("wm-res://r/?x", &["*".to_string()]), None);
+        assert_eq!(rewrite("http://book.local/x", &[]), None);
     }
 }

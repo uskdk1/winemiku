@@ -174,3 +174,18 @@ mod tests {
         assert!(!matches(&c, "a", "", "/x"));
     }
 }
+
+/// 세션 쿠키 설정: WebView2(Chromium)처럼 제3자 쿠키도 받고, 사용자 데이터 폴더에 저장해 다시 켜도 남게 한다
+pub unsafe fn setup(session: Ptr, data_dir: &str) {
+    extern "C" {
+        fn webkit_cookie_manager_set_accept_policy(cm: Ptr, policy: c_int);
+        fn webkit_cookie_manager_set_persistent_storage(cm: Ptr, file: *const c_char, storage: c_int);
+    }
+    let cm = webkit_network_session_get_cookie_manager(session);
+    if cm.is_null() {
+        return;
+    }
+    webkit_cookie_manager_set_accept_policy(cm, 0 /* WEBKIT_COOKIE_POLICY_ACCEPT_ALWAYS */);
+    let file = c_(&format!("{data_dir}/cookies.sqlite"));
+    webkit_cookie_manager_set_persistent_storage(cm, file.as_ptr(), 1 /* WEBKIT_COOKIE_PERSISTENT_STORAGE_SQLITE */);
+}

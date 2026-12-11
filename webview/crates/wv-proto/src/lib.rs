@@ -76,6 +76,13 @@ pub enum ToHost {
     DeleteAllCookies { view: ViewId },
     /// ToClient::HostCall 에 대한 답 (json 은 [`hostobj`] 응답 형식)
     HostReply { view: ViewId, req: u64, json: String },
+    /// WebResourceRequested 필터 (한 줄에 하나, `*` 와일드카드). 가상 호스트 매핑도 여기 넣는다
+    SetResourceFilters { view: ViewId, filters: String },
+    /// ToClient::ResourceRequest 에 대한 앱의 응답
+    /// headers 는 "이름: 값" 줄들
+    ResourceResponse { view: ViewId, req: u64, status: i32, reason: String, headers: String, body: Vec<u8> },
+    /// 앱이 응답을 안 줌 → (앱이 고쳤을 수 있는) 이 요청으로 원래대로 받아라
+    ResourceContinue { view: ViewId, req: u64, uri: String, method: String, headers: String, body: Vec<u8> },
 }
 
 /// 쿠키 (WebView2 ICoreWebView2Cookie 와 같은 뜻)
@@ -120,6 +127,9 @@ pub enum ToClient {
     HostCall { view: ViewId, req: u64, json: String },
     /// 입력 중인 곳(캐럿)의 뷰 기준 사각형. IME 조합·후보 창 위치에 쓴다
     ImeCursorArea { view: ViewId, x: i32, y: i32, width: i32, height: i32 },
+    /// 필터에 걸린 요청. DLL 은 WebResourceRequested 를 거쳐 ResourceResponse 로 답한다.
+    /// main = 문서(메인 프레임) 요청
+    ResourceRequest { view: ViewId, req: u64, uri: String, method: String, headers: String, main: bool, body: Vec<u8> },
 }
 
 // ---- 부호화 ----
@@ -158,6 +168,10 @@ impl W {
         self.bool(c.http_only);
         self.bool(c.secure);
         self.u32(c.same_site);
+    }
+    fn bytes(&mut self, b: &[u8]) {
+        self.u32(b.len() as u32);
+        self.0.extend_from_slice(b);
     }
     fn cookies(&mut self, v: &[Cookie]) {
         self.u32(v.len() as u32);
@@ -218,6 +232,10 @@ impl R<'_> {
             secure: self.bool()?,
             same_site: self.u32()?,
         })
+    }
+    fn bytes(&mut self) -> io::Result<Vec<u8>> {
+        let n = self.u32()? as usize;
+        Ok(self.take(n)?.to_vec())
     }
     fn cookies(&mut self) -> io::Result<Vec<Cookie>> {
         let n = self.u32()? as usize;
@@ -295,6 +313,7 @@ macro_rules! messages {
     (@w $w:ident, kind, $f:ident) => { $w.u8(*$f as u8) };
     (@w $w:ident, cookie, $f:ident) => { $w.cookie($f) };
     (@w $w:ident, cookies, $f:ident) => { $w.cookies($f) };
+    (@w $w:ident, bytes, $f:ident) => { $w.bytes($f) };
     (@r $r:ident, u32) => { $r.u32()? };
     (@r $r:ident, i32) => { $r.i32()? };
     (@r $r:ident, u64) => { $r.u64()? };
@@ -304,6 +323,7 @@ macro_rules! messages {
     (@r $r:ident, kind) => { $r.mouse_kind()? };
     (@r $r:ident, cookie) => { $r.cookie()? };
     (@r $r:ident, cookies) => { $r.cookies()? };
+    (@r $r:ident, bytes) => { $r.bytes()? };
 }
 
 messages!(ToHost {
@@ -338,6 +358,9 @@ messages!(ToHost {
     29 DeleteCookies { view: u32, name: str, uri: str, domain: str, path: str }
     30 DeleteAllCookies { view: u32 }
     31 HostReply { view: u32, req: u64, json: str }
+    32 SetResourceFilters { view: u32, filters: str }
+    33 ResourceResponse { view: u32, req: u64, status: i32, reason: str, headers: str, body: bytes }
+    34 ResourceContinue { view: u32, req: u64, uri: str, method: str, headers: str, body: bytes }
 });
 
 messages!(ToClient {
@@ -359,6 +382,7 @@ messages!(ToClient {
     16 Cookies { view: u32, req: u64, cookies: cookies }
     17 HostCall { view: u32, req: u64, json: str }
     18 ImeCursorArea { view: u32, x: i32, y: i32, width: i32, height: i32 }
+    19 ResourceRequest { view: u32, req: u64, uri: str, method: str, headers: str, main: bool, body: bytes }
 });
 
 #[cfg(test)]
@@ -387,6 +411,24 @@ mod tests {
         round_host(ToHost::SetCookie { view: 1, cookie: Cookie { name: "accessToken".into(), value: "x=y".into(), domain: ".kyobobook.co.kr".into(), path: "/".into(), expires: -1.0, http_only: true, secure: true, same_site: 1 } });
         round_client(ToClient::Cookies { view: 1, req: 3, cookies: vec![Cookie::default(), Cookie { name: "a".into(), expires: 1.7e9, ..Default::default() }] });
         round_client(ToClient::NavigationCompleted { view: 2, nav: 5, success: false, http_status: 404, error: -3 });
+        round_host(ToHost::ResourceResponse {
+            view: 1,
+            req: 9,
+            status: 200,
+            reason: "OK".into(),
+            headers: "Content-Type: image/png\n".into(),
+            body: vec![0, 1, 2, 255],
+        });
+        round_host(ToHost::ResourceContinue { view: 1, req: 10, uri: "https://a.b/x".into(), method: "POST".into(), headers: "A: b\n".into(), body: b"{}".to_vec() });
+        round_client(ToClient::ResourceRequest {
+            view: 1,
+            req: 10,
+            uri: "https://a.b/x".into(),
+            method: "POST".into(),
+            headers: String::new(),
+            main: false,
+            body: vec![1, 2],
+        });
     }
 
     #[test]
