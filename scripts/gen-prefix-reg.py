@@ -4,6 +4,7 @@
 - 폰트: scripts/gen-fonts.py 가 만든 폰트를 등록하고, Windows 기본 한글 폰트 이름은
   Malgun Gothic 으로 대체, Tahoma -> DejaVu Sans, Arial -> Arimo + FontLink
 - 트레이: explorer 의 대체 트레이 창 끄기 (patches/0004 가 바로 보낸다)
+- WebView2: msedgewebview2.exe 만 dxgi·d3d11·d3d10core 를 내장으로 (AppDefaults)
 
 Wayland 드라이버(Graphics), DXVK DllOverrides 는 wiku 토글이 하고 (flake.nix defaults: wayland, dxvk),
 winemenubuilder 는 wiku 가 끈다 (앱 메뉴는 wiku 가 prefix 별로 만든다). wiku 는 이 파일 다음에 자기 것을 적용한다.
@@ -54,6 +55,10 @@ LINK_SANS = [
 LINK_MONO = ["Courier New", "Consolas", "Lucida Console"]
 
 
+# msedgewebview2.exe 만 Wine 내장 DLL 을 쓴다 (AppDefaults)
+WEBVIEW2_BUILTIN = ["dxgi", "d3d11", "d3d10core"]
+
+
 def q(s: str) -> str:
     return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
@@ -89,6 +94,12 @@ def main() -> None:
         # (SWP_NOACTIVATE 무시). 끈다.
         r"[HKEY_CURRENT_USER\Software\Wine\Explorer]",
         '"ShowSystray"=dword:00000000',
+        "",
+        # WebView2: 다른 프로세스 창 표시(0015)로 보이게 하려면 GPU 프로세스가 DXVK 의 dxgi 가 아니라
+        # Wine 내장 dxgi 를 써야 한다 (staging 의 합성 스왑체인 HACK 을 타려면). wiku 의 DXVK 토글은
+        # 전역 DllOverrides 를 native 로 바꾸므로 이 앱만 AppDefaults 로 되돌린다.
+        r"[HKEY_CURRENT_USER\Software\Wine\AppDefaults\msedgewebview2.exe\DllOverrides]",
+        *(f'"{k}"="builtin"' for k in WEBVIEW2_BUILTIN),
         "",
         # WinRT Toast 알림 XML(patches/0027): 기존 prefix 에도 XmlDocument ActivatableClassId 등록
         r"[HKEY_LOCAL_MACHINE\Software\Microsoft\WindowsRuntime\ActivatableClassId\Windows.Data.Xml.Dom.XmlDocument]",
