@@ -46,6 +46,8 @@ impl Options {
 pub struct Environment {
     pub user_data_folder: RefCell<String>,
     pub options: Options,
+    /// 엔진 호스트 연결 (없으면 엔진 없이 흉내만)
+    pub conn: Option<std::rc::Rc<crate::host::HostConn>>,
     events: Events,
 }
 
@@ -57,8 +59,13 @@ impl EventSource for Environment {
 
 impl Environment {
     /// 참조 하나를 가진 새 환경
-    pub fn create(user_data_folder: String, options: Options) -> ComPtr {
-        let p = Obj::new(Environment { user_data_folder: RefCell::new(user_data_folder), options, events: Default::default() });
+    pub fn create(user_data_folder: String, options: Options, conn: Option<crate::host::HostConn>) -> ComPtr {
+        let p = Obj::new(Environment {
+            user_data_folder: RefCell::new(user_data_folder),
+            options,
+            conn: conn.map(std::rc::Rc::new),
+            events: Default::default(),
+        });
         unsafe { ComPtr::from_owned(p).unwrap() }
     }
 }

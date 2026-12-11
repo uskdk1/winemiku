@@ -1,0 +1,242 @@
+//! wm-webview-host (리눅스) 실행과 연결. 환경마다 하나.
+//!
+//! 1. 호스트 경로: 환경 변수 `WM_WEBVIEW_HOST`(유닉스 경로), 없으면 이 DLL 옆 `wm-webview-host.path` 파일 내용
+//! 2. `CreateProcessW("Z:\…\wm-webview-host" <소켓 유닉스 경로> <데이터 폴더 유닉스 경로>)` — Wine 은 ELF 를 그대로 실행한다
+//! 3. AF_UNIX 로 `Z:\…` 경로에 연결 (호스트가 소켓을 열 때까지 재시도) → Hello / Ready
+//! 4. 읽기 스레드가 받은 메시지를 UI 스레드로 넘긴다 ([`crate::webview::on_host`])
+
+use crate::ui;
+use std::cell::Cell;
+use std::sync::atomic::{AtomicU32, Ordering};
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Networking::WinSock::*;
+use windows_sys::Win32::System::LibraryLoader::*;
+use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapFree};
+use windows_sys::Win32::System::Threading::*;
+use wv_com::strings::wide;
+use wv_com::wvlog;
+use wv_proto::{ToClient, ToHost, ViewId, VERSION};
+
+static NEXT_CONN: AtomicU32 = AtomicU32::new(1);
+
+/// 연결 하나. 보내기는 UI 스레드에서만 한다.
+pub struct HostConn {
+    pub id: u32,
+    sock: SOCKET,
+    next_view: Cell<ViewId>,
+    /// 보내기가 한 번 실패하면 끊긴 것으로 본다 (기록 반복 방지)
+    dead: Cell<bool>,
+}
+
+// 연결을 만드는 동안만 작업 스레드에 있다가 UI 스레드로 넘어간다
+unsafe impl Send for HostConn {}
+
+impl HostConn {
+    pub fn new_view_id(&self) -> ViewId {
+        let v = self.next_view.get();
+        self.next_view.set(v + 1);
+        v
+    }
+
+    pub fn send(&self, m: ToHost) {
+        if self.dead.get() {
+            return;
+        }
+        if let Err(e) = (SockIo(self.sock)).write_all_msg(&m) {
+            wvlog!("호스트로 보내기 실패: {e} (이후 보내지 않음)");
+            self.dead.set(true);
+        }
+    }
+}
+
+impl Drop for HostConn {
+    fn drop(&mut self) {
+        unsafe { closesocket(self.sock) };
+    }
+}
+
+struct SockIo(SOCKET);
+
+impl SockIo {
+    fn write_all_msg(&self, m: &ToHost) -> std::io::Result<()> {
+        use std::io::Write;
+        let mut s = SockIo(self.0);
+        s.write_all(&m.encode())
+    }
+}
+
+impl std::io::Read for SockIo {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = unsafe { recv(self.0, buf.as_mut_ptr(), buf.len().min(i32::MAX as usize) as i32, 0) };
+        if n < 0 {
+            return Err(std::io::Error::other(format!("recv {}", unsafe { WSAGetLastError() })));
+        }
+        Ok(n as usize)
+    }
+}
+
+impl std::io::Write for SockIo {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = unsafe { send(self.0, buf.as_ptr(), buf.len().min(i32::MAX as usize) as i32, 0) };
+        if n < 0 {
+            return Err(std::io::Error::other(format!("send {}", unsafe { WSAGetLastError() })));
+        }
+        Ok(n as usize)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[repr(C)]
+struct SockaddrUn {
+    family: u16,
+    path: [u8; 108],
+}
+
+/// Windows 경로 → 유닉스 경로 (Wine 의 wine_get_unix_file_name)
+pub fn unix_path(win: &str) -> Option<String> {
+    type F = unsafe extern "system" fn(*const u16) -> *mut u8;
+    unsafe {
+        let k = GetModuleHandleW(wide("kernel32").as_ptr());
+        let f: F = std::mem::transmute(GetProcAddress(k, c"wine_get_unix_file_name".as_ptr() as _)?);
+        let p = f(wide(win).as_ptr());
+        if p.is_null() {
+            return None;
+        }
+        let s = std::ffi::CStr::from_ptr(p as _).to_string_lossy().into_owned();
+        HeapFree(GetProcessHeap(), 0, p as _);
+        Some(s)
+    }
+}
+
+/// 유닉스 경로 → Wine 의 Z: 경로
+pub fn z_path(unix: &str) -> String {
+    format!("Z:{}", unix.replace('/', "\\"))
+}
+
+/// 호스트 실행 파일 (유닉스 경로)
+fn host_binary() -> Option<String> {
+    if let Ok(p) = std::env::var("WM_WEBVIEW_HOST") {
+        return Some(p);
+    }
+    // 이 DLL 옆의 wm-webview-host.path
+    unsafe {
+        let mut h = std::ptr::null_mut();
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            host_binary as *const () as *const u16,
+            &mut h,
+        );
+        let mut buf = [0u16; 1024];
+        let n = GetModuleFileNameW(h, buf.as_mut_ptr(), buf.len() as u32) as usize;
+        let dll = String::from_utf16_lossy(&buf[..n]);
+        let dir = dll.rsplit_once('\\')?.0;
+        let s = std::fs::read_to_string(format!("{dir}\\wm-webview-host.path")).ok()?;
+        Some(s.trim().to_string())
+    }
+}
+
+/// 호스트를 띄우고 연결한다 (작업 스레드에서 부른다). 실패하면 None.
+/// `ui_hwnd`: 받은 메시지를 넘길 UI 스레드의 디스패치 창
+pub fn start(user_data_folder: &str, user_agent: &str, language: &str, args: &str, ui_hwnd: HWND) -> Option<HostConn> {
+    let Some(bin) = host_binary() else {
+        wvlog!("호스트 경로 없음 (WM_WEBVIEW_HOST 나 wm-webview-host.path) → 엔진 없이 동작");
+        return None;
+    };
+    let data_win = format!("{}\\EBWebView-wm", user_data_folder.trim_end_matches('\\'));
+    let _ = std::fs::create_dir_all(&data_win);
+    let data = unix_path(&data_win)?;
+    let runtime_dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
+    let id = NEXT_CONN.fetch_add(1, Ordering::Relaxed);
+    let sock_path = format!("{runtime_dir}/wm-webview-{}-{id}.sock", std::process::id());
+
+    // 실행
+    let mut cmd = wide(&format!("\"{}\" \"{sock_path}\" \"{data}\"", z_path(&bin)));
+    unsafe {
+        let si = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, ..std::mem::zeroed() };
+        let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+        let ok = CreateProcessW(
+            std::ptr::null(),
+            cmd.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            0,
+            std::ptr::null(),
+            std::ptr::null(),
+            &si,
+            &mut pi,
+        );
+        if ok == 0 {
+            wvlog!("호스트 실행 실패 {bin}: {}", GetLastError());
+            return None;
+        }
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    wvlog!("호스트 실행 {bin} (소켓 {sock_path})");
+
+    // 연결 (최대 10초)
+    let sock = unsafe {
+        let mut wsa: WSADATA = std::mem::zeroed();
+        WSAStartup(0x202, &mut wsa);
+        let win = z_path(&sock_path);
+        let mut addr = SockaddrUn { family: AF_UNIX, path: [0; 108] };
+        if win.len() >= addr.path.len() {
+            wvlog!("소켓 경로가 너무 김 {win}");
+            return None;
+        }
+        addr.path[..win.len()].copy_from_slice(win.as_bytes());
+        let mut connected = None;
+        for _ in 0..200 {
+            let s = socket(AF_UNIX as i32, SOCK_STREAM, 0);
+            if s == INVALID_SOCKET {
+                wvlog!("socket 실패 {}", WSAGetLastError());
+                return None;
+            }
+            if connect(s, &addr as *const _ as *const SOCKADDR, std::mem::size_of::<SockaddrUn>() as i32) == 0 {
+                connected = Some(s);
+                break;
+            }
+            closesocket(s);
+            Sleep(50);
+        }
+        connected.or_else(|| {
+            wvlog!("호스트에 연결 못 함");
+            None
+        })?
+    };
+
+    let conn = HostConn { id, sock, next_view: Cell::new(1), dead: Cell::new(false) };
+    conn.send(ToHost::Hello {
+        version: VERSION,
+        user_agent: user_agent.into(),
+        language: language.into(),
+        args: args.into(),
+    });
+    match ToClient::read_from(&mut SockIo(sock)) {
+        Ok(ToClient::Ready { version, engine }) => wvlog!("호스트 준비 v{version} {engine}"),
+        other => {
+            wvlog!("호스트 첫 답이 Ready 가 아님: {other:?}");
+            return None;
+        }
+    }
+
+    // 읽기 스레드
+    let hwnd = ui_hwnd as usize;
+    std::thread::spawn(move || {
+        let mut io = SockIo(sock);
+        loop {
+            match ToClient::read_from(&mut io) {
+                Ok(m) => ui::post_to(hwnd as HWND, move || crate::webview::on_host(id, m)),
+                Err(e) => {
+                    wvlog!("호스트 연결 끝: {e}");
+                    ui::post_to(hwnd as HWND, move || crate::webview::on_host_lost(id));
+                    return;
+                }
+            }
+        }
+    });
+    Some(conn)
+}

@@ -125,8 +125,10 @@
         inherit (winemiku) dxvk;
       });
 
+      wpewebkit = pkgs.callPackage ./webview/nix/wpewebkit.nix { };
+
       webviewShell =
-        cross: arch:
+        cross: arch: extra:
         let
           T = lib.toUpper arch;
         in
@@ -140,11 +142,14 @@
             pkgs.rustfmt
             pkgs.rust-analyzer
             pkgs.pkg-config
-          ];
+          ]
+          ++ extra;
           # mingw pthread 는 Windows 대상 링크에만 (buildInputs 에 두면 리눅스 링크에 섞인다)
           "CARGO_TARGET_${T}_PC_WINDOWS_GNU_LINKER" = "${arch}-w64-mingw32-gcc";
           "CARGO_TARGET_${T}_PC_WINDOWS_GNU_RUSTFLAGS" = "-L native=${cross.windows.pthreads}/lib";
           WV_TARGET = "${arch}-pc-windows-gnu";
+          # wv-host 가 https 용 TLS 모듈 경로를 실행 파일에 넣는다
+          WM_GIO_MODULES = "${pkgs.glib-networking}/lib/gio/modules";
           shellHook = ''
             source ${./scripts/dev.sh}
           '';
@@ -159,7 +164,7 @@
         # 패치가 건드리는 모듈만 빌드한 결과 (dll·so·wineserver)
         wine-miku-modules = winemiku.modules;
         # WebView2 → WebKit 번역 계층(webview/)이 쓰는 WPE WebKit
-        wpewebkit = pkgs.callPackage ./webview/nix/wpewebkit.nix { };
+        inherit wpewebkit;
       };
 
       # 개발 셸: wine 빌드 의존성 전부 + Rust 툴체인 + 실행용 vanilla wine + 헬퍼 함수
@@ -189,8 +194,8 @@
         # WebView2 → WebKit 번역 계층 개발 셸 (webview/):
         # Windows PE DLL 과 리눅스 쪽을 같은 cargo 로 빌드한다. 32비트 앱(교보 등)용 DLL 은 webview32 에서
         # (mingw rustc 는 대상 하나의 std 만 가지므로 셸을 나눈다)
-        webview = webviewShell pkgs.pkgsCross.mingwW64 "x86_64";
-        webview32 = webviewShell pkgs.pkgsCross.mingw32 "i686";
+        webview = webviewShell pkgs.pkgsCross.mingwW64 "x86_64" [ wpewebkit pkgs.libxkbcommon ]; # wv-host 가 WPE 에 링크 (WPE 헤더가 xkbcommon 을 포함)
+        webview32 = webviewShell pkgs.pkgsCross.mingw32 "i686" [ ];
 
         # 경량 개발 셸: patches/ 변경 시 wine-miku-modules 재빌드 없이 Rust 테스트·wm-build 즉시 실행
         rust = wine-vanilla.overrideAttrs (o: {

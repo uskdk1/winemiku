@@ -54,6 +54,38 @@ com_class!(NavigationCompleted, ICoreWebView2NavigationCompletedEventArgs2, |vt|
     getter!(vt, ICoreWebView2NavigationCompletedEventArgs2, NavigationCompleted, get_HttpStatusCode: i32, |me| me.http_status);
 });
 
+pub struct DomContentLoaded {
+    pub id: u64,
+}
+
+com_class!(DomContentLoaded, ICoreWebView2DOMContentLoadedEventArgs, |vt| {
+    getter!(vt, ICoreWebView2DOMContentLoadedEventArgs, DomContentLoaded, get_NavigationId: u64, |me| me.id);
+});
+
+/// 페이지가 chrome.webview.postMessage 로 보낸 것. json 은 메시지의 JSON 표현
+pub struct WebMessage {
+    pub source: String,
+    pub json: String,
+}
+
+com_class!(WebMessage, ICoreWebView2WebMessageReceivedEventArgs, |vt| {
+    str_getter!(vt, ICoreWebView2WebMessageReceivedEventArgs, WebMessage, get_Source, |me| me.source.clone());
+    str_getter!(vt, ICoreWebView2WebMessageReceivedEventArgs, WebMessage, get_WebMessageAsJson, |me| me.json.clone());
+    set!(vt, ICoreWebView2WebMessageReceivedEventArgs, TryGetWebMessageAsString, web_message_as_string);
+});
+
+unsafe extern "system" fn web_message_as_string(this: *mut c_void, out: *mut LPWSTR) -> HRESULT {
+    match wv_proto::conv::json_string_value(&Obj::<WebMessage>::from_this(this).inner.json) {
+        Some(s) => wv_com::strings::out_str(out, &s),
+        None => {
+            if !out.is_null() {
+                *out = std::ptr::null_mut();
+            }
+            E_INVALIDARG
+        }
+    }
+}
+
 /// 인자 객체 하나를 만들어 쓰고 버리기
 pub fn with<T: Class>(v: T, f: impl FnOnce(*mut c_void)) {
     let p = Obj::new(v);

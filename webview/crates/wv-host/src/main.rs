@@ -1,0 +1,695 @@
+//! wm-webview-host: WPE WebKit 으로 웹 콘텐츠를 그리고 wv-runtime(Wine 안 DLL)과 통신한다.
+//!
+//! 사용: `wm-webview-host <소켓 경로> <데이터 폴더>`
+//! 소켓을 열고 DLL 하나의 연결을 기다린다. 연결이 끊기면 끝난다. 규약은 wv-proto 참고.
+//!
+//! 스레드: 메인 스레드가 GLib 메인 루프와 WebKit 을 돌린다. 소켓 읽기 스레드는 메시지를
+//! `g_main_context_invoke` 로 메인 스레드에 넘기기만 한다. 소켓 쓰기는 메인 스레드에서만.
+
+mod ffi;
+
+use ffi::*;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ffi::{c_char, c_int, c_void};
+use std::io::Write;
+use std::os::unix::fs::FileExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use wv_proto::{MouseKind, ToClient, ToHost, ViewId, VERSION};
+
+macro_rules! log {
+    ($($t:tt)*) => { eprintln!("wm-webview-host[{}]: {}", std::process::id(), format_args!($($t)*)) };
+}
+
+/// `window.chrome.webview` 흉내 (문서 시작 때 모든 프레임에)
+const POLYFILL: &str = r#"(function () {
+  if (window.chrome && window.chrome.webview) return;
+  const listeners = new Set();
+  const webview = {
+    postMessage(m) { window.webkit.messageHandlers.wmWebView.postMessage(JSON.stringify(m)); },
+    addEventListener(t, f) { if (t === 'message') listeners.add(f); },
+    removeEventListener(t, f) { if (t === 'message') listeners.delete(f); },
+    hostObjects: {},
+  };
+  if (!window.chrome) window.chrome = {};
+  window.chrome.webview = webview;
+  window.__wmWebViewDispatch = function (data) {
+    const ev = new MessageEvent('message', { data });
+    listeners.forEach(f => { try { f(ev); } catch (e) { console.error(e); } });
+  };
+})();"#;
+
+struct Shm {
+    file: std::fs::File,
+    path: String,
+    width: i32,
+    height: i32,
+}
+
+struct View {
+    wv: Ptr,
+    wpe: Ptr,
+    ucm: Ptr,
+    scripts: HashMap<String, Ptr>,
+    /// DLL 이 시작한 탐색의 번호 (다음 NavigationStarting 에 붙인다)
+    pending_nav: Option<u64>,
+    nav: u64,
+    failed: bool,
+    shm: Option<Shm>,
+    shm_n: u32,
+    seq: u64,
+    /// DLL 이 아직 FrameDone 을 안 보낸 프레임이 있음
+    busy: bool,
+    /// busy 동안 들어온 최신 프레임
+    pending_frame: Option<(Vec<u8>, i32, i32)>,
+    last_press: u32,
+}
+
+struct Host {
+    out: UnixStream,
+    display: Ptr,
+    session: Ptr,
+    user_agent: String,
+    views: HashMap<ViewId, View>,
+    by_wpe: HashMap<usize, ViewId>,
+    decisions: HashMap<u64, Ptr>,
+    next_decision: u64,
+    next_engine_nav: u64,
+    main_loop: Ptr,
+}
+
+thread_local! {
+    static HOST: RefCell<Option<Host>> = const { RefCell::new(None) };
+}
+
+fn with<R>(f: impl FnOnce(&mut Host) -> R) -> Option<R> {
+    HOST.with(|h| h.borrow_mut().as_mut().map(f))
+}
+
+impl Host {
+    fn send(&mut self, m: ToClient) {
+        if let Err(e) = m.write_to(&mut self.out) {
+            log!("보내기 실패: {e}");
+            unsafe { g_main_loop_quit(self.main_loop) };
+        }
+    }
+}
+
+fn send(m: ToClient) {
+    with(|h| h.send(m));
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 3 {
+        eprintln!("사용법: wm-webview-host <소켓 경로> <데이터 폴더>");
+        std::process::exit(2);
+    }
+    let (sock, data_dir) = (&args[1], &args[2]);
+    // GIO 가 초기화되기 전에 TLS 모듈 경로를 앞에 붙인다 (시스템이 gvfs·dconf 경로로 이미 채워 두는 경우가 많다)
+    if let Some(p) = option_env!("WM_GIO_MODULES") {
+        let v = match std::env::var("GIO_EXTRA_MODULES") {
+            Ok(old) if !old.is_empty() => format!("{p}:{old}"),
+            _ => p.to_string(),
+        };
+        std::env::set_var("GIO_EXTRA_MODULES", v);
+    }
+    let _ = std::fs::remove_file(sock);
+    let listener = UnixListener::bind(sock).unwrap_or_else(|e| {
+        log!("소켓 {sock} 열기 실패: {e}");
+        std::process::exit(1)
+    });
+    log!("연결 대기 {sock}");
+    let (mut stream, _) = listener.accept().expect("accept");
+    let _ = std::fs::remove_file(sock);
+
+    let (user_agent, language) = match ToHost::read_from(&mut stream) {
+        Ok(ToHost::Hello { version, user_agent, language, args }) => {
+            log!("Hello v{version} lang={language:?} args={args:?}");
+            (user_agent, language)
+        }
+        other => {
+            log!("첫 메시지가 Hello 가 아님: {other:?}");
+            std::process::exit(1);
+        }
+    };
+    let _ = language; // TODO: Accept-Language
+
+    unsafe {
+        wm_glue_install();
+        let display = wpe_display_headless_new();
+        let mut err: *mut GError = std::ptr::null_mut();
+        if wpe_display_connect(display, &mut err) == 0 {
+            log!("WPE 디스플레이 연결 실패: {}", if err.is_null() { String::new() } else { cstr((*err).message) });
+            std::process::exit(1);
+        }
+        let data = c(&format!("{data_dir}/data"));
+        let cache = c(&format!("{data_dir}/cache"));
+        let session = webkit_network_session_new(data.as_ptr(), cache.as_ptr());
+        let main_loop = g_main_loop_new(std::ptr::null_mut(), 0);
+        let out = stream.try_clone().expect("소켓 복제");
+        HOST.with(|h| {
+            *h.borrow_mut() = Some(Host {
+                out,
+                display,
+                session,
+                user_agent,
+                views: HashMap::new(),
+                by_wpe: HashMap::new(),
+                decisions: HashMap::new(),
+                next_decision: 1,
+                next_engine_nav: 1 << 48,
+                main_loop,
+            })
+        });
+        send(ToClient::Ready { version: VERSION, engine: "WPE WebKit".into() });
+
+        // 읽기 스레드 → 메인 루프
+        std::thread::spawn(move || loop {
+            match ToHost::read_from(&mut stream) {
+                Ok(m) => g_main_context_invoke(std::ptr::null_mut(), on_message, Box::into_raw(Box::new(Some(m))) as Ptr),
+                Err(e) => {
+                    log!("연결 끝: {e}");
+                    g_main_context_invoke(std::ptr::null_mut(), on_message, Box::into_raw(Box::new(None::<ToHost>)) as Ptr);
+                    return;
+                }
+            }
+        });
+        g_main_loop_run(main_loop);
+    }
+    // 프레임 파일 정리
+    with(|h| {
+        for v in h.views.values() {
+            if let Some(s) = &v.shm {
+                let _ = std::fs::remove_file(&s.path);
+            }
+        }
+    });
+    log!("끝");
+}
+
+unsafe extern "C" fn on_message(p: Ptr) -> gboolean {
+    let m = *Box::from_raw(p as *mut Option<ToHost>);
+    match m {
+        Some(m) => handle(m),
+        None => {
+            with(|h| g_main_loop_quit(h.main_loop));
+        }
+    }
+    0
+}
+
+fn view_ptrs(id: ViewId) -> Option<(Ptr, Ptr)> {
+    with(|h| h.views.get(&id).map(|v| (v.wv, v.wpe))).flatten()
+}
+
+fn handle(m: ToHost) {
+    unsafe {
+        match m {
+            ToHost::Hello { .. } => log!("Hello 가 두 번 옴"),
+            ToHost::CreateView { view, width, height, scale } => create_view(view, width, height, scale),
+            ToHost::DestroyView { view } => destroy_view(view),
+            ToHost::Resize { view, width, height, .. } => {
+                if let Some((_, wpe)) = view_ptrs(view) {
+                    let t = wpe_view_get_toplevel(wpe);
+                    if !t.is_null() {
+                        wpe_toplevel_resize(t, width.max(1) as c_int, height.max(1) as c_int);
+                    }
+                }
+            }
+            ToHost::SetVisible { view, visible } => {
+                if let Some((_, wpe)) = view_ptrs(view) {
+                    wpe_view_set_visible(wpe, visible as gboolean);
+                }
+            }
+            ToHost::Focus { view, focused } => {
+                if let Some((_, wpe)) = view_ptrs(view) {
+                    if focused {
+                        wpe_view_focus_in(wpe)
+                    } else {
+                        wpe_view_focus_out(wpe)
+                    }
+                }
+            }
+            ToHost::Navigate { view, nav, uri } => {
+                if let Some((wv, _)) = view_ptrs(view) {
+                    with(|h| h.views.get_mut(&view).map(|v| v.pending_nav = Some(nav)));
+                    let u = c(&uri);
+                    webkit_web_view_load_uri(wv, u.as_ptr());
+                }
+            }
+            ToHost::LoadHtml { view, nav, html } => {
+                if let Some((wv, _)) = view_ptrs(view) {
+                    with(|h| h.views.get_mut(&view).map(|v| v.pending_nav = Some(nav)));
+                    let s = c(&html);
+                    webkit_web_view_load_html(wv, s.as_ptr(), std::ptr::null());
+                }
+            }
+            ToHost::Reload { view } => view_call(view, webkit_web_view_reload),
+            ToHost::Stop { view } => view_call(view, webkit_web_view_stop_loading),
+            ToHost::GoBack { view } => view_call(view, webkit_web_view_go_back),
+            ToHost::GoForward { view } => view_call(view, webkit_web_view_go_forward),
+            ToHost::Decide { decision, allow, .. } => {
+                if let Some(d) = with(|h| h.decisions.remove(&decision)).flatten() {
+                    if allow {
+                        webkit_policy_decision_use(d)
+                    } else {
+                        webkit_policy_decision_ignore(d)
+                    }
+                    g_object_unref(d);
+                }
+            }
+            ToHost::ExecuteScript { view, req, script } => {
+                if let Some((wv, _)) = view_ptrs(view) {
+                    let s = c(&script);
+                    let data = Box::into_raw(Box::new((view, req))) as Ptr;
+                    webkit_web_view_evaluate_javascript(
+                        wv,
+                        s.as_ptr(),
+                        -1,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        Some(on_script_done),
+                        data,
+                    );
+                }
+            }
+            ToHost::AddUserScript { view, id, script } => {
+                with(|h| {
+                    if let Some(v) = h.views.get_mut(&view) {
+                        let s = c(&script);
+                        let us = webkit_user_script_new(
+                            s.as_ptr(),
+                            WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
+                            WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START,
+                            std::ptr::null(),
+                            std::ptr::null(),
+                        );
+                        webkit_user_content_manager_add_script(v.ucm, us);
+                        v.scripts.insert(id, us);
+                    }
+                });
+            }
+            ToHost::RemoveUserScript { view, id } => {
+                with(|h| {
+                    if let Some(v) = h.views.get_mut(&view) {
+                        if let Some(us) = v.scripts.remove(&id) {
+                            webkit_user_content_manager_remove_script(v.ucm, us);
+                            webkit_user_script_unref(us);
+                        }
+                    }
+                });
+            }
+            ToHost::PostWebMessage { view, json } => {
+                if let Some((wv, _)) = view_ptrs(view) {
+                    // json 은 그대로 JS 식이 된다 (DLL 이 문자열 메시지는 JSON 문자열로 바꿔 보낸다)
+                    let s = c(&format!("window.__wmWebViewDispatch && window.__wmWebViewDispatch({json});"));
+                    webkit_web_view_evaluate_javascript(
+                        wv,
+                        s.as_ptr(),
+                        -1,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        None,
+                        std::ptr::null_mut(),
+                    );
+                }
+            }
+            ToHost::SetUserAgent { view, user_agent } => {
+                if let Some((wv, _)) = view_ptrs(view) {
+                    let s = c(&user_agent);
+                    webkit_settings_set_user_agent(webkit_web_view_get_settings(wv), s.as_ptr());
+                }
+            }
+            ToHost::SetScriptEnabled { view, enabled } => {
+                if let Some((wv, _)) = view_ptrs(view) {
+                    webkit_settings_set_enable_javascript(webkit_web_view_get_settings(wv), enabled as gboolean);
+                }
+            }
+            ToHost::SetZoom { view, zoom } => {
+                if let Some((wv, _)) = view_ptrs(view) {
+                    webkit_web_view_set_zoom_level(wv, zoom);
+                }
+            }
+            ToHost::Mouse { view, kind, button, x, y, modifiers, time } => mouse(view, kind, button, x, y, modifiers, time),
+            ToHost::Wheel { view, x, y, dx, dy, modifiers, time } => {
+                if let Some((_, wpe)) = view_ptrs(view) {
+                    let e = wpe_event_scroll_new(wpe, WPE_INPUT_SOURCE_MOUSE, time, modifiers, dx, dy, 0, 0, x, y);
+                    wpe_view_event(wpe, e);
+                    wpe_event_unref(e);
+                }
+            }
+            ToHost::Key { view, down, keyval, keycode, modifiers, time } => {
+                if let Some((_, wpe)) = view_ptrs(view) {
+                    let ty = if down { WPE_EVENT_KEYBOARD_KEY_DOWN } else { WPE_EVENT_KEYBOARD_KEY_UP };
+                    let e = wpe_event_keyboard_new(ty, wpe, WPE_INPUT_SOURCE_KEYBOARD, time, modifiers, keycode, keyval);
+                    wpe_view_event(wpe, e);
+                    wpe_event_unref(e);
+                }
+            }
+            ToHost::ImePreedit { .. } | ToHost::ImeCommit { .. } => {
+                // TODO(2단계): WPEInputMethodContext
+            }
+            ToHost::FrameDone { view, seq } => frame_done(view, seq),
+        }
+    }
+}
+
+unsafe fn view_call(view: ViewId, f: unsafe extern "C" fn(Ptr)) {
+    if let Some((wv, _)) = view_ptrs(view) {
+        f(wv);
+    }
+}
+
+unsafe fn mouse(view: ViewId, kind: MouseKind, button: u32, x: f64, y: f64, mods: u32, time: u32) {
+    let Some((_, wpe)) = view_ptrs(view) else { return };
+    let e = match kind {
+        MouseKind::Move => wpe_event_pointer_move_new(WPE_EVENT_POINTER_MOVE, wpe, WPE_INPUT_SOURCE_MOUSE, time, mods, x, y, 0.0, 0.0),
+        MouseKind::Leave => wpe_event_pointer_move_new(WPE_EVENT_POINTER_LEAVE, wpe, WPE_INPUT_SOURCE_MOUSE, time, mods, x, y, 0.0, 0.0),
+        MouseKind::Down => {
+            let n = wpe_view_compute_press_count(wpe, x, y, button, time);
+            with(|h| h.views.get_mut(&view).map(|v| v.last_press = n));
+            wpe_event_pointer_button_new(WPE_EVENT_POINTER_DOWN, wpe, WPE_INPUT_SOURCE_MOUSE, time, mods, button, x, y, n)
+        }
+        MouseKind::Up => {
+            let n = with(|h| h.views.get(&view).map(|v| v.last_press)).flatten().unwrap_or(1);
+            wpe_event_pointer_button_new(WPE_EVENT_POINTER_UP, wpe, WPE_INPUT_SOURCE_MOUSE, time, mods, button, x, y, n)
+        }
+    };
+    wpe_view_event(wpe, e);
+    wpe_event_unref(e);
+}
+
+unsafe fn create_view(id: ViewId, width: u32, height: u32, _scale: f64) {
+    let Some((display, session, ua)) = with(|h| (h.display, h.session, h.user_agent.clone())) else { return };
+    let settings = webkit_settings_new();
+    if !ua.is_empty() {
+        let s = c(&ua);
+        webkit_settings_set_user_agent(settings, s.as_ptr());
+    }
+    let ucm = webkit_user_content_manager_new();
+    webkit_user_content_manager_register_script_message_handler(ucm, c"wmWebView".as_ptr(), std::ptr::null());
+    let poly = c(POLYFILL);
+    let us = webkit_user_script_new(
+        poly.as_ptr(),
+        WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
+        WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START,
+        std::ptr::null(),
+        std::ptr::null(),
+    );
+    webkit_user_content_manager_add_script(ucm, us);
+    webkit_user_script_unref(us);
+
+    let wv = g_object_new(
+        webkit_web_view_get_type(),
+        c"display".as_ptr(),
+        display,
+        c"network-session".as_ptr(),
+        session,
+        c"settings".as_ptr(),
+        settings,
+        c"user-content-manager".as_ptr(),
+        ucm,
+        std::ptr::null::<c_char>(),
+    );
+    g_object_unref(settings);
+    let wpe = webkit_web_view_get_wpe_view(wv);
+    let data = id as usize as Ptr;
+    connect(wv, c"load-changed", on_load_changed as *const c_void, data);
+    connect(wv, c"load-failed", on_load_failed as *const c_void, data);
+    connect(wv, c"decide-policy", on_decide_policy as *const c_void, data);
+    connect(wv, c"notify::title", on_notify_title as *const c_void, data);
+    connect(wv, c"notify::uri", on_notify_uri as *const c_void, data);
+    connect(wv, c"web-process-terminated", on_process_terminated as *const c_void, data);
+    connect(wv, c"close", on_close as *const c_void, data);
+    connect(wv, c"create", on_create as *const c_void, data);
+    connect(ucm, c"script-message-received::wmWebView", on_script_message as *const c_void, data);
+
+    let t = wpe_view_get_toplevel(wpe);
+    if t.is_null() {
+        log!("뷰 {id}: toplevel 없음");
+    } else {
+        wpe_toplevel_resize(t, width.max(1) as c_int, height.max(1) as c_int);
+    }
+    with(|h| {
+        h.by_wpe.insert(wpe as usize, id);
+        h.views.insert(
+            id,
+            View {
+                wv,
+                wpe,
+                ucm,
+                scripts: HashMap::new(),
+                pending_nav: None,
+                nav: 0,
+                failed: false,
+                shm: None,
+                shm_n: 0,
+                seq: 0,
+                busy: false,
+                pending_frame: None,
+                last_press: 1,
+            },
+        );
+    });
+    log!("뷰 {id} 생성 {width}x{height}");
+}
+
+unsafe fn destroy_view(id: ViewId) {
+    if let Some(v) = with(|h| {
+        let v = h.views.remove(&id);
+        if let Some(v) = &v {
+            h.by_wpe.remove(&(v.wpe as usize));
+        }
+        v
+    })
+    .flatten()
+    {
+        for (_, us) in v.scripts {
+            webkit_user_script_unref(us);
+        }
+        g_object_unref(v.wv);
+        g_object_unref(v.ucm);
+        if let Some(s) = v.shm {
+            let _ = std::fs::remove_file(s.path);
+        }
+        log!("뷰 {id} 닫음");
+    }
+}
+
+fn id_of(data: Ptr) -> ViewId {
+    data as usize as ViewId
+}
+
+unsafe extern "C" fn on_load_changed(wv: Ptr, event: c_int, data: Ptr) {
+    let id = id_of(data);
+    let nav = with(|h| h.views.get(&id).map(|v| v.nav)).flatten().unwrap_or(0);
+    match event {
+        WEBKIT_LOAD_STARTED => {
+            with(|h| h.views.get_mut(&id).map(|v| v.failed = false));
+        }
+        WEBKIT_LOAD_COMMITTED => {
+            send(ToClient::SourceChanged { view: id, uri: cstr(webkit_web_view_get_uri(wv)), new_document: true });
+            send(ToClient::ContentLoading { view: id, nav });
+            send(ToClient::HistoryChanged {
+                view: id,
+                can_go_back: webkit_web_view_can_go_back(wv) != 0,
+                can_go_forward: webkit_web_view_can_go_forward(wv) != 0,
+            });
+        }
+        WEBKIT_LOAD_FINISHED => {
+            let failed = with(|h| h.views.get(&id).map(|v| v.failed)).flatten().unwrap_or(false);
+            if !failed {
+                send(ToClient::DomContentLoaded { view: id, nav });
+                send(ToClient::NavigationCompleted { view: id, nav, success: true, http_status: 200, error: 0 });
+            }
+        }
+        _ => {}
+    }
+}
+
+unsafe extern "C" fn on_load_failed(_wv: Ptr, _event: c_int, uri: *const c_char, err: *mut GError, data: Ptr) -> gboolean {
+    let id = id_of(data);
+    let nav = with(|h| {
+        h.views.get_mut(&id).map(|v| {
+            v.failed = true;
+            v.nav
+        })
+    })
+    .flatten()
+    .unwrap_or(0);
+    let (code, msg) = if err.is_null() { (0, String::new()) } else { ((*err).code, cstr((*err).message)) };
+    log!("뷰 {id} 로드 실패 {} ({code}: {msg})", cstr(uri));
+    send(ToClient::NavigationCompleted { view: id, nav, success: false, http_status: 0, error: code });
+    1 // WebKit 오류 페이지를 띄우지 않는다 (그 로드의 완료가 성공으로 한 번 더 가지 않게)
+}
+
+unsafe extern "C" fn on_decide_policy(_wv: Ptr, decision: Ptr, ty: c_int, data: Ptr) -> gboolean {
+    let id = id_of(data);
+    if ty != WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION {
+        return 0; // 기본 처리 (새 창은 "create" 에서)
+    }
+    // TODO: 하위 프레임 탐색은 FrameNavigationStarting 으로 나눠야 한다 (웹 프로세스 확장 필요)
+    let action = webkit_navigation_policy_decision_get_navigation_action(decision);
+    let uri = cstr(webkit_uri_request_get_uri(webkit_navigation_action_get_request(action)));
+    let user = webkit_navigation_action_is_user_gesture(action) != 0;
+    let redirect = webkit_navigation_action_is_redirect(action) != 0;
+    let Some((nav, dec)) = with(|h| {
+        let dec = h.next_decision;
+        h.next_decision += 1;
+        let engine_nav = h.next_engine_nav;
+        let v = h.views.get_mut(&id)?;
+        let nav = match v.pending_nav.take() {
+            Some(n) => n,
+            None => {
+                h.next_engine_nav += 1;
+                engine_nav
+            }
+        };
+        v.nav = nav;
+        h.decisions.insert(dec, g_object_ref(decision));
+        Some((nav, dec))
+    })
+    .flatten() else {
+        return 0;
+    };
+    send(ToClient::NavigationStarting { view: id, nav, decision: dec, uri, user_initiated: user, redirected: redirect });
+    1 // DLL 의 Decide 를 기다린다
+}
+
+unsafe extern "C" fn on_notify_title(wv: Ptr, _pspec: Ptr, data: Ptr) {
+    send(ToClient::TitleChanged { view: id_of(data), title: cstr(webkit_web_view_get_title(wv)) });
+}
+
+unsafe extern "C" fn on_notify_uri(wv: Ptr, _pspec: Ptr, data: Ptr) {
+    // 같은 문서 안 이동 (pushState, #해시). 새 문서는 COMMITTED 에서 보낸다
+    if webkit_web_view_is_loading(wv) == 0 {
+        let id = id_of(data);
+        send(ToClient::SourceChanged { view: id, uri: cstr(webkit_web_view_get_uri(wv)), new_document: false });
+        send(ToClient::HistoryChanged {
+            view: id,
+            can_go_back: webkit_web_view_can_go_back(wv) != 0,
+            can_go_forward: webkit_web_view_can_go_forward(wv) != 0,
+        });
+    }
+}
+
+unsafe extern "C" fn on_process_terminated(_wv: Ptr, reason: c_int, data: Ptr) {
+    log!("웹 프로세스 끝남 ({reason})");
+    send(ToClient::ProcessFailed { view: id_of(data), reason: format!("{reason}") });
+}
+
+unsafe extern "C" fn on_close(_wv: Ptr, data: Ptr) {
+    send(ToClient::WindowCloseRequested { view: id_of(data) });
+}
+
+unsafe extern "C" fn on_create(_wv: Ptr, action: Ptr, data: Ptr) -> Ptr {
+    // TODO(3단계): 새 WebView 를 만들어 돌려주기. 지금은 알리기만 한다
+    let uri = cstr(webkit_uri_request_get_uri(webkit_navigation_action_get_request(action)));
+    let user = webkit_navigation_action_is_user_gesture(action) != 0;
+    send(ToClient::NewWindowRequested { view: id_of(data), decision: 0, uri, user_initiated: user });
+    std::ptr::null_mut()
+}
+
+unsafe extern "C" fn on_script_message(_ucm: Ptr, value: Ptr, data: Ptr) {
+    let id = id_of(data);
+    let json = cstr_free(jsc_value_to_string(value));
+    let source = view_ptrs(id).map(|(wv, _)| cstr(webkit_web_view_get_uri(wv))).unwrap_or_default();
+    send(ToClient::WebMessage { view: id, source, json });
+}
+
+unsafe extern "C" fn on_script_done(wv: Ptr, res: Ptr, data: Ptr) {
+    let (view, req) = *Box::from_raw(data as *mut (ViewId, u64));
+    let mut err: *mut GError = std::ptr::null_mut();
+    let v = webkit_web_view_evaluate_javascript_finish(wv, res, &mut err);
+    let (ok, json) = if v.is_null() {
+        let m = if err.is_null() { String::new() } else { cstr((*err).message) };
+        if !err.is_null() {
+            g_error_free(err);
+        }
+        (false, m)
+    } else {
+        let j = if jsc_value_is_undefined(v) != 0 { "null".to_string() } else { cstr_free(jsc_value_to_json(v, 0)) };
+        g_object_unref(v);
+        (true, if j.is_empty() { "null".into() } else { j })
+    };
+    send(ToClient::ScriptResult { view, req, ok, json });
+}
+
+// ---- 프레임 ----
+
+#[no_mangle]
+pub unsafe extern "C" fn wm_rs_frame(wpe: Ptr, data: *const u8, size: usize, width: c_int, height: c_int) {
+    let Some(id) = with(|h| h.by_wpe.get(&(wpe as usize)).copied()).flatten() else { return };
+    let px = std::slice::from_raw_parts(data, size);
+    let busy = with(|h| h.views.get(&id).map(|v| v.busy)).flatten().unwrap_or(true);
+    if busy {
+        with(|h| h.views.get_mut(&id).map(|v| v.pending_frame = Some((px.to_vec(), width, height))));
+    } else {
+        write_frame(id, px, width, height);
+    }
+}
+
+fn write_frame(id: ViewId, px: &[u8], width: i32, height: i32) {
+    let msg = with(|h| {
+        let pid = std::process::id();
+        let v = h.views.get_mut(&id)?;
+        let need_new = v.shm.as_ref().is_none_or(|s| s.width != width || s.height != height);
+        if need_new {
+            v.shm_n += 1;
+            let path = format!("/dev/shm/wm-webview-{pid}-{id}-{}", v.shm_n);
+            let file = match std::fs::OpenOptions::new().create(true).truncate(true).read(true).write(true).open(&path) {
+                Ok(f) => f,
+                Err(e) => {
+                    log!("프레임 파일 {path}: {e}");
+                    return None;
+                }
+            };
+            let _ = file.set_len(px.len() as u64);
+            if let Some(old) = v.shm.replace(Shm { file, path, width, height }) {
+                let _ = std::fs::remove_file(old.path);
+            }
+        }
+        let s = v.shm.as_ref()?;
+        if let Err(e) = s.file.write_all_at(px, 0) {
+            log!("프레임 쓰기: {e}");
+            return None;
+        }
+        v.seq += 1;
+        v.busy = true;
+        let stride = if height > 0 { (px.len() / height as usize) as u32 } else { 0 };
+        Some(ToClient::Frame { view: id, seq: v.seq, shm: s.path.clone(), width: width as u32, height: height as u32, stride })
+    })
+    .flatten();
+    if let Some(m) = msg {
+        send(m);
+    }
+}
+
+fn frame_done(id: ViewId, _seq: u64) {
+    let pending = with(|h| {
+        let v = h.views.get_mut(&id)?;
+        v.busy = false;
+        v.pending_frame.take()
+    })
+    .flatten();
+    if let Some((px, w, h)) = pending {
+        write_frame(id, &px, w, h);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wm_rs_cursor(wpe: Ptr, name: *const c_char) {
+    if let Some(id) = with(|h| h.by_wpe.get(&(wpe as usize)).copied()).flatten() {
+        send(ToClient::Cursor { view: id, name: cstr(name) });
+    }
+}
+
+#[allow(dead_code)]
+fn flush() {
+    with(|h| {
+        let _ = h.out.flush();
+    });
+}

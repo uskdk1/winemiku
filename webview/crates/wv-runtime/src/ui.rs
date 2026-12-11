@@ -51,7 +51,8 @@ fn register_classes() {
     });
 }
 
-fn dispatch_hwnd() -> HWND {
+/// 지금 스레드의 디스패치 창 (없으면 만든다)
+pub fn dispatch_hwnd() -> HWND {
     DISPATCH.with(|d| {
         if d.get().is_null() {
             register_classes();
@@ -79,6 +80,18 @@ fn dispatch_hwnd() -> HWND {
         }
         d.get()
     })
+}
+
+/// 다른 스레드에서 `hwnd`(어떤 UI 스레드의 디스패치 창) 스레드로 일을 넘긴다
+pub fn post_to(hwnd: HWND, f: impl FnOnce() + Send + 'static) {
+    let job: Box<Job> = Box::new(Box::new(f));
+    let p = Box::into_raw(job);
+    unsafe {
+        if PostMessageW(hwnd, WM_RUN, 0, p as LPARAM) == 0 {
+            wvlog!("PostMessage(다른 스레드) 실패 {}", GetLastError());
+            drop(Box::from_raw(p));
+        }
+    }
 }
 
 /// 지금 스레드의 메시지 루프에서 나중에 실행
@@ -128,6 +141,9 @@ pub fn content_window(parent: HWND) -> HWND {
 }
 
 unsafe extern "system" fn content_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if let Some(r) = crate::surface::proc(hwnd, msg, wp, lp) {
+        return r;
+    }
     match msg {
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = std::mem::zeroed();

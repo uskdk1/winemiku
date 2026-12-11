@@ -10,6 +10,8 @@ members = [
     "crates/wv-com",
     "crates/wv-runtime",
     "crates/wv-sample",
+    "crates/wv-proto",
+    "crates/wv-host",
 ]
 
 [workspace.package]
@@ -19,6 +21,7 @@ edition = "2021"
 [workspace.dependencies]
 wv-idl = { path = "crates/wv-idl" }
 wv-com = { path = "crates/wv-com" }
+wv-proto = { path = "crates/wv-proto" }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
@@ -26,6 +29,8 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Diagnostics_Debug",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
     "Win32_System_Threading",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",

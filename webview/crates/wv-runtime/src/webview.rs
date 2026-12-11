@@ -1,24 +1,41 @@
 //! ICoreWebView2 (최신 _29 까지 한 vtable).
 //!
-//! 엔진이 붙기 전 단계: 탐색은 이벤트 순서만 흉내 낸다 (Starting → SourceChanged → ContentLoading →
-//! HistoryChanged → NavigationCompleted). 스크립트 실행은 "null" 을 돌려준다.
+//! 호스트(wm-webview-host)가 연결돼 있으면 요청을 보내고, 호스트 이벤트([`on_host`])를 WebView2 이벤트로 바꾼다.
+//! 호스트가 없으면 탐색 이벤트 순서만 흉내 내고 스크립트는 "null" 을 돌려준다 (시험용).
 
-use crate::{args, settings, ui};
+use crate::host::HostConn;
+use crate::surface::Surface;
+use crate::{args, env, settings, ui};
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
 use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
 use windows_sys::Win32::UI::WindowsAndMessaging::SetWindowTextW;
 use wv_com::strings::{from_wide, out_val, wide};
 use wv_com::wv2::*;
 use wv_com::*;
+use wv_proto::{conv, ToClient, ToHost, ViewId};
+
+thread_local! {
+    /// (연결, 뷰) → WebView COM 포인터 (참조를 갖지 않는다. WebView 가 없어질 때 지운다)
+    static VIEWS: RefCell<HashMap<(u32, ViewId), usize>> = RefCell::new(HashMap::new());
+}
 
 pub struct WebView {
     env: ComPtr,
     settings: ComPtr,
     content: Cell<HWND>,
+    surface: Box<Surface>,
+    conn: Option<Rc<HostConn>>,
+    view: ViewId,
     source: RefCell<String>,
     title: RefCell<String>,
+    can_go_back: Cell<BOOL>,
+    can_go_forward: Cell<BOOL>,
     next_nav: Cell<u64>,
     next_script: Cell<u64>,
+    next_req: Cell<u64>,
+    script_handlers: RefCell<HashMap<u64, ComPtr>>,
     scripts: RefCell<Vec<(String, String)>>,
     host_objects: RefCell<Vec<String>>,
     resource_filters: RefCell<Vec<(String, COREWEBVIEW2_WEB_RESOURCE_CONTEXT)>>,
@@ -32,33 +49,89 @@ impl EventSource for WebView {
     }
 }
 
+impl Drop for WebView {
+    fn drop(&mut self) {
+        self.surface.detach();
+        if let Some(c) = &self.conn {
+            VIEWS.with(|v| v.borrow_mut().remove(&(c.id, self.view)));
+            c.send(ToHost::DestroyView { view: self.view });
+        }
+    }
+}
+
 impl WebView {
     pub fn create(env: ComPtr, content: HWND) -> ComPtr {
+        let conn = unsafe { Obj::<env::Environment>::from_this(env.as_ptr()) }.inner.conn.clone();
+        let view = conn.as_ref().map_or(0, |c| c.new_view_id());
+        let surface = Surface::new(conn.clone(), view);
+        surface.attach(content);
         let wv = WebView {
             env,
             settings: settings::Settings::create(),
             content: Cell::new(content),
+            surface,
+            conn,
+            view,
             source: RefCell::new("about:blank".into()),
             title: RefCell::new(String::new()),
+            can_go_back: Cell::new(0),
+            can_go_forward: Cell::new(0),
             next_nav: Cell::new(1),
             next_script: Cell::new(1),
+            next_req: Cell::new(1),
+            script_handlers: Default::default(),
             scripts: Default::default(),
             host_objects: Default::default(),
             resource_filters: Default::default(),
             virtual_hosts: Default::default(),
             events: Default::default(),
         };
-        unsafe { ComPtr::from_owned(Obj::new(wv)).unwrap() }
+        let p = Obj::new(wv);
+        let w = me(p);
+        if let Some(c) = &w.conn {
+            VIEWS.with(|v| v.borrow_mut().insert((c.id, view), p as usize));
+            c.send(ToHost::CreateView { view, width: 1, height: 1, scale: 1.0 });
+        }
+        unsafe { ComPtr::from_owned(p).unwrap() }
     }
 
     /// 컨트롤러가 닫힘: 콘텐츠 창은 이미 없다
     pub fn closed(this: *mut c_void) {
-        me(this).content.set(std::ptr::null_mut());
+        let w = me(this);
+        w.content.set(std::ptr::null_mut());
+        w.surface.detach();
+    }
+
+    pub fn resize(this: *mut c_void, width: i32, height: i32) {
+        let w = me(this);
+        w.send(ToHost::Resize { view: w.view, width: width.max(1) as u32, height: height.max(1) as u32, scale: 1.0 });
+    }
+
+    pub fn set_visible(this: *mut c_void, visible: bool) {
+        let w = me(this);
+        w.send(ToHost::SetVisible { view: w.view, visible });
+    }
+
+    pub fn set_zoom(this: *mut c_void, zoom: f64) {
+        let w = me(this);
+        w.send(ToHost::SetZoom { view: w.view, zoom });
+    }
+
+    fn send(&self, m: ToHost) {
+        if let Some(c) = &self.conn {
+            c.send(m);
+        }
+    }
+
+    fn next_nav_id(&self) -> u64 {
+        let id = self.next_nav.get();
+        self.next_nav.set(id + 1);
+        id
     }
 
     fn show_source(&self) {
         let h = self.content.get();
-        if !h.is_null() {
+        if !h.is_null() && self.conn.is_none() {
             let t = wide(&self.source.borrow());
             unsafe {
                 SetWindowTextW(h, t.as_ptr());
@@ -85,11 +158,11 @@ com_class!(WebView, ICoreWebView2_29, |vt| {
     set!(vt, ICoreWebView2_29, PostWebMessageAsJson, post_json);
     set!(vt, ICoreWebView2_29, PostWebMessageAsString, post_string);
     getter!(vt, ICoreWebView2_29, WebView, get_BrowserProcessId: u32, |_me| std::process::id());
-    getter!(vt, ICoreWebView2_29, WebView, get_CanGoBack: BOOL, |_me| 0);
-    getter!(vt, ICoreWebView2_29, WebView, get_CanGoForward: BOOL, |_me| 0);
-    set!(vt, ICoreWebView2_29, GoBack, ok0);
-    set!(vt, ICoreWebView2_29, GoForward, ok0);
-    set!(vt, ICoreWebView2_29, Stop, ok0);
+    getter!(vt, ICoreWebView2_29, WebView, get_CanGoBack: BOOL, |me| me.can_go_back.get());
+    getter!(vt, ICoreWebView2_29, WebView, get_CanGoForward: BOOL, |me| me.can_go_forward.get());
+    set!(vt, ICoreWebView2_29, GoBack, go_back);
+    set!(vt, ICoreWebView2_29, GoForward, go_forward);
+    set!(vt, ICoreWebView2_29, Stop, stop);
     str_getter!(vt, ICoreWebView2_29, WebView, get_DocumentTitle, |me| me.title.borrow().clone());
     set!(vt, ICoreWebView2_29, AddHostObjectToScript, add_host_object);
     set!(vt, ICoreWebView2_29, RemoveHostObjectFromScript, remove_host_object);
@@ -117,74 +190,202 @@ unsafe extern "system" fn get_environment(this: *mut c_void, out: *mut *mut c_vo
 unsafe extern "system" fn navigate(this: *mut c_void, uri: LPCWSTR) -> HRESULT {
     let uri = from_wide(uri);
     wvlog!("Navigate({uri})");
-    start_navigation(this, uri);
+    let w = me(this);
+    let nav = w.next_nav_id();
+    if w.conn.is_some() {
+        w.send(ToHost::Navigate { view: w.view, nav, uri });
+    } else {
+        fake_navigation(this, nav, uri);
+    }
     S_OK
 }
 
 unsafe extern "system" fn navigate_to_string(this: *mut c_void, html: LPCWSTR) -> HRESULT {
     let html = from_wide(html);
     wvlog!("NavigateToString({}자)", html.chars().count());
-    start_navigation(this, "about:blank".into());
+    let w = me(this);
+    let nav = w.next_nav_id();
+    if w.conn.is_some() {
+        w.send(ToHost::LoadHtml { view: w.view, nav, html });
+    } else {
+        fake_navigation(this, nav, "about:blank".into());
+    }
     S_OK
 }
 
 unsafe extern "system" fn reload(this: *mut c_void) -> HRESULT {
-    let uri = me(this).source.borrow().clone();
-    start_navigation(this, uri);
+    let w = me(this);
+    if w.conn.is_some() {
+        w.send(ToHost::Reload { view: w.view });
+    } else {
+        let uri = w.source.borrow().clone();
+        fake_navigation(this, w.next_nav_id(), uri);
+    }
     S_OK
 }
 
-/// 탐색 이벤트를 차례로 비동기 발생
-fn start_navigation(this: *mut c_void, uri: String) {
+unsafe extern "system" fn stop(this: *mut c_void) -> HRESULT {
     let w = me(this);
-    let id = w.next_nav.get();
-    w.next_nav.set(id + 1);
+    w.send(ToHost::Stop { view: w.view });
+    S_OK
+}
+
+unsafe extern "system" fn go_back(this: *mut c_void) -> HRESULT {
+    let w = me(this);
+    w.send(ToHost::GoBack { view: w.view });
+    S_OK
+}
+
+unsafe extern "system" fn go_forward(this: *mut c_void) -> HRESULT {
+    let w = me(this);
+    w.send(ToHost::GoForward { view: w.view });
+    S_OK
+}
+
+/// 엔진 없이: 탐색 이벤트를 차례로 비동기 발생
+fn fake_navigation(this: *mut c_void, id: u64, uri: String) {
     let keep = unsafe { ComPtr::from_borrowed(this).unwrap() };
     ui::post(move || {
         let this = keep.as_ptr();
-        let w = me(this);
-        let mut cancelled = false;
-        args::with(
-            args::NavigationStarting {
-                uri: uri.clone(),
-                id,
-                user_initiated: 0,
-                redirected: 0,
-                cancel: Cell::new(0),
-                kind: COREWEBVIEW2_NAVIGATION_KIND_NEW_DOCUMENT,
-            },
-            |a| {
-                fire!(w.events, "NavigationStarting", ICoreWebView2NavigationStartingEventHandler, this, a);
-                cancelled = unsafe { Obj::<args::NavigationStarting>::from_this(a) }.inner.cancel.get() != 0;
-            },
-        );
-        if cancelled {
-            wvlog!("탐색 취소됨 {uri}");
-            args::with(
-                args::NavigationCompleted {
-                    success: 0,
-                    status: COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED,
-                    id,
-                    http_status: 0,
-                },
-                |a| fire!(w.events, "NavigationCompleted", ICoreWebView2NavigationCompletedEventHandler, this, a),
-            );
+        if !navigation_starting(this, id, &uri, false, false) {
             return;
         }
-        *w.source.borrow_mut() = uri.clone();
-        w.show_source();
-        args::with(args::SourceChanged { new_document: 1 }, |a| {
-            fire!(w.events, "SourceChanged", ICoreWebView2SourceChangedEventHandler, this, a)
-        });
-        args::with(args::ContentLoading { error_page: 0, id }, |a| {
-            fire!(w.events, "ContentLoading", ICoreWebView2ContentLoadingEventHandler, this, a)
-        });
-        fire!(w.events, "HistoryChanged", ICoreWebView2HistoryChangedEventHandler, this, std::ptr::null_mut());
-        args::with(
-            args::NavigationCompleted { success: 1, status: COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN, id, http_status: 200 },
-            |a| fire!(w.events, "NavigationCompleted", ICoreWebView2NavigationCompletedEventHandler, this, a),
-        );
+        *me(this).source.borrow_mut() = uri.clone();
+        me(this).show_source();
+        source_changed(this, true);
+        content_loading(this, id);
+        fire!(me(this).events, "HistoryChanged", ICoreWebView2HistoryChangedEventHandler, this, std::ptr::null_mut());
+        navigation_completed(this, id, true, 200, COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN);
     });
+}
+
+/// NavigationStarting 을 발생시키고 앱이 취소했는지 돌려준다 (취소면 NavigationCompleted 까지 처리)
+fn navigation_starting(this: *mut c_void, id: u64, uri: &str, user: bool, redirect: bool) -> bool {
+    let w = me(this);
+    let mut cancelled = false;
+    args::with(
+        args::NavigationStarting {
+            uri: uri.into(),
+            id,
+            user_initiated: user as BOOL,
+            redirected: redirect as BOOL,
+            cancel: Cell::new(0),
+            kind: COREWEBVIEW2_NAVIGATION_KIND_NEW_DOCUMENT,
+        },
+        |a| {
+            fire!(w.events, "NavigationStarting", ICoreWebView2NavigationStartingEventHandler, this, a);
+            cancelled = unsafe { Obj::<args::NavigationStarting>::from_this(a) }.inner.cancel.get() != 0;
+        },
+    );
+    if cancelled {
+        wvlog!("탐색 취소됨 {uri}");
+        navigation_completed(this, id, false, 0, COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED);
+    }
+    !cancelled
+}
+
+fn source_changed(this: *mut c_void, new_document: bool) {
+    args::with(args::SourceChanged { new_document: new_document as BOOL }, |a| {
+        fire!(me(this).events, "SourceChanged", ICoreWebView2SourceChangedEventHandler, this, a)
+    });
+}
+
+fn content_loading(this: *mut c_void, id: u64) {
+    args::with(args::ContentLoading { error_page: 0, id }, |a| {
+        fire!(me(this).events, "ContentLoading", ICoreWebView2ContentLoadingEventHandler, this, a)
+    });
+}
+
+fn navigation_completed(this: *mut c_void, id: u64, success: bool, http_status: i32, status: COREWEBVIEW2_WEB_ERROR_STATUS) {
+    args::with(args::NavigationCompleted { success: success as BOOL, status, id, http_status }, |a| {
+        fire!(me(this).events, "NavigationCompleted", ICoreWebView2NavigationCompletedEventHandler, this, a)
+    });
+}
+
+/// 호스트 메시지 (UI 스레드)
+pub fn on_host(conn: u32, m: ToClient) {
+    let view = match &m {
+        ToClient::Ready { .. } => return,
+        ToClient::Frame { view, .. }
+        | ToClient::NavigationStarting { view, .. }
+        | ToClient::SourceChanged { view, .. }
+        | ToClient::ContentLoading { view, .. }
+        | ToClient::DomContentLoaded { view, .. }
+        | ToClient::NavigationCompleted { view, .. }
+        | ToClient::TitleChanged { view, .. }
+        | ToClient::HistoryChanged { view, .. }
+        | ToClient::ScriptResult { view, .. }
+        | ToClient::WebMessage { view, .. }
+        | ToClient::NewWindowRequested { view, .. }
+        | ToClient::WindowCloseRequested { view }
+        | ToClient::Cursor { view, .. }
+        | ToClient::ProcessFailed { view, .. } => *view,
+    };
+    let Some(p) = VIEWS.with(|v| v.borrow().get(&(conn, view)).copied()) else { return };
+    let this = p as *mut c_void;
+    // 처리기 안에서 앱이 마지막 참조를 놓아도 끝까지 살아 있게
+    let _keep = unsafe { ComPtr::from_borrowed(this) };
+    let w = me(this);
+    match m {
+        ToClient::Frame { seq, shm, width, height, stride, .. } => w.surface.show_frame(seq, &shm, width, height, stride),
+        ToClient::NavigationStarting { nav, decision, uri, user_initiated, redirected, .. } => {
+            let allow = navigation_starting(this, nav, &uri, user_initiated, redirected);
+            w.send(ToHost::Decide { view, decision, allow });
+        }
+        ToClient::SourceChanged { uri, new_document, .. } => {
+            *w.source.borrow_mut() = uri;
+            source_changed(this, new_document);
+        }
+        ToClient::ContentLoading { nav, .. } => content_loading(this, nav),
+        ToClient::DomContentLoaded { nav, .. } => args::with(args::DomContentLoaded { id: nav }, |a| {
+            fire!(w.events, "DOMContentLoaded", ICoreWebView2DOMContentLoadedEventHandler, this, a)
+        }),
+        ToClient::NavigationCompleted { nav, success, http_status, error, .. } => {
+            if !success {
+                wvlog!("탐색 실패 nav={nav} error={error}");
+            }
+            let status = if success {
+                COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN
+            } else {
+                COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED
+            };
+            navigation_completed(this, nav, success, http_status, status);
+        }
+        ToClient::TitleChanged { title, .. } => {
+            *w.title.borrow_mut() = title;
+            fire!(w.events, "DocumentTitleChanged", ICoreWebView2DocumentTitleChangedEventHandler, this, std::ptr::null_mut());
+        }
+        ToClient::HistoryChanged { can_go_back, can_go_forward, .. } => {
+            w.can_go_back.set(can_go_back as BOOL);
+            w.can_go_forward.set(can_go_forward as BOOL);
+            fire!(w.events, "HistoryChanged", ICoreWebView2HistoryChangedEventHandler, this, std::ptr::null_mut());
+        }
+        ToClient::ScriptResult { req, ok, json, .. } => {
+            if let Some(h) = w.script_handlers.borrow_mut().remove(&req) {
+                if !ok {
+                    wvlog!("ExecuteScript 실패: {json}");
+                }
+                let s = wide(if ok { &json } else { "null" });
+                unsafe { com_call!(h.as_ptr(), ICoreWebView2ExecuteScriptCompletedHandler, Invoke, S_OK, s.as_ptr()) };
+            }
+        }
+        ToClient::WebMessage { source, json, .. } => args::with(args::WebMessage { source, json }, |a| {
+            fire!(w.events, "WebMessageReceived", ICoreWebView2WebMessageReceivedEventHandler, this, a)
+        }),
+        ToClient::NewWindowRequested { uri, .. } => wvlog!("미구현 NewWindowRequested {uri}"),
+        ToClient::WindowCloseRequested { .. } => {
+            fire!(w.events, "WindowCloseRequested", ICoreWebView2WindowCloseRequestedEventHandler, this, std::ptr::null_mut())
+        }
+        ToClient::Cursor { name, .. } => w.surface.set_cursor(&name),
+        ToClient::ProcessFailed { reason, .. } => wvlog!("웹 프로세스 실패 {reason} (ProcessFailed 미구현)"),
+        ToClient::Ready { .. } => {}
+    }
+}
+
+/// 호스트 연결이 끊김
+pub fn on_host_lost(conn: u32) {
+    let n = VIEWS.with(|v| v.borrow().keys().filter(|(c, _)| *c == conn).count());
+    wvlog!("호스트 연결 {conn} 끊김 (뷰 {n}개) — ProcessFailed 미구현");
 }
 
 unsafe extern "system" fn add_script(this: *mut c_void, js: LPCWSTR, handler: *mut c_void) -> HRESULT {
@@ -194,6 +395,7 @@ unsafe extern "system" fn add_script(this: *mut c_void, js: LPCWSTR, handler: *m
     let id = n.to_string();
     let js = from_wide(js);
     wvlog!("AddScriptToExecuteOnDocumentCreated #{id} ({}자)", js.chars().count());
+    w.send(ToHost::AddUserScript { view: w.view, id: id.clone(), script: js.clone() });
     w.scripts.borrow_mut().push((id.clone(), js));
     if let Some(h) = ComPtr::from_borrowed(handler) {
         ui::post(move || {
@@ -205,15 +407,26 @@ unsafe extern "system" fn add_script(this: *mut c_void, js: LPCWSTR, handler: *m
 }
 
 unsafe extern "system" fn remove_script(this: *mut c_void, id: LPCWSTR) -> HRESULT {
+    let w = me(this);
     let id = from_wide(id);
-    me(this).scripts.borrow_mut().retain(|(i, _)| *i != id);
+    w.send(ToHost::RemoveUserScript { view: w.view, id: id.clone() });
+    w.scripts.borrow_mut().retain(|(i, _)| *i != id);
     S_OK
 }
 
-unsafe extern "system" fn execute_script(_this: *mut c_void, js: LPCWSTR, handler: *mut c_void) -> HRESULT {
+unsafe extern "system" fn execute_script(this: *mut c_void, js: LPCWSTR, handler: *mut c_void) -> HRESULT {
+    let w = me(this);
     let js = from_wide(js);
     wvlog!("ExecuteScript({:?})", js.chars().take(120).collect::<String>());
-    if let Some(h) = ComPtr::from_borrowed(handler) {
+    let h = ComPtr::from_borrowed(handler);
+    if w.conn.is_some() {
+        let req = w.next_req.get();
+        w.next_req.set(req + 1);
+        if let Some(h) = h {
+            w.script_handlers.borrow_mut().insert(req, h);
+        }
+        w.send(ToHost::ExecuteScript { view: w.view, req, script: js });
+    } else if let Some(h) = h {
         ui::post(move || {
             let s = wide("null");
             com_call!(h.as_ptr(), ICoreWebView2ExecuteScriptCompletedHandler, Invoke, S_OK, s.as_ptr());
@@ -222,13 +435,15 @@ unsafe extern "system" fn execute_script(_this: *mut c_void, js: LPCWSTR, handle
     S_OK
 }
 
-unsafe extern "system" fn post_json(_this: *mut c_void, json: LPCWSTR) -> HRESULT {
-    wvlog!("PostWebMessageAsJson({})", from_wide(json).chars().take(120).collect::<String>());
+unsafe extern "system" fn post_json(this: *mut c_void, json: LPCWSTR) -> HRESULT {
+    let w = me(this);
+    w.send(ToHost::PostWebMessage { view: w.view, json: from_wide(json) });
     S_OK
 }
 
-unsafe extern "system" fn post_string(_this: *mut c_void, s: LPCWSTR) -> HRESULT {
-    wvlog!("PostWebMessageAsString({})", from_wide(s).chars().take(120).collect::<String>());
+unsafe extern "system" fn post_string(this: *mut c_void, s: LPCWSTR) -> HRESULT {
+    let w = me(this);
+    w.send(ToHost::PostWebMessage { view: w.view, json: conv::json_string(&from_wide(s)) });
     S_OK
 }
 
@@ -251,7 +466,7 @@ unsafe extern "system" fn add_resource_filter(
     ctx: COREWEBVIEW2_WEB_RESOURCE_CONTEXT,
 ) -> HRESULT {
     let uri = from_wide(uri);
-    wvlog!("AddWebResourceRequestedFilter({uri}, {ctx})");
+    wvlog!("AddWebResourceRequestedFilter({uri}, {ctx}) — 아직 가로채지 않음");
     me(this).resource_filters.borrow_mut().push((uri, ctx));
     S_OK
 }
@@ -273,7 +488,7 @@ unsafe extern "system" fn set_virtual_host(
     access: COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND,
 ) -> HRESULT {
     let (host, folder) = (from_wide(host), from_wide(folder));
-    wvlog!("SetVirtualHostNameToFolderMapping({host} → {folder}, {access})");
+    wvlog!("SetVirtualHostNameToFolderMapping({host} → {folder}, {access}) — 아직 연결 안 함");
     me(this).virtual_hosts.borrow_mut().push((host, folder, access));
     S_OK
 }

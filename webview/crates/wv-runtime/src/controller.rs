@@ -59,6 +59,9 @@ impl Controller {
 
     fn apply_bounds(&self) {
         let b = self.bounds.get();
+        if let Some(wv) = self.webview.borrow().as_ref() {
+            webview::WebView::resize(wv.as_ptr(), b.right - b.left, b.bottom - b.top);
+        }
         unsafe {
             SetWindowPos(
                 self.content,
@@ -102,6 +105,9 @@ com_class!(Controller, ICoreWebView2Controller4, |vt| {
 unsafe extern "system" fn put_is_visible(this: *mut c_void, v: BOOL) -> HRESULT {
     let c = me(this);
     c.is_visible.set(v);
+    if let Some(wv) = c.webview.borrow().as_ref() {
+        webview::WebView::set_visible(wv.as_ptr(), v != 0);
+    }
     ShowWindow(c.content, if v != 0 { SW_SHOWNA } else { SW_HIDE });
     S_OK
 }
@@ -117,6 +123,9 @@ unsafe extern "system" fn put_zoom(this: *mut c_void, z: f64) -> HRESULT {
     let c = me(this);
     if c.zoom.get() != z {
         c.zoom.set(z);
+        if let Some(wv) = c.webview.borrow().as_ref() {
+            webview::WebView::set_zoom(wv.as_ptr(), z);
+        }
         fire!(c.events, "ZoomFactorChanged", ICoreWebView2ZoomFactorChangedEventHandler, this, std::ptr::null_mut());
     }
     S_OK

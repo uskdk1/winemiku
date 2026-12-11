@@ -1,0 +1,7 @@
+[package]
+name = "wv-proto"
+description = "wv-runtime(Wine 안 DLL) ↔ wm-webview-host(리눅스) 통신 규약. 의존성 없음, 양쪽 대상에서 빌드"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

@@ -11,4 +11,5 @@ crate-type = ["cdylib"]
 
 [dependencies]
 wv-com.workspace = true
+wv-proto.workspace = true
 windows-sys.workspace = true

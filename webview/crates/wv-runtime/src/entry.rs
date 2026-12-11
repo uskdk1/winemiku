@@ -1,6 +1,10 @@
 //! DLL 내보내기. 진짜 EmbeddedBrowserWebView.dll 과 같은 이름을 내보낸다.
 
-use crate::{env, ui};
+use crate::{env, host, settings, ui};
+
+/// UI 스레드에서만 쓰는 값을 다른 스레드를 거쳐 되돌려 보낼 때 (거쳐 가는 동안 건드리지 않는다)
+struct UiOnly<T>(T);
+unsafe impl<T> Send for UiOnly<T> {}
 use wv_com::strings::from_wide;
 use wv_com::*;
 
@@ -24,16 +28,29 @@ pub unsafe extern "system" fn CreateWebViewEnvironmentWithOptionsInternal(
         let opts = env::Options::read(options);
         let udf = from_wide(user_data_folder);
         wvlog!("  userDataFolder={udf:?} {opts:?}");
-        ui::post(move || {
-            let env = env::Environment::create(udf, opts);
-            let hr = com_call!(
-                handler.as_ptr(),
-                ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler,
-                Invoke,
-                S_OK,
-                env.as_ptr()
+        // 호스트 실행·연결은 시간이 걸리므로 작업 스레드에서, 끝나면 UI 스레드에서 환경을 만들어 알린다
+        let ui_hwnd = ui::dispatch_hwnd() as usize;
+        let handler = UiOnly(handler);
+        std::thread::spawn(move || {
+            let conn = host::start(
+                &udf,
+                settings::DEFAULT_USER_AGENT,
+                &opts.language,
+                &opts.additional_browser_arguments,
+                ui_hwnd as HWND,
             );
-            wvlog!("환경 생성 완료 처리기 → {hr:#x}");
+            ui::post_to(ui_hwnd as HWND, move || {
+                let handler = handler;
+                let env = env::Environment::create(udf, opts, conn);
+                let hr = com_call!(
+                    handler.0.as_ptr(),
+                    ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler,
+                    Invoke,
+                    S_OK,
+                    env.as_ptr()
+                );
+                wvlog!("환경 생성 완료 처리기 → {hr:#x}");
+            });
         });
         S_OK
     })

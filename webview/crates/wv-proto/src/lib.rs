@@ -1,0 +1,327 @@
+//! wv-runtime(Wine 안 EmbeddedBrowserWebView.dll) ↔ wm-webview-host(리눅스, WPE WebKit) 통신 규약.
+//!
+//! # 연결
+//! - DLL 이 환경을 만들 때 호스트를 `CreateProcess` 로 띄운다 (Wine 은 리눅스 ELF 도 실행한다).
+//!   인자: `wm-webview-host <소켓 경로> <userDataFolder(유닉스 경로)>`
+//! - 호스트가 AF_UNIX SOCK_STREAM 을 열고 기다리면 DLL 이 `Z:\…` 경로로 연결한다.
+//! - 첫 메시지는 DLL → 호스트 [`ToHost::Hello`], 답은 [`ToClient::Ready`].
+//!
+//! # 틀
+//! 메시지 하나 = `u32 길이(LE, 뒤따르는 바이트 수)` + `u16 종류` + 본문.
+//! 본문 필드는 순서대로: 정수는 LE, bool 은 u8, f64 는 비트 LE, 문자열은 `u32 바이트 수 + UTF-8`.
+//!
+//! # 프레임
+//! 뷰마다 호스트가 `/dev/shm/wm-webview-<호스트pid>-<view>-<n>` 파일에 BGRA 픽셀을 쓰고 [`ToClient::Frame`] 을 보낸다.
+//! 파일은 크기가 바뀔 때만 새로 만든다 (`n` 증가). DLL 은 `Z:\dev\shm\…` 를 매핑해 창에 그린 뒤
+//! [`ToHost::FrameDone`] 을 보낸다. 호스트는 FrameDone 전에는 같은 뷰의 다음 프레임을 쓰지 않는다.
+
+pub mod conv;
+
+use std::io::{self, Read, Write};
+
+pub const VERSION: u32 = 1;
+
+/// 뷰 식별자 (DLL 이 정한다, 컨트롤러마다 하나)
+pub type ViewId = u32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseKind {
+    Move = 0,
+    Down = 1,
+    Up = 2,
+    Leave = 3,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ToHost {
+    Hello { version: u32, user_agent: String, language: String, args: String },
+    CreateView { view: ViewId, width: u32, height: u32, scale: f64 },
+    DestroyView { view: ViewId },
+    Resize { view: ViewId, width: u32, height: u32, scale: f64 },
+    SetVisible { view: ViewId, visible: bool },
+    Focus { view: ViewId, focused: bool },
+    Navigate { view: ViewId, nav: u64, uri: String },
+    LoadHtml { view: ViewId, nav: u64, html: String },
+    Reload { view: ViewId },
+    Stop { view: ViewId },
+    GoBack { view: ViewId },
+    GoForward { view: ViewId },
+    /// NavigationStarting 등 앱의 결정 (취소 여부)
+    Decide { view: ViewId, decision: u64, allow: bool },
+    ExecuteScript { view: ViewId, req: u64, script: String },
+    AddUserScript { view: ViewId, id: String, script: String },
+    RemoveUserScript { view: ViewId, id: String },
+    PostWebMessage { view: ViewId, json: String },
+    SetUserAgent { view: ViewId, user_agent: String },
+    SetScriptEnabled { view: ViewId, enabled: bool },
+    SetZoom { view: ViewId, zoom: f64 },
+    /// 좌표는 뷰 기준 픽셀. buttons: 1=왼쪽 2=가운데 3=오른쪽 (WPE 와 같음). modifiers: WPEModifiers 비트
+    Mouse { view: ViewId, kind: MouseKind, button: u32, x: f64, y: f64, modifiers: u32, time: u32 },
+    Wheel { view: ViewId, x: f64, y: f64, dx: f64, dy: f64, modifiers: u32, time: u32 },
+    /// keyval: XKB keysym, keycode: 하드웨어 키코드(evdev+8)
+    Key { view: ViewId, down: bool, keyval: u32, keycode: u32, modifiers: u32, time: u32 },
+    /// IME 조합 중 문자열 / 확정 문자열
+    ImePreedit { view: ViewId, text: String, cursor: u32 },
+    ImeCommit { view: ViewId, text: String },
+    FrameDone { view: ViewId, seq: u64 },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ToClient {
+    Ready { version: u32, engine: String },
+    Frame { view: ViewId, seq: u64, shm: String, width: u32, height: u32, stride: u32 },
+    /// 앱 결정이 필요하면 decision != 0 (Decide 로 답해야 진행)
+    NavigationStarting { view: ViewId, nav: u64, decision: u64, uri: String, user_initiated: bool, redirected: bool },
+    SourceChanged { view: ViewId, uri: String, new_document: bool },
+    ContentLoading { view: ViewId, nav: u64 },
+    DomContentLoaded { view: ViewId, nav: u64 },
+    NavigationCompleted { view: ViewId, nav: u64, success: bool, http_status: i32, error: i32 },
+    TitleChanged { view: ViewId, title: String },
+    HistoryChanged { view: ViewId, can_go_back: bool, can_go_forward: bool },
+    ScriptResult { view: ViewId, req: u64, ok: bool, json: String },
+    WebMessage { view: ViewId, source: String, json: String },
+    NewWindowRequested { view: ViewId, decision: u64, uri: String, user_initiated: bool },
+    WindowCloseRequested { view: ViewId },
+    Cursor { view: ViewId, name: String },
+    ProcessFailed { view: ViewId, reason: String },
+}
+
+// ---- 부호화 ----
+
+struct W(Vec<u8>);
+
+impl W {
+    fn u8(&mut self, v: u8) {
+        self.0.push(v);
+    }
+    fn u32(&mut self, v: u32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn i32(&mut self, v: i32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn u64(&mut self, v: u64) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn f64(&mut self, v: f64) {
+        self.u64(v.to_bits());
+    }
+    fn bool(&mut self, v: bool) {
+        self.u8(v as u8);
+    }
+    fn str(&mut self, s: &str) {
+        self.u32(s.len() as u32);
+        self.0.extend_from_slice(s.as_bytes());
+    }
+}
+
+struct R<'a>(&'a [u8]);
+
+fn bad(m: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, m.to_string())
+}
+
+impl R<'_> {
+    fn take(&mut self, n: usize) -> io::Result<&[u8]> {
+        if self.0.len() < n {
+            return Err(bad("메시지가 짧음"));
+        }
+        let (a, b) = self.0.split_at(n);
+        self.0 = b;
+        Ok(a)
+    }
+    fn u8(&mut self) -> io::Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+    fn u16(&mut self) -> io::Result<u16> {
+        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+    }
+    fn u32(&mut self) -> io::Result<u32> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn i32(&mut self) -> io::Result<i32> {
+        Ok(i32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn u64(&mut self) -> io::Result<u64> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+    fn f64(&mut self) -> io::Result<f64> {
+        Ok(f64::from_bits(self.u64()?))
+    }
+    fn bool(&mut self) -> io::Result<bool> {
+        Ok(self.u8()? != 0)
+    }
+    fn str(&mut self) -> io::Result<String> {
+        let n = self.u32()? as usize;
+        String::from_utf8(self.take(n)?.to_vec()).map_err(|_| bad("UTF-8 아님"))
+    }
+    fn mouse_kind(&mut self) -> io::Result<MouseKind> {
+        Ok(match self.u8()? {
+            0 => MouseKind::Move,
+            1 => MouseKind::Down,
+            2 => MouseKind::Up,
+            3 => MouseKind::Leave,
+            _ => return Err(bad("MouseKind")),
+        })
+    }
+}
+
+/// 필드 목록 하나로 부호화·복호화를 같이 만든다.
+/// 필드 타입 표기: u32 i32 u64 f64 bool str kind(MouseKind)
+macro_rules! messages {
+    ($ty:ident { $( $tag:literal $var:ident { $( $f:ident : $k:ident ),* } )* }) => {
+        impl $ty {
+            pub fn encode(&self) -> Vec<u8> {
+                let mut w = W(vec![0; 4]);
+                match self {
+                    $( $ty::$var { $( $f ),* } => {
+                        w.0.extend_from_slice(&($tag as u16).to_le_bytes());
+                        $( messages!(@w w, $k, $f); )*
+                    } )*
+                }
+                let n = (w.0.len() - 4) as u32;
+                w.0[..4].copy_from_slice(&n.to_le_bytes());
+                w.0
+            }
+
+            /// 길이 머리 뒤의 본문(종류 포함)에서
+            pub fn decode(body: &[u8]) -> io::Result<Self> {
+                let mut r = R(body);
+                let m = match r.u16()? {
+                    $( $tag => $ty::$var { $( $f: messages!(@r r, $k) ),* }, )*
+                    t => return Err(bad(&format!("모르는 메시지 {t}"))),
+                };
+                if !r.0.is_empty() {
+                    return Err(bad("메시지 끝에 남는 바이트"));
+                }
+                Ok(m)
+            }
+
+            pub fn write_to(&self, w: &mut impl Write) -> io::Result<()> {
+                w.write_all(&self.encode())
+            }
+
+            /// 메시지 하나 읽기 (연결이 닫히면 UnexpectedEof)
+            pub fn read_from(r: &mut impl Read) -> io::Result<Self> {
+                let mut n = [0u8; 4];
+                r.read_exact(&mut n)?;
+                let n = u32::from_le_bytes(n) as usize;
+                if n > 64 << 20 {
+                    return Err(bad("메시지가 너무 큼"));
+                }
+                let mut b = vec![0; n];
+                r.read_exact(&mut b)?;
+                Self::decode(&b)
+            }
+        }
+    };
+    (@w $w:ident, u32, $f:ident) => { $w.u32(*$f) };
+    (@w $w:ident, i32, $f:ident) => { $w.i32(*$f) };
+    (@w $w:ident, u64, $f:ident) => { $w.u64(*$f) };
+    (@w $w:ident, f64, $f:ident) => { $w.f64(*$f) };
+    (@w $w:ident, bool, $f:ident) => { $w.bool(*$f) };
+    (@w $w:ident, str, $f:ident) => { $w.str($f) };
+    (@w $w:ident, kind, $f:ident) => { $w.u8(*$f as u8) };
+    (@r $r:ident, u32) => { $r.u32()? };
+    (@r $r:ident, i32) => { $r.i32()? };
+    (@r $r:ident, u64) => { $r.u64()? };
+    (@r $r:ident, f64) => { $r.f64()? };
+    (@r $r:ident, bool) => { $r.bool()? };
+    (@r $r:ident, str) => { $r.str()? };
+    (@r $r:ident, kind) => { $r.mouse_kind()? };
+}
+
+messages!(ToHost {
+    1 Hello { version: u32, user_agent: str, language: str, args: str }
+    2 CreateView { view: u32, width: u32, height: u32, scale: f64 }
+    3 DestroyView { view: u32 }
+    4 Resize { view: u32, width: u32, height: u32, scale: f64 }
+    5 SetVisible { view: u32, visible: bool }
+    6 Focus { view: u32, focused: bool }
+    7 Navigate { view: u32, nav: u64, uri: str }
+    8 LoadHtml { view: u32, nav: u64, html: str }
+    9 Reload { view: u32 }
+    10 Stop { view: u32 }
+    11 GoBack { view: u32 }
+    12 GoForward { view: u32 }
+    13 Decide { view: u32, decision: u64, allow: bool }
+    14 ExecuteScript { view: u32, req: u64, script: str }
+    15 AddUserScript { view: u32, id: str, script: str }
+    16 RemoveUserScript { view: u32, id: str }
+    17 PostWebMessage { view: u32, json: str }
+    18 SetUserAgent { view: u32, user_agent: str }
+    19 SetScriptEnabled { view: u32, enabled: bool }
+    20 SetZoom { view: u32, zoom: f64 }
+    21 Mouse { view: u32, kind: kind, button: u32, x: f64, y: f64, modifiers: u32, time: u32 }
+    22 Wheel { view: u32, x: f64, y: f64, dx: f64, dy: f64, modifiers: u32, time: u32 }
+    23 Key { view: u32, down: bool, keyval: u32, keycode: u32, modifiers: u32, time: u32 }
+    24 ImePreedit { view: u32, text: str, cursor: u32 }
+    25 ImeCommit { view: u32, text: str }
+    26 FrameDone { view: u32, seq: u64 }
+});
+
+messages!(ToClient {
+    1 Ready { version: u32, engine: str }
+    2 Frame { view: u32, seq: u64, shm: str, width: u32, height: u32, stride: u32 }
+    3 NavigationStarting { view: u32, nav: u64, decision: u64, uri: str, user_initiated: bool, redirected: bool }
+    4 SourceChanged { view: u32, uri: str, new_document: bool }
+    5 ContentLoading { view: u32, nav: u64 }
+    6 DomContentLoaded { view: u32, nav: u64 }
+    7 NavigationCompleted { view: u32, nav: u64, success: bool, http_status: i32, error: i32 }
+    8 TitleChanged { view: u32, title: str }
+    9 HistoryChanged { view: u32, can_go_back: bool, can_go_forward: bool }
+    10 ScriptResult { view: u32, req: u64, ok: bool, json: str }
+    11 WebMessage { view: u32, source: str, json: str }
+    12 NewWindowRequested { view: u32, decision: u64, uri: str, user_initiated: bool }
+    13 WindowCloseRequested { view: u32 }
+    14 Cursor { view: u32, name: str }
+    15 ProcessFailed { view: u32, reason: str }
+});
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn round_host(m: ToHost) {
+        let b = m.encode();
+        let back = ToHost::read_from(&mut &b[..]).unwrap();
+        assert_eq!(back, m);
+    }
+
+    fn round_client(m: ToClient) {
+        let b = m.encode();
+        let back = ToClient::read_from(&mut &b[..]).unwrap();
+        assert_eq!(back, m);
+    }
+
+    #[test]
+    fn roundtrip() {
+        round_host(ToHost::Hello { version: VERSION, user_agent: "UA".into(), language: "ko-KR".into(), args: "".into() });
+        round_host(ToHost::Mouse { view: 3, kind: MouseKind::Down, button: 1, x: 1.5, y: -2.0, modifiers: 4, time: 99 });
+        round_host(ToHost::ImeCommit { view: 1, text: "한글 입력".into() });
+        round_host(ToHost::Navigate { view: 1, nav: u64::MAX, uri: "https://예시.한국/".into() });
+        round_client(ToClient::Frame { view: 1, seq: 7, shm: "/dev/shm/x".into(), width: 800, height: 600, stride: 3200 });
+        round_client(ToClient::NavigationCompleted { view: 2, nav: 5, success: false, http_status: 404, error: -3 });
+    }
+
+    #[test]
+    fn stream_of_messages() {
+        let mut buf = Vec::new();
+        ToClient::Ready { version: 1, engine: "WPE".into() }.write_to(&mut buf).unwrap();
+        ToClient::TitleChanged { view: 1, title: "제목".into() }.write_to(&mut buf).unwrap();
+        let mut r = &buf[..];
+        assert!(matches!(ToClient::read_from(&mut r).unwrap(), ToClient::Ready { .. }));
+        assert!(matches!(ToClient::read_from(&mut r).unwrap(), ToClient::TitleChanged { .. }));
+        assert_eq!(ToClient::read_from(&mut r).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn rejects_garbage() {
+        let mut b = ToHost::Reload { view: 1 }.encode();
+        b.push(0); // 본문 끝에 남는 바이트 (길이 머리도 맞춰 늘린다)
+        let n = (b.len() - 4) as u32;
+        b[..4].copy_from_slice(&n.to_le_bytes());
+        assert!(ToHost::read_from(&mut &b[..]).is_err());
+        assert!(ToHost::decode(&[0xff, 0xff]).is_err());
+    }
+}

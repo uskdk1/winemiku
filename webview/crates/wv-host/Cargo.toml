@@ -1,0 +1,15 @@
+[package]
+name = "wv-host"
+description = "wm-webview-host: WPE WebKit 으로 웹 콘텐츠를 그리고 wv-runtime 과 통신하는 리눅스 프로세스"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "wm-webview-host"
+path = "src/main.rs"
+
+[dependencies]
+wv-proto.workspace = true
+
+[build-dependencies]
+cc = "1"
