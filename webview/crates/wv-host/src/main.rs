@@ -64,7 +64,6 @@ struct View {
     busy: bool,
     /// busy 동안 들어온 최신 프레임
     pending_frame: Option<(Vec<u8>, i32, i32)>,
-    last_press: u32,
 }
 
 struct Host {
@@ -339,16 +338,14 @@ fn handle(m: ToHost) {
             ToHost::Wheel { view, x, y, dx, dy, modifiers, time } => {
                 if let Some((_, wpe)) = view_ptrs(view) {
                     let e = wpe_event_scroll_new(wpe, WPE_INPUT_SOURCE_MOUSE, time, modifiers, dx, dy, 0, 0, x, y);
-                    wpe_view_event(wpe, e);
-                    wpe_event_unref(e);
+                    dispatch(wpe, e);
                 }
             }
             ToHost::Key { view, down, keyval, keycode, modifiers, time } => {
                 if let Some((_, wpe)) = view_ptrs(view) {
                     let ty = if down { WPE_EVENT_KEYBOARD_KEY_DOWN } else { WPE_EVENT_KEYBOARD_KEY_UP };
                     let e = wpe_event_keyboard_new(ty, wpe, WPE_INPUT_SOURCE_KEYBOARD, time, modifiers, keycode, keyval);
-                    wpe_view_event(wpe, e);
-                    wpe_event_unref(e);
+                    dispatch(wpe, e);
                 }
             }
             ToHost::ImePreedit { .. } | ToHost::ImeCommit { .. } => {
@@ -376,14 +373,20 @@ unsafe fn mouse(view: ViewId, kind: MouseKind, button: u32, x: f64, y: f64, mods
         MouseKind::Leave => wpe_event_pointer_move_new(WPE_EVENT_POINTER_LEAVE, wpe, WPE_INPUT_SOURCE_MOUSE, time, mods, x, y, 0.0, 0.0),
         MouseKind::Down => {
             let n = wpe_view_compute_press_count(wpe, x, y, button, time);
-            with(|h| h.views.get_mut(&view).map(|v| v.last_press = n));
             wpe_event_pointer_button_new(WPE_EVENT_POINTER_DOWN, wpe, WPE_INPUT_SOURCE_MOUSE, time, mods, button, x, y, n)
         }
-        MouseKind::Up => {
-            let n = with(|h| h.views.get(&view).map(|v| v.last_press)).flatten().unwrap_or(1);
-            wpe_event_pointer_button_new(WPE_EVENT_POINTER_UP, wpe, WPE_INPUT_SOURCE_MOUSE, time, mods, button, x, y, n)
-        }
+        // WPE 는 UP 에 press_count 를 받지 않는다 (0 이 아니면 이벤트 생성이 실패해 널)
+        MouseKind::Up => wpe_event_pointer_button_new(WPE_EVENT_POINTER_UP, wpe, WPE_INPUT_SOURCE_MOUSE, time, mods, button, x, y, 0),
     };
+    dispatch(wpe, e);
+}
+
+/// 이벤트 전달. 생성이 실패하면(널) 버린다
+unsafe fn dispatch(wpe: Ptr, e: Ptr) {
+    if e.is_null() {
+        log!("입력 이벤트 생성 실패");
+        return;
+    }
     wpe_view_event(wpe, e);
     wpe_event_unref(e);
 }
@@ -456,7 +459,6 @@ unsafe fn create_view(id: ViewId, width: u32, height: u32, _scale: f64) {
                 seq: 0,
                 busy: false,
                 pending_frame: None,
-                last_press: 1,
             },
         );
     });
@@ -508,12 +510,30 @@ unsafe extern "C" fn on_load_changed(wv: Ptr, event: c_int, data: Ptr) {
         WEBKIT_LOAD_FINISHED => {
             let failed = with(|h| h.views.get(&id).map(|v| v.failed)).flatten().unwrap_or(false);
             if !failed {
+                probe(wv);
                 send(ToClient::DomContentLoaded { view: id, nav });
                 send(ToClient::NavigationCompleted { view: id, nav, success: true, http_status: 200, error: 0 });
             }
         }
         _ => {}
     }
+}
+
+/// 시험용: WM_WEBVIEW_PROBE=<JS 식> 이면 로드가 끝날 때마다 실행해 결과를 기록
+unsafe fn probe(wv: Ptr) {
+    let Ok(js) = std::env::var("WM_WEBVIEW_PROBE") else { return };
+    unsafe extern "C" fn done(wv: Ptr, res: Ptr, _data: Ptr) {
+        let mut err: *mut GError = std::ptr::null_mut();
+        let v = webkit_web_view_evaluate_javascript_finish(wv, res, &mut err);
+        if v.is_null() {
+            log!("PROBE 실패 {}", if err.is_null() { String::new() } else { cstr((*err).message) });
+        } else {
+            log!("PROBE {} → {}", cstr(webkit_web_view_get_uri(wv)), cstr_free(jsc_value_to_json(v, 0)));
+            g_object_unref(v);
+        }
+    }
+    let s = c(&js);
+    webkit_web_view_evaluate_javascript(wv, s.as_ptr(), -1, std::ptr::null(), std::ptr::null(), std::ptr::null_mut(), Some(done), std::ptr::null_mut());
 }
 
 unsafe extern "C" fn on_load_failed(_wv: Ptr, _event: c_int, uri: *const c_char, err: *mut GError, data: Ptr) -> gboolean {
@@ -639,14 +659,26 @@ pub unsafe extern "C" fn wm_rs_frame(wpe: Ptr, data: *const u8, size: usize, wid
     }
 }
 
-/// 시험용: WM_WEBVIEW_DUMP=<경로> 면 세 번째 프레임을 PPM(RGB)으로 한 번 저장 (픽셀 순서 확인용, BGRA 가정)
+/// 시험용: WM_WEBVIEW_DUMP=<경로> 면 최신 프레임을 PPM(RGB)으로 1초에 한 번까지 덮어써 저장 (BGRA 가정).
+/// 프레임 수도 같이 센다 (<경로>.count 파일)
 fn dump_frame(px: &[u8], width: i32, height: i32) {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static N: AtomicU32 = AtomicU32::new(0);
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Mutex;
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    static COUNT: AtomicU64 = AtomicU64::new(0);
     let Some(path) = std::env::var_os("WM_WEBVIEW_DUMP") else { return };
-    if N.fetch_add(1, Ordering::Relaxed) != 2 || width <= 0 || height <= 0 {
+    let n = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if width <= 0 || height <= 0 {
         return;
     }
+    {
+        let mut last = LAST.lock().unwrap();
+        if last.is_some_and(|t| t.elapsed().as_millis() < 1000) {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
+    }
+    let _ = std::fs::write(format!("{}.count", path.to_string_lossy()), format!("{n} {width}x{height}\n"));
     let mut out = format!("P6\n{width} {height}\n255\n").into_bytes();
     let stride = px.len() / height as usize;
     for y in 0..height as usize {
@@ -656,7 +688,7 @@ fn dump_frame(px: &[u8], width: i32, height: i32) {
         }
     }
     match std::fs::write(&path, out) {
-        Ok(()) => log!("프레임 저장 {width}x{height} → {}", path.to_string_lossy()),
+        Ok(()) => {}
         Err(e) => log!("프레임 저장 실패: {e}"),
     }
 }
