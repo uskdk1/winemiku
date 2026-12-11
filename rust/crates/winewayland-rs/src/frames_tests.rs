@@ -861,3 +861,126 @@ fn set_pieces_reports_changes_only() {
     assert!(c.set_pieces(HWND, whole, &pieces[..2]), "부모가 바뀌면 처음부터");
     assert!(!c.set_pieces(0xdead, whole, &pieces), "모르는 창은 바뀐 게 없다");
 }
+
+fn popup_info(window: RawRect) -> FrameInfo {
+    FrameInfo {
+        window,
+        client: window,
+        visible: window,
+        visible_rects: 1,
+        opened: FRAME_OPENED | FRAME_POPUP,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn popup_geometry_is_not_clipped_to_the_host_and_crops_the_buffer_one_to_one() {
+    let host = HostGeometry {
+        client_x: 4,
+        client_y: 30,
+        client_width: 455,
+        client_height: 716,
+    };
+    // 호스트 client 왼쪽 아래 모서리에 걸친 말풍선 (window 가 client 밖으로 1px 나간다)
+    let info = popup_info(rect(-1, 690, 150, 717));
+    // win32u 의 표면은 창보다 128 단위로 크다: 늘이지 않고 왼쪽 위를 잘라 쓴다
+    let g = compute_geometry(&info, &host, 256, 128);
+    assert_eq!(g.visible, 1);
+    assert_eq!(g.full_source, 0);
+    assert_eq!(g.dst, rect(3, 720, 154, 747), "호스트 client 오프셋만 더하고 자르지 않는다");
+    assert_eq!((g.src_x, g.src_y), (0, 0));
+    assert_eq!((g.src_width, g.src_height), (151 * FIXED_ONE as i32, 27 * FIXED_ONE as i32));
+    // 버퍼가 창보다 작으면(크기 조절 중) 있는 만큼만 보인다
+    let g = compute_geometry(&info, &host, 100, 20);
+    assert_eq!(g.dst, rect(3, 720, 103, 740));
+    assert_eq!((g.src_width, g.src_height), (100 * FIXED_ONE as i32, 20 * FIXED_ONE as i32));
+    // 보이는 영역이 일부면 그만큼만, 출처도 같은 위치에서
+    let mut part = info;
+    part.visible = rect(50, 700, 150, 717);
+    let g = compute_geometry(&part, &host, 256, 128);
+    assert_eq!(g.dst, rect(54, 730, 154, 747));
+    assert_eq!(g.src_x, 51 * FIXED_ONE as i32);
+    assert_eq!(g.src_y, 10 * FIXED_ONE as i32);
+    // 모든 경우에 출처는 버퍼 안, 도착지는 양수 크기
+    for (bw, bh) in [(1, 1), (256, 128), (151, 27), (152, 28), (4000, 4000)] {
+        let g = compute_geometry(&info, &host, bw, bh);
+        if g.visible == 0 {
+            continue;
+        }
+        assert!(g.src_x >= 0 && g.src_y >= 0 && g.src_width > 0 && g.src_height > 0, "{bw}x{bh}");
+        assert!(g.src_x as i64 + g.src_width as i64 <= bw as i64 * FIXED_ONE, "{bw}x{bh}");
+        assert!(g.src_y as i64 + g.src_height as i64 <= bh as i64 * FIXED_ONE, "{bw}x{bh}");
+        assert!(g.dst.right > g.dst.left && g.dst.bottom > g.dst.top, "{bw}x{bh}");
+    }
+}
+
+#[test]
+fn popup_geometry_hides_when_empty_or_absurd() {
+    let host = HostGeometry {
+        client_x: 0,
+        client_y: 0,
+        client_width: 0, // 호스트 client 가 0 이어도 팝업은 보인다
+        client_height: 0,
+    };
+    let info = popup_info(rect(10, 10, 60, 40));
+    assert_eq!(compute_geometry(&info, &host, 64, 64).visible, 1);
+    // 영역이 없거나 비었거나 버퍼가 없으면 안 보임
+    let mut none = info;
+    none.visible_rects = 0;
+    assert_eq!(compute_geometry(&none, &host, 64, 64).visible, 0);
+    assert_eq!(compute_geometry(&info, &host, 0, 0).visible, 0);
+    let mut away = info;
+    away.visible = rect(500, 500, 600, 600);
+    assert_eq!(compute_geometry(&away, &host, 64, 64).visible, 0);
+    // 엄청나게 큰 창과 거꾸로 된 창은 안 보임
+    assert_eq!(compute_geometry(&popup_info(rect(0, 0, 1_000_000, 10)), &host, 64, 64).visible, 0);
+    assert_eq!(compute_geometry(&popup_info(rect(50, 50, 10, 10)), &host, 64, 64).visible, 0);
+    assert_eq!(compute_geometry(&popup_info(rect(i32::MIN, i32::MIN, i32::MAX, i32::MAX)), &host, 64, 64).visible, 0);
+}
+
+#[test]
+fn popup_stacking_is_separate_from_the_views_below_the_parent() {
+    let mut c = Consumer::new();
+    for (i, hwnd) in [(0usize, 1usize), (1, 2), (2, 3), (3, 4)] {
+        c.begin(TOP);
+        let _ = i;
+        c.add_view(TOP, hwnd, 0x100 + hwnd);
+        c.set_parent(hwnd, 5);
+    }
+    // 아래 두 개는 부모 아래, 위 두 개는 팝업
+    let below = c.restack(TOP, 5, &[0x101, 0x102], false);
+    assert_eq!(below, vec![Restack { view: 0x101, sibling: 0 }, Restack { view: 0x102, sibling: 0x101 }]);
+    // 팝업은 아래에서 위로 [3, 4]: 3 이 부모 위, 4 가 3 위
+    let up = c.restack_popups(TOP, 5, &[0x103, 0x104], false);
+    assert_eq!(up, vec![Restack { view: 0x103, sibling: 0 }, Restack { view: 0x104, sibling: 0x103 }]);
+    // 각자 그대로면 요청이 없고, 서로의 기억을 건드리지 않는다
+    assert!(c.restack(TOP, 5, &[0x101, 0x102], false).is_empty());
+    assert!(c.restack_popups(TOP, 5, &[0x103, 0x104], false).is_empty());
+    // 팝업 순서만 바뀌면 팝업만 다시 쌓는다
+    let up = c.restack_popups(TOP, 5, &[0x104, 0x103], false);
+    assert_eq!(up.len(), 2);
+    assert!(c.restack(TOP, 5, &[0x101, 0x102], false).is_empty());
+    // 강제하면 다시
+    assert_eq!(c.restack_popups(TOP, 5, &[0x104, 0x103], true).len(), 2);
+    // 자기 자신 기준은 없다
+    for r in c.restack_popups(TOP, 5, &[0x103, 0x103, 0x104], true) {
+        assert_ne!(r.view, r.sibling);
+    }
+}
+
+#[test]
+fn producer_argb_changes_the_format_of_the_frames() {
+    let mut p = Producer::new(100, 50).unwrap();
+    p.channel_opened();
+    let (slot, _) = p.begin().unwrap();
+    let xrgb = p.commit(slot, rect(0, 0, 10, 10)).unwrap();
+    assert_eq!(xrgb.fourcc, SHM_XRGB8888);
+
+    let mut p = Producer::new(100, 50).unwrap();
+    p.channel_opened();
+    p.set_argb();
+    let (slot, _) = p.begin().unwrap();
+    let argb = p.commit(slot, rect(0, 0, 10, 10)).unwrap();
+    assert_eq!(argb.fourcc, SHM_ARGB8888);
+    assert!(desc_is_valid(&argb, Some(p.size as u64)));
+}

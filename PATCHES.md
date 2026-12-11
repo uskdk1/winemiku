@@ -22,7 +22,7 @@
 | [0012](#0012-win32u-vulkan-present) | win32u (`vulkan.c`, `window.c`) | 빈/숨긴 창 Vulkan present 생략(fence 시그널), 숨기기 전 진행 중 present 대기 (DXVK FIFO 멈춤 방지) |
 | [0013](#0013-uiautomationcore-pattern-properties) | uiautomationcore (`uia_client.c`, `uia_com_client.c`, `uia_ids.c`) | `ValuePattern`·`LegacyIAccessible` 문자열 프로퍼티 및 `GetCurrentPropertyValue` 지원 |
 | [0014](#0014-gdiplus) | gdiplus (`brush.c`, `graphics.c`) | 선형 그라데이션 회전 구현·경계 색 감김, 경로 그라데이션 브러시 변환 |
-| [0015](#0015-winewayland-hwnd-frames) | wineserver (`window.c`, 프로토콜), win32u (`dce.c`), winewayland.drv (`hwnd_frames.c`), `gdi_driver.h`, `hwnd_dmabuf.h` | 다른 프로세스의 최상위 창 아래에 있는 창에 그린 GDI 그림 표시 (GE-Proton wineland 구조) |
+| [0015](#0015-winewayland-hwnd-frames) | wineserver (`window.c`, 프로토콜), win32u (`dce.c`), winewayland.drv (`hwnd_frames.c`), `gdi_driver.h`, `hwnd_dmabuf.h` | 다른 프로세스의 최상위 창 아래에 있는 창, 다른 프로세스 창이 owner 인 팝업에 그린 GDI 그림 표시 (GE-Proton wineland 구조) |
 | [0016](#0016-win32u-bitmap-sfnt-outline-metrics) | win32u (`font.c`, `freetype.c`, `ntgdi_private.h`) | 비트맵 strike 만 있는 sfnt 폰트(CBDT 컬러 이모지)도 `GetOutlineTextMetrics` 가 값을 돌려줌 (LINE 채팅창 크래시) |
 | [dxvk 0001](#dxvk-0001-d3d11-auto-generate-mips) | DXVK d3d11 | 큰 이미지를 작게 그릴 때 숨은 mipmap |
 
@@ -225,7 +225,7 @@ Windows의 UAC는 일반 실행 토큰에서 Administrators를 deny-only로 바�
 
 **원인**: X11은 남의 창에 바로 그리지만 Wayland 버퍼는 프로세스 안에만 있다. win32u는 이런 창의 DC에 그릴 표면을 주지 않았다.
 
-**수정** — 구조는 GE-Proton11-6 이 쓰는 wine-wineland(Erhan Bilgili, 브랜치 `wineland_20260713-reorg`)의 hwnd_dmabuf 다리를 따랐다 (`winewayland, win32u: Add cross-process dmabuf compositing`, `win32u: Forward foreign GDI window surfaces on Wayland`). GPU(dmabuf) 생산자와 다른 프로세스의 owned 팝업은 가져오지 않았다. 호스트 그림 보존(punch-through)은 아래처럼 직접 구현했다.
+**수정** — 구조는 GE-Proton11-6 이 쓰는 wine-wineland(Erhan Bilgili, 브랜치 `wineland_20260713-reorg`)의 hwnd_dmabuf 다리를 따랐다 (`winewayland, win32u: Add cross-process dmabuf compositing`, `win32u: Forward foreign GDI window surfaces on Wayland`). GPU(dmabuf) 생산자는 가져오지 않았다. 호스트 그림 보존(punch-through)과 다른 프로세스의 owned 팝업은 아래처럼 직접 구현했다.
 - wineserver (`server/window.c`, `protocol.def` 끝에 요청 5개, 프로토콜 974): 창마다 소켓쌍 채널을 두고, 생산자(`hwnd_dmabuf_get_channel`/`release_channel`)와 최상위 창 프로세스만 가져갈 수 있는 수신자 끝(`hwnd_dmabuf_claim_channel`)을 준다. `hwnd_list_dmabuf_frames` 는 최상위 창 아래에서 다른 프로세스가 그리는 창을 위→아래 순으로, 최상위 client 기준 좌표와 보이는 영역(창 영역·형제 가림 반영)과 함께 돌려준다. 요청을 끝에 붙여 다시 빌드하지 않는 모듈의 요청 번호는 그대로다 (ntdll·wineserver 는 0001 이 함께 빌드).
 - `include/wine/hwnd_dmabuf.h`: release 구조체와 서버 요청 래퍼. 설명자·목록 구조체는 `protocol.def` (GE 와 같은 배치).
 - `dlls/win32u/dce.c`: 최상위 창이 다른 프로세스인 창의 client DC 에 드라이버가 표면을 준다 (`window_surface_set_foreign_provider`, window DC 는 제외). `window_surface_register_foreign` 으로 그 표면을 idle flush 목록에 넣어, 수신자가 슬롯을 늦게 돌려줘 못 보낸 프레임을 다시 보낸다.
@@ -233,13 +233,14 @@ Windows의 UAC는 일반 실행 토큰에서 Administrators를 deny-only로 바�
 - `hwnd_frames.c` 수신자: 깨우거나 최상위 창이 reconfigure 할 때 서버 목록을 받아 창마다 입력을 받지 않는 `wl_subsurface`(+ viewport)에 슬롯을 `wl_shm` 버퍼로 얹고, 컴포지터가 놓으면 슬롯을 돌려준다. 붙이기 전에 밀린 프레임은 DROPPED, 사라진 창은 ORPHANED 로 돌려준다.
 - 판정은 `winewayland-rs` `frames.rs` ([rust/PATCHES.md](rust/PATCHES.md)). C 는 소켓·section·Wayland 호출만 한다.
 - **punch-through** (`window_surface.c`, `hwnd_frames.c`, `window.c`·`waylanddrv.h` 는 0010): view 의 `wl_subsurface` 는 부모 표면 **아래**에 `place_below` 로 둔다. 서버가 `hwnd_dmabuf_get_visible_region`(protocol 974)으로 준 창의 보이는 영역(형제 가림·최상위 client 기준)을 `frames.rs` `view_holes` 가 부모 표면 좌표 구멍으로 바꾸고, 부모의 window surface flush 가 그 구멍을 ARGB 투명(0)으로 뚫는다. 창 표면 버퍼는 늘 ARGB 이고(XRGB 로 첫 커밋을 한 표면이 나중에 ARGB 로 바뀌면 niri 가 그 아래 창을 계속 안 그린다), 불투명 영역은 `wl_surface.set_opaque_region`(표면 전체에서 구멍을 뺀 것)으로 알린다 (`set_window_surface_opaque_region`; 레이어드·모양 있는 창은 알파가 있어 지정하지 않음). 창 영역(`SetWindowRgn`, 둥근 모서리 등)으로 보이는 영역이 직사각형이 아니면 view 는 사각형마다 **조각**(서브서피스) 하나씩으로 나눠 같은 버퍼를 `viewport` 로 잘라 얹는다 (`view_pieces`: 조각은 최대 16개이고 그보다 많으면 이웃한 사각형을 합친다, 256개를 넘으면 경계 상자 하나). 경계 상자 하나로 얹으면 부모의 잘려 나간 모서리 자리로 view 가 비친다 (교보 로그인 창 아래 모서리에 회색 삼각형). 구멍이 바뀌면(버전) 전체를 다시 복사하고, 최상위 창 스레드가 idle 일 때 flush 하도록 표면을 dirty 로 표시한다 (`wayland_window_surface_invalidate`). 호스트가 자식 위에 그린 GDI 그림(자식이 가리지 않는 부분)과 같은 프로세스 자식 창이 형제 순서대로 보인다.
+- **다른 프로세스의 owned 팝업** (`server/window.c`, `window_surface.c`, `hwnd_frames.c`, `window.c`·`waylanddrv.h` 는 0010): 웹뷰가 띄우는 링크 말풍선·툴팁(WS_POPUP, owner 가 교보 창)이 niri 에 따로 창으로 떴다. owner 사슬에서 처음 만나는 다른 프로세스 창의 최상위 창이 **호스트**가 되어, 팝업을 자기 위(`place_above`) 하위 표면으로 보인다. 팝업 프로세스는 Wayland 표면을 만들지 않고 window surface 를 생산자로 쓴다 (`wayland_create_hosted_popup_surface`; win32u 가 이미 idle flush 목록에 넣으므로 다시 넣지 않는다 — 두 번 넣으면 목록이 순환해 CPU 를 다 쓴다). 서버 `hwnd_list_dmabuf_frames` 는 호스트 아래 창 다음에 이런 팝업과 그 자손(웹뷰 GPU 프로세스의 자식 창)을 `HWND_DMABUF_FRAME_POPUP` 표시와 함께 준다. 팝업 쪽 표면은: 처음 만들 때 비어 있는(전부 0) 프레임은 보내지 않고(오래 안 띄우다 띄우면 검게 보였다), 128 단위 크기로 잡아 말풍선이 글자 따라 커질 때 생산자·채널을 새로 만들지 않으며(말풍선이 늘어날 때 깜빡임), 첫 그림에 알파가 있으면 ARGB 로 보낸다(앱이 칠하지 않은 가장자리가 검게 보이지 않게).
 - 커서(`wayland_pointer.c`, 0009): 다른 프로세스의 커서 핸들은 읽을 수 없어서, 포인터 아래 창에 커서 모양을 물어본다.
 
 **주의**: Wine 의 `TRACE` 인자는 채널이 꺼지면 평가되지 않는다. 생산자 id 를 만드는 호출(`winewayland_frames_producer_channel_opened`)이 `TRACE` 인자 안에 있어서, `WINEDEBUG` 없이는 id 가 0 이라 수신자가 모든 프레임을 버렸다 (고침: 호출을 밖으로 뺌).
 
 **Wayland 프로토콜**: 2026-12-08 첫 시험에서 서버 목록 버그로 같은 창이 여러 번 와 `wl_subsurface.place_above(자기 자신)` 이 나갔고, smithay 0.7.0 이 프로토콜 오류 대신 패닉해 niri 가 죽었다 (smithay 쪽 보고서는 `.cache/handoff/smithay-subsurface-reorder-panic.md`). 지금은 쌓기 요청을 `frames.rs` 가 만들어 기준이 늘 부모이거나 같은 부모에 붙은 다른 view 이고, 같은 창이 두 번 오면 건너뛴다. `wp_viewport.set_source` 는 고정소수점으로 계산해 늘 버퍼 안에 있다. 단위 테스트로 고정.
 
-**한계**: 자식 창이 반투명(알파)이면 합성되지 않는다 (불투명만). 구멍이 많은 창(32개 초과, 최상위 전체 256개 초과)은 경계 사각형으로 뭉쳐 그 사이 호스트 그림이 가려질 수 있다. GPU 로 그리는 생산자는 지원하지 않는다. 웹의 사용자 지정 커서는 화살표로 보인다.
+**한계**: 자식 창이 반투명(알파)이면 합성되지 않는다 (불투명만). 다른 프로세스 owned 팝업은 처음 그림에 알파가 있을 때만 알파를 쓴다. 교보 링크 말풍선의 왼쪽 아래에 회색 삼각형이 남는다 (원인 미확인, 말풍선을 그리는 쪽 그림으로 보임). 구멍이 많은 창(32개 초과, 최상위 전체 256개 초과)은 경계 사각형으로 뭉쳐 그 사이 호스트 그림이 가려질 수 있다. GPU 로 그리는 생산자는 지원하지 않는다. 웹의 사용자 지정 커서는 화살표로 보인다.
 
 **WebView2**: GPU 그리기는 되지 않는다. 시험한 prefix에서는 `msedgewebview2.exe`에만 내장 `dxgi`·`d3d11`·`d3d10core`를
 쓰도록 DllOverrides(`HKCU\Software\Wine\AppDefaults\msedgewebview2.exe\DllOverrides`)를 넣는다. 패치가 아니라 prefix 설정이고, `scripts/gen-prefix-reg.py` 가 만들어 wiku 가 prefix 에 적용한다. GPU 경로가 실패한 뒤 소프트웨어 그리기로 넘어가서 처음 뜨는 데 오래 걸린다.

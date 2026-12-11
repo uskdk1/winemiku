@@ -170,6 +170,24 @@ pub fn is_owner_shadow(style: u32, ex_style: u32, rect: RawRect, owner_rect: Raw
     margins.iter().all(|m| (0..=SHADOW_MAX_MARGIN).contains(m)) && margins.iter().any(|m| *m > 0)
 }
 
+/// 소유자가 다른 프로세스에 있는 팝업(웹뷰의 말풍선·드롭다운 등)인지. 이런 창은 소유자의 최상위 창이
+/// 하위 표면으로 위에 얹어 보여 주므로 자기 Wayland 표면(최상위 창)을 만들지 않는다. 캡션이 있는
+/// 창(대화 상자)이나 앱 창, 시스템 메뉴가 있는 창은 진짜 창이라 제외한다.
+pub fn is_hosted_popup(style: u32, ex_style: u32, owner_in_other_process: bool) -> bool {
+    owner_in_other_process
+        && style & WS_POPUP != 0
+        && style & WS_CAPTION != WS_CAPTION
+        && style & WS_SYSMENU == 0
+        && ex_style & WS_EX_APPWINDOW == 0
+}
+
+#[no_mangle]
+pub extern "C" fn winewayland_policy_is_hosted_popup(style: u32, ex_style: u32, owner_in_other_process: i32) -> i32 {
+    ffi_guard("winewayland_policy_is_hosted_popup", 0, || {
+        i32::from(is_hosted_popup(style, ex_style, owner_in_other_process != 0))
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn winewayland_policy_is_owner_shadow(
     style: u32,
@@ -678,5 +696,28 @@ mod tests {
             true
         ));
         assert!(!should_skip_minimized_map(WS_POPUP | WS_VISIBLE, false));
+    }
+}
+
+#[cfg(test)]
+mod hosted_popup_tests {
+    use super::*;
+
+    #[test]
+    fn hosted_popups_are_borderless_popups_owned_by_another_process() {
+        // Chromium 의 링크 상태 말풍선: WS_POPUP, 도구 창, 활성화 안 됨
+        let style = WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN;
+        let ex = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
+        assert!(is_hosted_popup(style, ex, true));
+        // 소유자가 같은 프로세스면 기존대로 (서브서피스·xdg_popup)
+        assert!(!is_hosted_popup(style, ex, false));
+        // 캡션이 있는 창(대화 상자)·시스템 메뉴·앱 창은 진짜 창
+        assert!(!is_hosted_popup(style | WS_CAPTION, ex, true));
+        assert!(!is_hosted_popup(style | WS_SYSMENU, ex, true));
+        assert!(!is_hosted_popup(style, ex | WS_EX_APPWINDOW, true));
+        // WS_POPUP 이 아니면(최상위 일반 창) 아니다
+        assert!(!is_hosted_popup(WS_VISIBLE, ex, true));
+        // 테두리만 있는 WS_BORDER 팝업은 (캡션의 일부일 뿐) 해당된다
+        assert!(is_hosted_popup(style | 0x0080_0000, ex, true));
     }
 }

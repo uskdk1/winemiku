@@ -1,5 +1,5 @@
 diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
-index 1cb525b..88b967b 100644
+index 1cb525b..5596b48 100644
 --- a/dlls/winewayland.drv/waylanddrv.h
 +++ b/dlls/winewayland.drv/waylanddrv.h
 @@ -37,6 +37,7 @@
@@ -189,7 +189,7 @@ index 1cb525b..88b967b 100644
  
  /**********************************************************************
   *          Wayland text input
-@@ -459,11 +535,24 @@ RGNDATA *get_region_data(HRGN region);
+@@ -459,11 +535,27 @@ RGNDATA *get_region_data(HRGN region);
   */
  
  LRESULT WAYLAND_ClipboardWindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
@@ -199,6 +199,9 @@ index 1cb525b..88b967b 100644
  LRESULT WAYLAND_DesktopWindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 +/* hwnd_frames.c: windows drawn by other processes than their toplevel's */
 +struct window_surface *wayland_create_foreign_surface(HWND hwnd, HWND toplevel, const RECT *dc_rect);
++BOOL wayland_is_hosted_popup(HWND hwnd, HWND *host);
++struct window_surface *wayland_create_hosted_popup_surface(HWND hwnd, const RECT *surface_rect);
++BOOL wayland_is_producer_surface(struct window_surface *surface);
 +void wayland_frames_window_changed(HWND hwnd, UINT swp_flags);
 +void wayland_frames_window_destroyed(HWND hwnd);
 +BOOL wayland_frames_update(struct wayland_surface *parent, BOOL force);
@@ -215,7 +218,7 @@ index 1cb525b..88b967b 100644
  void WAYLAND_SetLayeredWindowAttributes(HWND hwnd, COLORREF key, BYTE alpha, DWORD flags);
  void WAYLAND_SetWindowIcons(HWND hwnd, HICON icon, const ICONINFO *ii, HICON icon_small, const ICONINFO *ii_small);
 diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
-index 270fdfb..8d5371d 100644
+index 270fdfb..3083786 100644
 --- a/dlls/winewayland.drv/window.c
 +++ b/dlls/winewayland.drv/window.c
 @@ -35,6 +35,190 @@
@@ -759,7 +762,7 @@ index 270fdfb..8d5371d 100644
      wayland_win_data_destroy(data);
  }
  
-@@ -434,26 +658,116 @@ BOOL WAYLAND_WindowPosChanging(HWND hwnd, UINT swp_flags, BOOL shaped, const str
+@@ -434,26 +658,119 @@ BOOL WAYLAND_WindowPosChanging(HWND hwnd, UINT swp_flags, BOOL shaped, const str
  void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT swp_flags,
                                const struct window_rects *new_rects, struct window_surface *surface)
  {
@@ -779,6 +782,9 @@ index 270fdfb..8d5371d 100644
  
 -    /* Get the managed state with win_data unlocked, as is_window_managed
 +    wayland_frames_window_changed(hwnd, swp_flags);
++
++    /* a popup drawn into a frame its owner's toplevel shows has no Wayland surface of its own */
++    if (surface && wayland_is_producer_surface(surface)) surface = NULL;
 +
 +    /* An app moving its window while the left button is held on it is dragging
 +     * it itself (borderless apps like FL Studio, without SC_MOVE): see below. */
@@ -881,7 +887,7 @@ index 270fdfb..8d5371d 100644
  
      if (!surface)
      {
-@@ -462,28 +776,105 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+@@ -462,28 +779,105 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
              wayland_surface_destroy(data->wayland_surface);
              data->wayland_surface = NULL;
          }
@@ -994,7 +1000,7 @@ index 270fdfb..8d5371d 100644
  
      if (!(data = wayland_win_data_get(hwnd))) return;
      if (!(surface = data->wayland_surface))
-@@ -510,104 +901,151 @@ static void wayland_configure_window(HWND hwnd)
+@@ -510,104 +904,151 @@ static void wayland_configure_window(HWND hwnd)
      memset(&surface->requested, 0, sizeof(surface->requested));
  
      state = surface->processing.state;
@@ -1220,7 +1226,7 @@ index 270fdfb..8d5371d 100644
  }
  
  /**********************************************************************
-@@ -623,9 +1061,23 @@ LRESULT WAYLAND_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+@@ -623,9 +1064,23 @@ LRESULT WAYLAND_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
      case WM_WAYLAND_CONFIGURE:
          wayland_configure_window(hwnd);
          return 0;
@@ -1244,7 +1250,7 @@ index 270fdfb..8d5371d 100644
      default:
          FIXME("got window msg %x hwnd %p wp %lx lp %lx\n", msg, hwnd, (long)wp, lp);
          return 0;
-@@ -748,8 +1200,6 @@ LRESULT WAYLAND_SysCommand(HWND hwnd, WPARAM wparam, LPARAM lparam, const POINT
+@@ -748,8 +1203,6 @@ LRESULT WAYLAND_SysCommand(HWND hwnd, WPARAM wparam, LPARAM lparam, const POINT
      LRESULT ret = -1;
      WPARAM command = wparam & 0xfff0;
      uint32_t button_serial;
@@ -1253,7 +1259,7 @@ index 270fdfb..8d5371d 100644
      struct wayland_win_data *data;
  
      TRACE("cmd=%lx hwnd=%p, %lx, %lx\n",
-@@ -764,25 +1214,14 @@ LRESULT WAYLAND_SysCommand(HWND hwnd, WPARAM wparam, LPARAM lparam, const POINT
+@@ -764,25 +1217,14 @@ LRESULT WAYLAND_SysCommand(HWND hwnd, WPARAM wparam, LPARAM lparam, const POINT
  
      if (command == SC_MOVE || command == SC_SIZE)
      {
@@ -1284,7 +1290,7 @@ index 270fdfb..8d5371d 100644
              ret = 0;
          }
      }
-@@ -837,6 +1276,47 @@ void set_client_surface(HWND hwnd, struct wayland_client_surface *new_client)
+@@ -837,6 +1279,47 @@ void set_client_surface(HWND hwnd, struct wayland_client_surface *new_client)
      wayland_win_data_release(data);
  }
  
@@ -1332,7 +1338,7 @@ index 270fdfb..8d5371d 100644
  BOOL set_window_surface_contents(HWND hwnd, struct wayland_shm_buffer *shm_buffer, HRGN damage_region)
  {
      struct wayland_surface *wayland_surface;
-@@ -847,7 +1327,18 @@ BOOL set_window_surface_contents(HWND hwnd, struct wayland_shm_buffer *shm_buffe
+@@ -847,7 +1330,18 @@ BOOL set_window_surface_contents(HWND hwnd, struct wayland_shm_buffer *shm_buffe
  
      if ((wayland_surface = data->wayland_surface))
      {

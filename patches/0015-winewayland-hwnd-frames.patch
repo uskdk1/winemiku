@@ -133,10 +133,10 @@ index 67d3dc8..6580831 100644
  }
 diff --git a/dlls/winewayland.drv/hwnd_frames.c b/dlls/winewayland.drv/hwnd_frames.c
 new file mode 100644
-index 0000000..19401b9
+index 0000000..cc1e88b
 --- /dev/null
 +++ b/dlls/winewayland.drv/hwnd_frames.c
-@@ -0,0 +1,1063 @@
+@@ -0,0 +1,1214 @@
 +/*
 + * Frames of windows whose toplevel belongs to another process
 + *
@@ -265,6 +265,7 @@ index 0000000..19401b9
 +extern struct wayland_rs_producer_layout winewayland_frames_producer_layout(struct wayland_rs_frames_producer *p);
 +extern int32_t winewayland_frames_producer_is_lost(struct wayland_rs_frames_producer *p);
 +extern void winewayland_frames_producer_set_lost(struct wayland_rs_frames_producer *p);
++extern void winewayland_frames_producer_set_argb(struct wayland_rs_frames_producer *p);
 +extern uint64_t winewayland_frames_producer_channel_opened(struct wayland_rs_frames_producer *p);
 +extern void winewayland_frames_producer_add_damage(struct wayland_rs_frames_producer *p,
 +                                                   struct wayland_rs_frames_rect dirty);
@@ -297,6 +298,9 @@ index 0000000..19401b9
 +                                        const struct wayland_rs_host_geometry *host,
 +                                        struct wayland_rs_frame_geometry *out, size_t max, int32_t *changed);
 +extern void winewayland_frames_buffer_released(uintptr_t buffer);
++extern size_t winewayland_frames_restack_popups(uintptr_t toplevel, uint32_t parent_id, const uintptr_t *order, size_t count,
++                                                int32_t force, struct wayland_rs_restack *out, size_t max);
++extern int32_t winewayland_policy_is_hosted_popup(uint32_t style, uint32_t ex_style, int32_t owner_in_other_process);
 +extern size_t winewayland_frames_restack(uintptr_t toplevel, uint32_t parent_id, const uintptr_t *order, size_t count,
 +                                         int32_t force, struct wayland_rs_restack *out, size_t max);
 +extern size_t winewayland_frames_end(uintptr_t toplevel, uintptr_t *out, size_t max);
@@ -309,12 +313,54 @@ index 0000000..19401b9
 +extern int32_t winewayland_frames_commit_holes(uintptr_t toplevel);
 +extern int32_t winewayland_frames_holes_pending(uintptr_t toplevel);
 +
++/***********************************************************************
++ *           wayland_is_hosted_popup
++ *
++ * Whether the window is a popup (a tooltip, a drop-down list) whose owner is
++ * in another process: the toplevel of the owner shows it as a subsurface above it
++ * instead of a toplevel of the popup's own process, which the compositor would
++ * place anywhere. Returns the toplevel of the owner chain in *host.
++ */
++BOOL wayland_is_hosted_popup(HWND hwnd, HWND *host)
++{
++    HWND root = hwnd, owner;
++    DWORD pid, popup_pid = 0;
++    int depth = 0;
++
++    if (NtUserGetAncestor(hwnd, GA_ROOT) != hwnd) return FALSE;
++    NtUserGetWindowThread(hwnd, &popup_pid);
++    /* the first owner of another process than the popup's, as the server finds it (get_popup_host) */
++    while (depth++ < 16 && (owner = NtUserGetWindowRelative(root, GW_OWNER)))
++    {
++        root = owner;
++        pid = 0;
++        NtUserGetWindowThread(root, &pid);
++        if (!pid || pid == popup_pid) continue;
++        if (!winewayland_policy_is_hosted_popup(NtUserGetWindowLongW(hwnd, GWL_STYLE),
++                                                NtUserGetWindowLongW(hwnd, GWL_EXSTYLE), TRUE))
++            return FALSE;
++        if (host) *host = NtUserGetAncestor(root, GA_ROOT);
++        return TRUE;
++    }
++    return FALSE;
++}
++
++/* the window of another process that shows the frames of hwnd: its toplevel, for a popup the
++ * toplevel of its owner. NULL if it is a toplevel of its own. */
++static HWND frame_host_hwnd(HWND hwnd)
++{
++    HWND toplevel = NtUserGetAncestor(hwnd, GA_ROOT), host;
++
++    /* a popup, or a window below one, is shown by the toplevel of the owner of the popup */
++    if (toplevel && wayland_is_hosted_popup(toplevel, &host)) return host;
++    return toplevel == hwnd ? NULL : toplevel;
++}
++
 +static void post_wake(HWND hwnd)
 +{
-+    HWND toplevel = NtUserGetAncestor(hwnd, GA_ROOT);
++    HWND host = frame_host_hwnd(hwnd);
 +
-+    if (toplevel && toplevel != hwnd)
-+        NtUserPostMessage(toplevel, WM_WAYLAND_FRAMES_WAKE, (WPARAM)hwnd, 0);
++    if (host && host != hwnd) NtUserPostMessage(host, WM_WAYLAND_FRAMES_WAKE, (WPARAM)hwnd, 0);
 +}
 +
 +/***********************************************************************
@@ -335,6 +381,14 @@ index 0000000..19401b9
 +    struct wayland_rs_producer_layout layout;
 +    int channel_fd;
 +    BOOL slots_created;
++    /* in win32u's list of the surfaces flushed when idle, put there for a foreign DC surface. A
++     * window surface is put there by win32u: the same list entry can't be added twice. */
++    BOOL registered;
++    /* the surface of a popup an owner's toplevel shows, or of a window below one, and whether a
++     * frame with something painted was sent: win32u flushes the all zero surface when it is
++     * created, and showing that would flash black until the app paints */
++    BOOL skip_blank;
++    BOOL has_content;
 +    struct frame_slot slots[RING_SIZE];
 +};
 +
@@ -479,6 +533,35 @@ index 0000000..19401b9
 +{
 +}
 +
++static BOOL slot_has_pixels(const char *bits, int stride, const struct wayland_rs_frames_rect *copy)
++{
++    int x, y;
++
++    for (y = copy->top; y < copy->bottom; y++)
++    {
++        const UINT32 *row = (const UINT32 *)(bits + (size_t)y * stride);
++
++        for (x = copy->left; x < copy->right; x++)
++            if (row[x]) return TRUE;
++    }
++    return FALSE;
++}
++
++/* does the picture carry alpha (the web view's composition does, GDI drawing leaves it 0)? */
++static BOOL slot_has_alpha(const char *bits, int stride, const struct wayland_rs_frames_rect *copy)
++{
++    int x, y;
++
++    for (y = copy->top; y < copy->bottom; y++)
++    {
++        const UINT32 *row = (const UINT32 *)(bits + (size_t)y * stride);
++
++        for (x = copy->left; x < copy->right; x++)
++            if (row[x] >> 24) return TRUE;
++    }
++    return FALSE;
++}
++
 +static BOOL producer_flush(struct window_surface *window_surface, const RECT *rect, const RECT *dirty,
 +                           const BITMAPINFO *color_info, const void *color_bits, BOOL shape_changed,
 +                           const BITMAPINFO *shape_info, const void *shape_bits)
@@ -515,6 +598,16 @@ index 0000000..19401b9
 +        for (y = copy.top; y < copy.bottom; y++)
 +            memcpy((char *)surface->slots[slot].bits + (size_t)y * stride + offset,
 +                   (const char *)color_bits + (size_t)y * stride + offset, bytes);
++    }
++
++    /* not sent, not committed: the damage stays for the flush after the app painted */
++    if (surface->skip_blank && !surface->has_content)
++    {
++        if (!slot_has_pixels((const char *)surface->slots[slot].bits, stride, &copy)) return TRUE;
++        /* shown with its alpha: the parts the app left transparent (rounded corners, margins) are not black */
++        if (slot_has_alpha((const char *)surface->slots[slot].bits, stride, &copy))
++            winewayland_frames_producer_set_argb(surface->rs);
++        surface->has_content = TRUE;
 +    }
 +
 +    if (!winewayland_frames_producer_commit(surface->rs, slot, rs_dirty, &desc)) return FALSE;
@@ -592,7 +685,7 @@ index 0000000..19401b9
 +{
 +    if (!surface) return;
 +    winewayland_frames_producer_set_lost(surface->rs);
-+    window_surface_register_foreign(&surface->header, NULL);
++    if (surface->registered) window_surface_register_foreign(&surface->header, NULL);
 +    window_surface_release(&surface->header);
 +}
 +
@@ -602,11 +695,19 @@ index 0000000..19401b9
 + * win32u asks for a surface to draw the client area of a window whose
 + * toplevel is in another process. dc_rect is the area in screen coordinates.
 + */
-+struct window_surface *wayland_create_foreign_surface(HWND hwnd, HWND toplevel, const RECT *dc_rect)
++static struct window_surface *create_producer_window_surface(HWND hwnd, const RECT *dc_rect, BOOL register_idle, BOOL skip_blank)
 +{
 +    int width = dc_rect->right - dc_rect->left, height = dc_rect->bottom - dc_rect->top;
 +    struct producer_surface *surface, *lost = NULL;
 +    struct wayland_rs_frames_lookup lookup;
++
++    /* a popup and its subtree resize often (a link bubble grows with its text): a size class instead of
++     * a new producer, channel and view for every step. The receiving side crops by the client rect. */
++    if (skip_blank)
++    {
++        width = (width + 127) & ~127;
++        height = (height + 127) & ~127;
++    }
 +
 +    pthread_mutex_lock(&producers_mutex);
 +    lookup = winewayland_frames_producer_lookup((uintptr_t)hwnd, width, height);
@@ -621,7 +722,12 @@ index 0000000..19401b9
 +    {
 +        /* the list keeps the creation reference */
 +        winewayland_frames_producer_store((uintptr_t)hwnd, width, height, (uintptr_t)surface);
-+        window_surface_register_foreign(NULL, &surface->header);
++        if (register_idle)
++        {
++            surface->registered = TRUE;
++            window_surface_register_foreign(NULL, &surface->header);
++        }
++        if (skip_blank) surface->skip_blank = TRUE;
 +    }
 +    if (surface) window_surface_add_ref(&surface->header); /* the caller's reference */
 +    pthread_mutex_unlock(&producers_mutex);
@@ -629,6 +735,23 @@ index 0000000..19401b9
 +    producer_drop((struct producer_surface *)lookup.stale);
 +    producer_drop(lost);
 +    return surface ? &surface->header : NULL;
++}
++
++struct window_surface *wayland_create_foreign_surface(HWND hwnd, HWND toplevel, const RECT *dc_rect)
++{
++    /* below a popup of an owner's toplevel: its first frames are blank too (a web view's GPU window) */
++    return create_producer_window_surface(hwnd, dc_rect, TRUE, toplevel && wayland_is_hosted_popup(toplevel, NULL));
++}
++
++/* the window surface of a popup shown by the toplevel of its owner (win32u flushes it when idle) */
++struct window_surface *wayland_create_hosted_popup_surface(HWND hwnd, const RECT *surface_rect)
++{
++    return create_producer_window_surface(hwnd, surface_rect, FALSE, TRUE);
++}
++
++BOOL wayland_is_producer_surface(struct window_surface *surface)
++{
++    return surface && surface->funcs == &producer_funcs;
 +}
 +
 +/***********************************************************************
@@ -655,7 +778,7 @@ index 0000000..19401b9
 +    if ((swp_flags & (SWP_NOMOVE | SWP_NOSIZE)) == (SWP_NOMOVE | SWP_NOSIZE) &&
 +        !(swp_flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW)))
 +        return;
-+    if (!(toplevel = NtUserGetAncestor(hwnd, GA_ROOT)) || toplevel == hwnd) return;
++    if (!(toplevel = frame_host_hwnd(hwnd)) || toplevel == hwnd) return;
 +    NtUserGetWindowThread(toplevel, &pid);
 +    if (!pid || pid == GetCurrentProcessId()) return;
 +    NtUserPostMessage(toplevel, WM_WAYLAND_FRAMES_WAKE, (WPARAM)hwnd, 0);
@@ -1007,11 +1130,11 @@ index 0000000..19401b9
 +{
 +    HWND toplevel = parent->hwnd;
 +    hwnd_dmabuf_frame_info_t frames[MAX_FRAMES];
-+    uintptr_t order[MAX_FRAMES], removed[16];
++    uintptr_t order[MAX_FRAMES], popup_order[MAX_FRAMES], removed[16];
 +    unsigned int total = 0, count = 0, i;
 +    struct wayland_rs_host_geometry host;
 +    BOOL parent_changed = FALSE, attached = FALSE;
-+    size_t n, ordered = 0;
++    size_t n, ordered = 0, npopup_views = 0;
 +
 +    if (!force && !winewayland_frames_has_views((uintptr_t)toplevel)) return FALSE;
 +    if (!parent->wl_surface || parent->role == WAYLAND_SURFACE_ROLE_NONE ||
@@ -1037,7 +1160,7 @@ index 0000000..19401b9
 +        uintptr_t buffer;
 +        unsigned int region_count = 0, npieces, p;
 +        int32_t changed;
-+        BOOL commit = FALSE;
++        BOOL commit = FALSE, popup = !!(frames[i].opened & HWND_DMABUF_FRAME_POPUP);
 +
 +        lookup = winewayland_frames_view((uintptr_t)toplevel, (uintptr_t)hwnd);
 +        if (lookup.stale) destroy_removed_views(&lookup.stale, 1);
@@ -1111,9 +1234,11 @@ index 0000000..19401b9
 +        }
 +        if (commit)
 +            for (p = 0; p < view->piece_count; p++) wl_surface_commit(view->pieces[p].wl_surface);
-+        winewayland_frames_set_view_holes((uintptr_t)hwnd, region, npieces ? region_count : 0, &frames[i], &host);
++        /* a popup is above the parent: nothing to punch, and the stacking order below it is not its */
++        winewayland_frames_set_view_holes((uintptr_t)hwnd, region, npieces && !popup ? region_count : 0, &frames[i], &host);
 +        if (region != region_stack) free(region);
-+        order[ordered++] = (uintptr_t)view;
++        if (!popup) order[ordered++] = (uintptr_t)view;
++        else popup_order[npopup_views++] = (uintptr_t)view;
 +    }
 +
 +    while ((n = winewayland_frames_end((uintptr_t)toplevel, removed, ARRAY_SIZE(removed))))
@@ -1145,6 +1270,32 @@ index 0000000..19401b9
 +            {
 +                wl_subsurface_place_below(view->pieces[p].wl_subsurface, below);
 +                below = view->pieces[p].wl_surface;
++            }
++        }
++        if (n) parent_changed = TRUE;
++    }
++
++    /* the popups above the parent, from bottom to top: each piece above the one below it (a
++     * sibling or the parent, never itself: frames.rs plans each view once) */
++    {
++        struct wayland_rs_restack plan[MAX_FRAMES];
++        uintptr_t bottom_to_top[MAX_FRAMES];
++
++        for (i = 0; i < npopup_views; i++) bottom_to_top[i] = popup_order[npopup_views - 1 - i];
++        n = winewayland_frames_restack_popups((uintptr_t)toplevel, parent->id, bottom_to_top, npopup_views, attached,
++                                              plan, ARRAY_SIZE(plan));
++        for (i = 0; i < n; i++)
++        {
++            struct frame_view *view = (struct frame_view *)plan[i].view;
++            struct frame_view *sibling = (struct frame_view *)plan[i].sibling;
++            struct wl_surface *above = sibling && sibling->piece_count
++                                       ? sibling->pieces[sibling->piece_count - 1].wl_surface : parent->wl_surface;
++            unsigned int p;
++
++            for (p = 0; p < view->piece_count; p++)
++            {
++                wl_subsurface_place_above(view->pieces[p].wl_subsurface, above);
++                above = view->pieces[p].wl_surface;
 +            }
 +        }
 +        if (n) parent_changed = TRUE;
@@ -1201,7 +1352,7 @@ index 0000000..19401b9
 +    pthread_mutex_unlock(&consumer_mutex);
 +}
 diff --git a/dlls/winewayland.drv/window_surface.c b/dlls/winewayland.drv/window_surface.c
-index 36a825a..c6108f9 100644
+index 36a825a..cf51f81 100644
 --- a/dlls/winewayland.drv/window_surface.c
 +++ b/dlls/winewayland.drv/window_surface.c
 @@ -46,8 +46,27 @@ struct wayland_window_surface
@@ -1396,6 +1547,26 @@ index 36a825a..c6108f9 100644
      }
  
      return window_surface;
+@@ -519,6 +619,19 @@ BOOL WAYLAND_CreateWindowSurface(HWND hwnd, BOOL layered, const RECT *surface_re
+ 
+     TRACE("hwnd %p, layered %u, surface_rect %s, surface %p\n", hwnd, layered, wine_dbgstr_rect(surface_rect), surface);
+ 
++    /* a popup of another process' window: drawn into a frame its owner's toplevel shows */
++    if (wayland_is_hosted_popup(hwnd, NULL))
++    {
++        struct window_surface *popup_surface = wayland_create_hosted_popup_surface(hwnd, surface_rect);
++
++        if (popup_surface)
++        {
++            if ((previous = *surface)) window_surface_release(previous);
++            *surface = popup_surface;
++            return TRUE;
++        }
++    }
++
+     if ((previous = *surface) && previous->funcs == &wayland_window_surface_funcs) return TRUE;
+     if (!(data = wayland_win_data_get(hwnd))) return TRUE; /* use default surface */
+     if (previous) window_surface_release(previous);
 diff --git a/include/Makefile.in b/include/Makefile.in
 index edda06b..1e21cbc 100644
 --- a/include/Makefile.in
@@ -1571,10 +1742,10 @@ index 0000000..cf7f6ef
 +
 +#endif /* __WINE_HWND_DMABUF_H */
 diff --git a/include/wine/server_protocol.h b/include/wine/server_protocol.h
-index dae25d0..19065e5 100644
+index dae25d0..72698e9 100644
 --- a/include/wine/server_protocol.h
 +++ b/include/wine/server_protocol.h
-@@ -271,6 +271,79 @@ struct rectangle
+@@ -271,6 +271,81 @@ struct rectangle
      int  bottom;
  };
  
@@ -1606,6 +1777,8 @@ index dae25d0..19065e5 100644
 +
 +
 +#define HWND_DMABUF_FRAME_OPENED          0x00000001
++#define HWND_DMABUF_FRAME_POPUP           0x00000002 /* a popup owned by the host, a toplevel of another process: window and visible are
++                                                      * relative to the host's client area too, the frame is not limited to it */
 +
 +typedef struct
 +{
@@ -1654,7 +1827,7 @@ index dae25d0..19065e5 100644
  
  struct async_data
  {
-@@ -6331,6 +6404,84 @@ struct dcomp_get_shared_visual_info_reply
+@@ -6331,6 +6406,84 @@ struct dcomp_get_shared_visual_info_reply
  };
  
  
@@ -1739,7 +1912,7 @@ index dae25d0..19065e5 100644
  enum request
  {
      REQ_new_process,
-@@ -6647,6 +6798,11 @@ enum request
+@@ -6647,6 +6800,11 @@ enum request
      REQ_dcomp_create_shared_visual,
      REQ_dcomp_set_shared_visual_info,
      REQ_dcomp_get_shared_visual_info,
@@ -1751,7 +1924,7 @@ index dae25d0..19065e5 100644
      REQ_NB_REQUESTS
  };
  
-@@ -6968,6 +7124,11 @@ union generic_request
+@@ -6968,6 +7126,11 @@ union generic_request
      struct dcomp_create_shared_visual_request dcomp_create_shared_visual_request;
      struct dcomp_set_shared_visual_info_request dcomp_set_shared_visual_info_request;
      struct dcomp_get_shared_visual_info_request dcomp_get_shared_visual_info_request;
@@ -1763,7 +1936,7 @@ index dae25d0..19065e5 100644
  };
  union generic_reply
  {
-@@ -7287,8 +7448,13 @@ union generic_reply
+@@ -7287,8 +7450,13 @@ union generic_reply
      struct dcomp_create_shared_visual_reply dcomp_create_shared_visual_reply;
      struct dcomp_set_shared_visual_info_reply dcomp_set_shared_visual_info_reply;
      struct dcomp_get_shared_visual_info_reply dcomp_get_shared_visual_info_reply;
@@ -1779,10 +1952,10 @@ index dae25d0..19065e5 100644
  
  #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
 diff --git a/server/protocol.def b/server/protocol.def
-index 0c240c8..bc9bdb7 100644
+index 0c240c8..40d583a 100644
 --- a/server/protocol.def
 +++ b/server/protocol.def
-@@ -287,6 +287,79 @@ struct rectangle
+@@ -287,6 +287,81 @@ struct rectangle
      int  bottom;
  };
  
@@ -1814,6 +1987,8 @@ index 0c240c8..bc9bdb7 100644
 +
 +/* hwnd_dmabuf_frame_info_t.opened */
 +#define HWND_DMABUF_FRAME_OPENED          0x00000001
++#define HWND_DMABUF_FRAME_POPUP           0x00000002 /* a popup owned by the host, a toplevel of another process: window and visible are
++                                                      * relative to the host's client area too, the frame is not limited to it */
 +
 +typedef struct
 +{
@@ -1862,7 +2037,7 @@ index 0c240c8..bc9bdb7 100644
  /* structure for parameters of async I/O calls */
  struct async_data
  {
-@@ -4391,3 +4464,51 @@ enum inproc_sync_type
+@@ -4391,3 +4466,51 @@ enum inproc_sync_type
  @REPLY
      client_ptr_t  target_root;                /* root IDCompositionVisual pointer for the target created from this shared visual */
  @END
@@ -2078,7 +2253,7 @@ index a2b2b91..c8b3bea 100644
  
  static const struct
 diff --git a/server/window.c b/server/window.c
-index 3cd82b0..2c7268c 100644
+index 3cd82b0..b61a9fd 100644
 --- a/server/window.c
 +++ b/server/window.c
 @@ -22,6 +22,8 @@
@@ -2141,7 +2316,7 @@ index 3cd82b0..2c7268c 100644
      destroy_properties( win );
      if (is_desktop_window(win))
      {
-@@ -3327,3 +3339,236 @@ DECL_HANDLER(set_window_layered_info)
+@@ -3327,3 +3339,288 @@ DECL_HANDLER(set_window_layered_info)
      }
      else set_win32_error( ERROR_INVALID_WINDOW_HANDLE );
  }
@@ -2285,12 +2460,64 @@ index 3cd82b0..2c7268c 100644
 +    return count;
 +}
 +
-+/* only the process of a window's toplevel may read its frames */
-+static struct window *get_frame_host( struct window *win )
++/* the toplevel of a window: where its frames are shown */
++static struct window *get_frame_toplevel( struct window *win )
 +{
 +    while (win->parent && !is_desktop_window( win->parent )) win = win->parent;
-+    if (!win->thread || win->thread->process != current->process) return NULL;
 +    return win;
++}
++
++/* the first window in the owner chain of a toplevel window that belongs to another process (a
++ * popup such as a tooltip of a web view owned by a window of the process of the web view's host),
++ * NULL for any other window. That window shows its frames above it, as it does for the windows
++ * below it. Not the end of the chain: the host's own owner may be another window of its process. */
++static struct window *get_popup_host( struct window *win )
++{
++    struct window *owner = win, *next;
++    unsigned int depth = 0;
++
++    if (win->parent && !is_desktop_window( win->parent )) return NULL;
++    while (owner->owner && depth++ < 16 && (next = get_user_object( owner->owner, NTUSER_OBJ_WINDOW )))
++    {
++        owner = next;
++        if (owner->thread && win->thread && owner->thread->process != win->thread->process)
++            return get_frame_toplevel( owner );
++    }
++    return NULL;
++}
++
++/* only the process of a window's toplevel (of the owner of a popup) may read its frames */
++static struct window *get_frame_host( struct window *win )
++{
++    struct window *top = get_frame_toplevel( win ), *host = get_popup_host( top );
++
++    if (!host) host = top;
++    if (!host->thread || host->thread->process != current->process) return NULL;
++    return host;
++}
++
++/* the popups owned by host drawn by another process, above everything of host, top to bottom */
++static unsigned int collect_popup_frames( struct window *host, hwnd_dmabuf_frame_info_t *frames,
++                                          unsigned int max, unsigned int count )
++{
++    struct window *win;
++
++    if (!host->parent) return count;
++    LIST_FOR_EACH_ENTRY( win, &host->parent->children, struct window, entry )
++    {
++        unsigned int first = count, i;
++
++        if (win == host || !(win->style & WS_VISIBLE) || get_popup_host( win ) != host) continue;
++        /* the windows below the popup drawn by other processes (a web view's own GPU window) are above it */
++        count = collect_frames( host, win, frames, max, count );
++        if (win->frame_producers)
++        {
++            if (count < max) get_frame_info( host, win, &frames[count] );
++            count++;
++        }
++        for (i = first; i < count && i < max; i++) frames[i].opened |= HWND_DMABUF_FRAME_POPUP;
++    }
++    return count;
 +}
 +
 +DECL_HANDLER(hwnd_list_dmabuf_frames)
@@ -2301,13 +2528,13 @@ index 3cd82b0..2c7268c 100644
 +
 +    reply->status = HWND_DMABUF_INVALID_ARGS;
 +    reply->count = 0;
-+    if (!host || get_frame_host( host ) != host) return;
++    if (!host || get_frame_toplevel( host ) != host || !host->thread || host->thread->process != current->process) return;
 +    reply->status = HWND_DMABUF_OK;
 +    if (!is_visible( host )) return;
 +
 +    /* fill our own array: a second set_reply_data_size() would allocate a new, unfilled one */
 +    if (max && !(frames = mem_alloc( max * sizeof(*frames) ))) return;
-+    reply->count = collect_frames( host, host, frames, max, 0 );
++    reply->count = collect_frames( host, host, frames, max, collect_popup_frames( host, frames, max, 0 ) );
 +    if (frames && reply->count) set_reply_data_ptr( frames, min( max, reply->count ) * sizeof(*frames) );
 +    else free( frames );
 +}

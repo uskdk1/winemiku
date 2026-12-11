@@ -168,6 +168,7 @@ pub struct Producer {
     frame_seq: u32,
     next_token: u64,
     lost: bool,
+    argb: bool,
     slots: [Slot; RING_SIZE],
 }
 
@@ -188,6 +189,7 @@ impl Producer {
             frame_seq: 0,
             next_token: 0,
             lost: false,
+            argb: false,
             slots: [Slot::default(); RING_SIZE],
         })
     }
@@ -199,6 +201,12 @@ impl Producer {
             right: self.width as i32,
             bottom: self.height as i32,
         }
+    }
+
+    /// 이 표면은 알파가 있는 그림이다(이후 프레임은 ARGB 로 보낸다). 첫 프레임을 보내기 전에만 부른다:
+    /// 슬롯의 wl_buffer 형식은 수신자가 처음 가져올 때 정해진다.
+    pub fn set_argb(&mut self) {
+        self.argb = true;
     }
 
     pub fn is_lost(&self) -> bool {
@@ -289,7 +297,7 @@ impl Producer {
             flags: FLAG_SHM | FLAG_STABLE_SLOT,
             width: self.width,
             height: self.height,
-            fourcc: SHM_XRGB8888,
+            fourcc: if self.argb { SHM_ARGB8888 } else { SHM_XRGB8888 },
             stride: self.stride,
             frame_seq: self.frame_seq,
             ring_generation: self.generation,
@@ -386,6 +394,13 @@ pub unsafe extern "C" fn winewayland_frames_producer_is_lost(p: *const ProducerH
     ffi_guard("winewayland_frames_producer_is_lost", 1, || {
         with_producer(p, |p| i32::from(p.is_lost()))
     })
+}
+
+/// # Safety
+/// `p` 는 살아 있는 생산자.
+#[no_mangle]
+pub unsafe extern "C" fn winewayland_frames_producer_set_argb(p: *const ProducerHandle) {
+    ffi_guard("winewayland_frames_producer_set_argb", (), || with_producer(p, |p| p.set_argb()))
 }
 
 /// # Safety
@@ -714,12 +729,20 @@ fn source_span(a: i64, b: i64, frame: i64, buffer: i64) -> (i32, i32) {
     (clamp_i32(start), clamp_i32(end - start))
 }
 
+/// `FrameInfo::opened` 의 비트: 호스트가 소유한 다른 프로세스의 팝업 (최상위 창)
+pub const FRAME_POPUP: u32 = 2;
+
 /// 자식 창을 부모 표면 어디에 어떻게 얹을지. 최상위 client 영역과 보이는 영역으로 자르고,
 /// 버퍼 크기가 창과 다르면(크기 조절 중) 창 크기에 맞춰 늘인다. 서버나 다른 프로세스가 준 값이라
 /// 어떤 입력에도 넘치지 않게 i64 로 계산한다.
+///
+/// 호스트가 소유한 팝업(`FRAME_POPUP`)은 호스트 창 밖으로 나갈 수 있어 호스트 client 영역으로 자르지
+/// 않고, 창 영역(`window`)을 기준으로 버퍼의 왼쪽 위를 1:1 로 잘라 쓴다 (win32u 의 표면은 창보다
+/// 128 단위로 커서 늘이면 안 된다). 버퍼가 창보다 작으면 있는 만큼만 보인다.
 pub fn compute_geometry(info: &FrameInfo, host: &HostGeometry, buffer_width: u32, buffer_height: u32) -> Geometry {
     let hidden = Geometry::default();
-    let frame = info.client;
+    let popup = info.opened & FRAME_POPUP != 0;
+    let frame = if popup { info.window } else { info.client };
     let (fw, fh) = (
         frame.right as i64 - frame.left as i64,
         frame.bottom as i64 - frame.top as i64,
@@ -729,32 +752,53 @@ pub fn compute_geometry(info: &FrameInfo, host: &HostGeometry, buffer_width: u32
         || !(1..=MAX_EXTENT).contains(&buffer_width)
         || !(1..=MAX_EXTENT).contains(&buffer_height)
         || info.visible_rects == 0
-        || host.client_width <= 0
-        || host.client_height <= 0
+        || (!popup && (host.client_width <= 0 || host.client_height <= 0))
+        || (popup && (fw > MAX_EXTENT as i64 || fh > MAX_EXTENT as i64))
     {
         return hidden;
     }
-    let host_client = RawRect {
-        left: 0,
-        top: 0,
-        right: host.client_width,
-        bottom: host.client_height,
+    let clipped = if popup {
+        intersect(frame, info.visible)
+    } else {
+        let host_client = RawRect {
+            left: 0,
+            top: 0,
+            right: host.client_width,
+            bottom: host.client_height,
+        };
+        intersect(intersect(frame, host_client), info.visible)
     };
-    let clipped = intersect(intersect(frame, host_client), info.visible);
     if rect_is_empty(clipped) {
         return hidden;
     }
     // 잘린 구간을 창 원점 기준으로 (모두 0..fw / 0..fh 안)
-    let (x0, x1) = (clipped.left as i64 - frame.left as i64, clipped.right as i64 - frame.left as i64);
-    let (y0, y1) = (clipped.top as i64 - frame.top as i64, clipped.bottom as i64 - frame.top as i64);
-    let (src_x, src_width) = source_span(x0, x1, fw, buffer_width as i64);
-    let (src_y, src_height) = source_span(y0, y1, fh, buffer_height as i64);
-    let full = clipped == frame;
+    let (mut x0, mut x1) = (clipped.left as i64 - frame.left as i64, clipped.right as i64 - frame.left as i64);
+    let (mut y0, mut y1) = (clipped.top as i64 - frame.top as i64, clipped.bottom as i64 - frame.top as i64);
+    let (src_x, src_width, src_y, src_height);
+    let mut full = false;
+    if popup {
+        // 1:1, 버퍼 밖은 없다
+        x1 = x1.min(buffer_width as i64);
+        y1 = y1.min(buffer_height as i64);
+        x0 = x0.min(x1);
+        y0 = y0.min(y1);
+        if x0 >= x1 || y0 >= y1 {
+            return hidden;
+        }
+        src_x = clamp_i32(x0 * FIXED_ONE);
+        src_y = clamp_i32(y0 * FIXED_ONE);
+        src_width = clamp_i32((x1 - x0) * FIXED_ONE);
+        src_height = clamp_i32((y1 - y0) * FIXED_ONE);
+    } else {
+        (src_x, src_width) = source_span(x0, x1, fw, buffer_width as i64);
+        (src_y, src_height) = source_span(y0, y1, fh, buffer_height as i64);
+        full = clipped == frame;
+    }
     let dst = RawRect {
-        left: clamp_i32(clipped.left as i64 + host.client_x as i64),
-        top: clamp_i32(clipped.top as i64 + host.client_y as i64),
-        right: clamp_i32(clipped.right as i64 + host.client_x as i64),
-        bottom: clamp_i32(clipped.bottom as i64 + host.client_y as i64),
+        left: clamp_i32(frame.left as i64 + x0 + host.client_x as i64),
+        top: clamp_i32(frame.top as i64 + y0 + host.client_y as i64),
+        right: clamp_i32(frame.left as i64 + x1 + host.client_x as i64),
+        bottom: clamp_i32(frame.top as i64 + y1 + host.client_y as i64),
     };
     if rect_is_empty(dst) {
         return hidden;
@@ -769,6 +813,9 @@ pub fn compute_geometry(info: &FrameInfo, host: &HostGeometry, buffer_width: u32
         src_height: if full { clamp_i32(buffer_height as i64 * FIXED_ONE) } else { src_height },
     }
 }
+
+/// 최상위 창 id 와 합쳐 위에 얹는 팝업들의 쌓기 순서를 따로 기억하는 키
+const POPUP_ORDER_KEY: usize = 1 << 48;
 
 /// 한 창을 나눠 얹을 수 있는 조각의 최대 개수 (C 의 MAX_PIECES)
 pub const MAX_PIECES: usize = 16;
@@ -1271,6 +1318,16 @@ impl Consumer {
     /// 이 최상위 창의 view 이면서 지금 `parent_id` 표면에 붙어 있는 것만 넣는다: 그래야 기준이
     /// 늘 진짜 형제거나 부모다.
     pub fn restack(&mut self, toplevel: usize, parent_id: u32, order: &[usize], force: bool) -> Vec<Restack> {
+        self.restack_keyed(toplevel, toplevel, parent_id, order, force)
+    }
+
+    /// 부모 **위**에 얹는 팝업 view 들의 쌓기: `order` 는 아래에서 위로, 계획의 각 요청은 `place_above`
+    /// (`sibling` 위에, 0 이면 부모 위에)다. 순서는 부모 아래 view 들의 것과 따로 기억한다.
+    pub fn restack_popups(&mut self, toplevel: usize, parent_id: u32, order: &[usize], force: bool) -> Vec<Restack> {
+        self.restack_keyed(toplevel, toplevel | POPUP_ORDER_KEY, parent_id, order, force)
+    }
+
+    fn restack_keyed(&mut self, toplevel: usize, key: usize, parent_id: u32, order: &[usize], force: bool) -> Vec<Restack> {
         let attached: Vec<usize> = order
             .iter()
             .copied()
@@ -1283,14 +1340,14 @@ impl Consumer {
             })
             .collect();
         let (unique, plan) = restack_plan(&attached);
-        let changed = match self.orders.iter_mut().find(|(t, _)| *t == toplevel) {
+        let changed = match self.orders.iter_mut().find(|(t, _)| *t == key) {
             Some((_, old)) if *old == unique => false,
             Some((_, old)) => {
                 *old = unique;
                 true
             }
             None => {
-                self.orders.push((toplevel, unique));
+                self.orders.push((key, unique));
                 true
             }
         };
@@ -1311,7 +1368,7 @@ impl Consumer {
             removed.push(self.remove_at(i));
         }
         if !self.has_views(toplevel) {
-            self.orders.retain(|(t, _)| *t != toplevel);
+            self.orders.retain(|(t, _)| *t != toplevel && *t != (toplevel | POPUP_ORDER_KEY));
         }
         removed
     }
@@ -1518,6 +1575,34 @@ pub unsafe extern "C" fn winewayland_frames_pieces(
         pieces.truncate(max.min(MAX_PIECES));
         *changed = i32::from(c.set_pieces(hwnd, whole, &pieces));
         copy_out(pieces, out)
+    })
+}
+
+/// 부모 위에 얹는 팝업 view 들의 쌓기: `order` 는 아래에서 위, 결과의 각 요청은 `place_above`.
+///
+/// # Safety
+/// `order` 는 `count` 개, `out` 은 `max` 개 자리를 가져야 한다.
+#[no_mangle]
+pub unsafe extern "C" fn winewayland_frames_restack_popups(
+    toplevel: usize,
+    parent_id: u32,
+    order: *const usize,
+    count: usize,
+    force: i32,
+    out: *mut Restack,
+    max: usize,
+) -> usize {
+    ffi_guard("winewayland_frames_restack_popups", 0, || {
+        let slice = if count == 0 || order.is_null() {
+            &[][..]
+        } else {
+            std::slice::from_raw_parts(order, count)
+        };
+        let mut plan = consumer().restack_popups(toplevel, parent_id, slice, force != 0);
+        if plan.len() > max {
+            plan.clear();
+        }
+        copy_out(plan, out)
     })
 }
 
