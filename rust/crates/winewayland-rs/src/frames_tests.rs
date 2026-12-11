@@ -695,3 +695,169 @@ fn consumer_detach_presents_again_when_shown() {
     assert!(c.take_releases(8).is_empty(), "다시 보일 때 쓸 버퍼라 아직 돌려주지 않는다");
     assert_eq!(c.present(HWND), 0xb0);
 }
+
+fn rounded_info() -> FrameInfo {
+    // 로그인 창처럼 둥근 모서리 모양으로 보이는 창 (client 455x669)
+    FrameInfo {
+        client: rect(0, 47, 455, 716),
+        visible: rect(0, 47, 455, 716),
+        visible_rects: 7,
+        ..Default::default()
+    }
+}
+
+fn rounded_rects() -> Vec<RawRect> {
+    // 위아래 모서리가 단계적으로 잘린 사각형들 (서버는 영역을 위에서 아래로 가로띠로 준다)
+    vec![
+        rect(5, 47, 450, 48),
+        rect(2, 48, 453, 51),
+        rect(0, 51, 455, 710),
+        rect(2, 710, 453, 713),
+        rect(5, 713, 450, 716),
+    ]
+}
+
+#[test]
+fn pieces_follow_a_shaped_visible_region() {
+    let host = HostGeometry {
+        client_x: 0,
+        client_y: 0,
+        client_width: 455,
+        client_height: 716,
+    };
+    let info = rounded_info();
+    let rects = rounded_rects();
+    let pieces = view_pieces(&info, &rects, &host, 455, 669);
+    assert_eq!(pieces.len(), rects.len(), "사각형마다 조각 하나");
+    // 조각의 도착지는 사각형 그대로이고, 합치면 경계 상자 안에서 사각형들과 같은 면적이다
+    for (g, r) in pieces.iter().zip(&rects) {
+        assert_eq!(g.visible, 1);
+        assert_eq!(g.dst, *r);
+        // 출처는 늘 버퍼 안, 도착지는 양수 크기 (compositor 프로토콜 요구)
+        assert!(g.src_x >= 0 && g.src_y >= 0 && g.src_width > 0 && g.src_height > 0);
+        assert!(g.src_x as i64 + g.src_width as i64 <= 455 * FIXED_ONE);
+        assert!(g.src_y as i64 + g.src_height as i64 <= 669 * FIXED_ONE);
+        assert!(g.dst.right > g.dst.left && g.dst.bottom > g.dst.top);
+    }
+    let covered: i64 = pieces.iter().map(|g| rect_area(g.dst)).sum();
+    let expect: i64 = rects.iter().map(|&r| rect_area(r)).sum();
+    assert_eq!(covered, expect);
+    // 모서리 바깥은 어느 조각도 덮지 않는다
+    for corner in [(0, 47), (454, 47), (0, 715), (454, 715)] {
+        assert!(
+            !pieces
+                .iter()
+                .any(|g| corner.0 >= g.dst.left && corner.0 < g.dst.right && corner.1 >= g.dst.top && corner.1 < g.dst.bottom),
+            "모서리 {corner:?} 는 비어 있어야 한다"
+        );
+    }
+}
+
+#[test]
+fn pieces_collapse_to_one_when_the_rects_fill_the_bounds() {
+    let host = HostGeometry {
+        client_x: 4,
+        client_y: 30,
+        client_width: 455,
+        client_height: 716,
+    };
+    let info = rounded_info();
+    // 빈틈없이 채우는 두 띠 → 하나
+    let rects = [rect(0, 47, 455, 300), rect(0, 300, 455, 716)];
+    let one = view_pieces(&info, &rects, &host, 455, 669);
+    assert_eq!(one.len(), 1);
+    assert_eq!(one[0], compute_geometry(&info, &host, 455, 669));
+    // 사각형 하나나 없음도 하나
+    assert_eq!(view_pieces(&info, &rects[..1], &host, 455, 669).len(), 1);
+    assert_eq!(view_pieces(&info, &[], &host, 455, 669).len(), 1);
+}
+
+#[test]
+fn pieces_merge_neighbours_when_there_are_too_many() {
+    let host = HostGeometry {
+        client_x: 0,
+        client_y: 0,
+        client_width: 455,
+        client_height: 716,
+    };
+    let info = rounded_info();
+    // 둥근 모서리가 많은 가로띠로 오는 경우 (큰 반경): 조각 상한 이내로 합친다
+    let many: Vec<RawRect> = (0..40)
+        .map(|i| {
+            let inset = if i < 20 { 20 - i } else { i - 19 };
+            rect(inset, 47 + i * 16, 455 - inset, 47 + (i + 1) * 16)
+        })
+        .collect();
+    let pieces = view_pieces(&info, &many, &host, 455, 669);
+    assert!(pieces.len() > 1 && pieces.len() <= MAX_PIECES, "{}", pieces.len());
+    // 합친 조각들은 원래 사각형들을 모두 덮고 (빠진 데가 없고) 서로 겹치지 않는다
+    for r in &many {
+        let covered: i64 = pieces
+            .iter()
+            .map(|g| rect_area(intersect(g.dst, *r)))
+            .sum();
+        assert_eq!(covered, rect_area(*r), "{r:?}");
+    }
+    for g in &pieces {
+        assert!(g.src_x >= 0 && g.src_y >= 0 && g.src_width > 0 && g.src_height > 0);
+        assert!(g.src_x as i64 + g.src_width as i64 <= 455 * FIXED_ONE);
+        assert!(g.src_y as i64 + g.src_height as i64 <= 669 * FIXED_ONE);
+    }
+    // 합치기는 이웃끼리만 하므로, 가운데가 가장 넓은 모양에서 위아래 끝 모서리 바깥을 덜 덮는다
+    let outside_top_left = pieces.iter().any(|g| g.dst.left == 0 && g.dst.top == 47);
+    assert!(!outside_top_left, "맨 위 띠는 모서리까지 가지 않아야 한다");
+    // 너무 많으면 경계 상자 하나
+    let huge: Vec<RawRect> = (0..(MAX_MERGE_RECTS as i32 + 1)).map(|i| rect(i % 400, 47, i % 400 + 5, 100)).collect();
+    let one = view_pieces(&info, &huge, &host, 455, 669);
+    assert_eq!(one.len(), 1);
+    assert_eq!(one[0], compute_geometry(&info, &host, 455, 669));
+}
+
+#[test]
+fn pieces_are_empty_when_hidden_and_never_exceed_the_buffer() {
+    let host = HostGeometry {
+        client_x: 0,
+        client_y: 0,
+        client_width: 455,
+        client_height: 716,
+    };
+    let mut info = rounded_info();
+    // 버퍼가 없거나 영역이 없으면 보이지 않는다
+    assert!(view_pieces(&info, &rounded_rects(), &host, 0, 0).is_empty());
+    info.visible_rects = 0;
+    assert!(view_pieces(&info, &rounded_rects(), &host, 455, 669).is_empty());
+    // 크기 조절 중 버퍼가 창과 달라도(작아도 커도) 출처가 버퍼 밖으로 나가지 않는다
+    info = rounded_info();
+    for (bw, bh) in [(1, 1), (100, 50), (455, 669), (1000, 2000), (456, 670)] {
+        for g in view_pieces(&info, &rounded_rects(), &host, bw, bh) {
+            assert!(g.src_x >= 0 && g.src_y >= 0 && g.src_width > 0 && g.src_height > 0, "{bw}x{bh}");
+            assert!(g.src_x as i64 + g.src_width as i64 <= bw as i64 * FIXED_ONE, "{bw}x{bh}");
+            assert!(g.src_y as i64 + g.src_height as i64 <= bh as i64 * FIXED_ONE, "{bw}x{bh}");
+        }
+    }
+    // 잘못된 사각형(빈 것, 거꾸로, 밖)이 섞여도 패닉 없이 보이는 것만 남긴다
+    let bad = [rect(0, 0, 0, 0), rect(100, 100, 50, 50), rect(900, 900, 1000, 1000), rect(0, 47, 455, 716)];
+    let pieces = view_pieces(&info, &bad, &host, 455, 669);
+    assert!(!pieces.is_empty());
+    assert!(pieces.iter().all(|g| g.visible == 1));
+}
+
+#[test]
+fn set_pieces_reports_changes_only() {
+    let mut c = consumer_with_view();
+    let host = HostGeometry {
+        client_x: 0,
+        client_y: 0,
+        client_width: 455,
+        client_height: 716,
+    };
+    let info = rounded_info();
+    let whole = compute_geometry(&info, &host, 455, 669);
+    let pieces = view_pieces(&info, &rounded_rects(), &host, 455, 669);
+    assert!(c.set_pieces(HWND, whole, &pieces));
+    assert!(!c.set_pieces(HWND, whole, &pieces), "그대로면 바뀐 게 아니다");
+    assert!(c.set_pieces(HWND, whole, &pieces[..2]), "조각 수가 바뀌면 바뀐 것");
+    c.set_parent(HWND, 9);
+    assert!(c.set_pieces(HWND, whole, &pieces[..2]), "부모가 바뀌면 처음부터");
+    assert!(!c.set_pieces(0xdead, whole, &pieces), "모르는 창은 바뀐 게 없다");
+}

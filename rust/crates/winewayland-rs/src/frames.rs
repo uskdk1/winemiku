@@ -626,6 +626,8 @@ struct View {
     /// 지금 붙어 있는 버퍼
     current: Option<usize>,
     geometry: Option<Geometry>,
+    /// 하위 표면 조각들의 배치 (비면 안 보임)
+    pieces: Vec<Geometry>,
     /// 부모 표면 좌표의 구멍 (보이는 영역)
     holes: Vec<RawRect>,
 }
@@ -766,6 +768,81 @@ pub fn compute_geometry(info: &FrameInfo, host: &HostGeometry, buffer_width: u32
         src_width: if full { clamp_i32(buffer_width as i64 * FIXED_ONE) } else { src_width },
         src_height: if full { clamp_i32(buffer_height as i64 * FIXED_ONE) } else { src_height },
     }
+}
+
+/// 한 창을 나눠 얹을 수 있는 조각의 최대 개수 (C 의 MAX_PIECES)
+pub const MAX_PIECES: usize = 16;
+/// 이보다 사각형이 많은 영역은 합치지 않고 경계 상자 하나로 (합치는 비용이 사각형 수의 제곱)
+pub const MAX_MERGE_RECTS: usize = 256;
+
+fn rect_area(r: RawRect) -> i64 {
+    (r.right as i64 - r.left as i64).max(0) * (r.bottom as i64 - r.top as i64).max(0)
+}
+
+/// 사각형이 `max` 개를 넘으면 이웃한 것끼리 합친다: 합친 경계 상자가 가장 덜 늘어나는 쌍부터.
+/// 합친 결과는 원래 사각형들을 모두 덮는다 (모양에서 조금 더 보일 수는 있다).
+fn merge_rects(rects: &[RawRect], max: usize) -> Vec<RawRect> {
+    let mut rects = rects.to_vec();
+    while rects.len() > max.max(1) {
+        let mut best = 0;
+        let mut best_cost = i64::MAX;
+        for i in 0..rects.len() - 1 {
+            let cost = rect_area(union(rects[i], rects[i + 1])) - rect_area(rects[i]) - rect_area(rects[i + 1]);
+            if cost < best_cost {
+                best_cost = cost;
+                best = i;
+            }
+        }
+        rects[best] = union(rects[best], rects[best + 1]);
+        rects.remove(best + 1);
+    }
+    rects
+}
+
+/// 창이 보이는 영역(최상위 client 기준 사각형들)이 직사각형이 아닐 때 (창 영역 `SetWindowRgn` 으로
+/// 둥근 모서리 등) 하위 표면 하나는 그 경계 상자 전체를 덮어서 잘린 자리로 비친다. 사각형마다
+/// 조각 하나씩 (같은 버퍼를 `viewport` 로 잘라) 얹으면 정확히 그 모양만 보인다.
+///
+/// 사각형들이 경계 상자를 빈틈없이 채우거나 사각형이 없으면 조각은 하나(경계 상자)다. `MAX_PIECES`
+/// 보다 많으면 이웃한 것끼리 합쳐 그 수로 줄이고(`merge_rects`), 너무 많으면(`MAX_MERGE_RECTS`) 경계
+/// 상자 하나다. 보이지 않으면 비어 있다. 조각은 모두 `compute_geometry` 의 불변식(출처는 늘 버퍼 안,
+/// 도착지는 양수 크기)을 만족한다.
+pub fn view_pieces(
+    info: &FrameInfo,
+    rects: &[RawRect],
+    host: &HostGeometry,
+    buffer_width: u32,
+    buffer_height: u32,
+) -> Vec<Geometry> {
+    let whole = compute_geometry(info, host, buffer_width, buffer_height);
+    if whole.visible == 0 {
+        return Vec::new();
+    }
+    if rects.len() < 2 || rects.len() > MAX_MERGE_RECTS {
+        return vec![whole];
+    }
+    let merged;
+    let rects = if rects.len() > MAX_PIECES {
+        merged = merge_rects(rects, MAX_PIECES);
+        &merged[..]
+    } else {
+        rects
+    };
+    let pieces: Vec<Geometry> = rects
+        .iter()
+        .map(|&r| {
+            let mut one = *info;
+            one.visible = r;
+            one.visible_rects = 1;
+            compute_geometry(&one, host, buffer_width, buffer_height)
+        })
+        .filter(|g| g.visible != 0)
+        .collect();
+    let covered: i64 = pieces.iter().map(|g| rect_area(g.dst)).sum();
+    if pieces.len() < 2 || covered >= rect_area(whole.dst) {
+        return vec![whole];
+    }
+    pieces
 }
 
 /// 쌓기 순서를 바꾸는 요청 하나: `view` 를 `sibling` 바로 **아래**에 (`sibling` 이 0 이면 부모 바로 아래).
@@ -951,6 +1028,7 @@ impl Consumer {
             pending: None,
             current: None,
             geometry: None,
+            pieces: Vec::new(),
             holes: Vec::new(),
         });
     }
@@ -978,6 +1056,7 @@ impl Consumer {
         if let Some(v) = self.view_mut(hwnd) {
             v.parent_id = parent_id;
             v.geometry = None;
+            v.pieces.clear();
             if v.pending.is_none() {
                 v.pending = v.current;
             }
@@ -1173,6 +1252,17 @@ impl Consumer {
             return false;
         }
         view.geometry = Some(geometry);
+        true
+    }
+
+    /// 새 배치(전체 경계 상자 `whole` 와 조각들)를 기록하고 바뀌었는지 돌려준다.
+    pub fn set_pieces(&mut self, hwnd: usize, whole: Geometry, pieces: &[Geometry]) -> bool {
+        let Some(view) = self.view_mut(hwnd) else { return false };
+        if view.geometry == Some(whole) && view.pieces == pieces {
+            return false;
+        }
+        view.geometry = Some(whole);
+        view.pieces = pieces.to_vec();
         true
     }
 
@@ -1397,21 +1487,37 @@ pub extern "C" fn winewayland_frames_present(hwnd: usize) -> usize {
     ffi_guard("winewayland_frames_present", 0, || consumer().present(hwnd))
 }
 
+/// 창을 얹을 조각들을 `out` 에 (최대 `max` 개, `MAX_PIECES` 이상을 주면 다 들어간다) 쓰고 개수를 돌려준다.
+/// 0 이면 보이지 않는다. `rects` 는 서버가 준 보이는 영역 사각형(최상위 client 기준, `count` 개),
+/// `*changed` 는 지난번과 다르면 1.
+///
 /// # Safety
-/// `info`, `host` 는 읽을 수 있어야 한다.
+/// `info`·`host` 는 읽을 수 있고, `rects` 는 `count` 개의 RawRect, `out` 은 `max` 개의 Geometry,
+/// `changed` 는 쓸 수 있어야 한다.
 #[no_mangle]
-pub unsafe extern "C" fn winewayland_frames_geometry(
+pub unsafe extern "C" fn winewayland_frames_pieces(
     hwnd: usize,
     info: *const FrameInfo,
+    rects: *const RawRect,
+    count: usize,
     host: *const HostGeometry,
+    out: *mut Geometry,
+    max: usize,
     changed: *mut i32,
-) -> Geometry {
-    ffi_guard("winewayland_frames_geometry", Geometry::default(), || {
+) -> usize {
+    ffi_guard("winewayland_frames_pieces", 0, || {
+        let slice = if count == 0 || rects.is_null() {
+            &[][..]
+        } else {
+            std::slice::from_raw_parts(rects, count)
+        };
         let mut c = consumer();
         let (w, h) = c.current_size(hwnd);
-        let g = compute_geometry(&*info, &*host, w, h);
-        *changed = i32::from(c.set_geometry(hwnd, g));
-        g
+        let whole = compute_geometry(&*info, &*host, w, h);
+        let mut pieces = view_pieces(&*info, slice, &*host, w, h);
+        pieces.truncate(max.min(MAX_PIECES));
+        *changed = i32::from(c.set_pieces(hwnd, whole, &pieces));
+        copy_out(pieces, out)
     })
 }
 

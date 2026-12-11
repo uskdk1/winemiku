@@ -68,6 +68,7 @@
      - 수신자: 설명자 검증(크기·stride·fd 크기·형식·안정 슬롯), (생산자, 세대, 슬롯) 별 버퍼 캐시, 생산자 교체 시 옛 버퍼 정리, DROPPED/ORPHANED/FAILED/PRESENTED release, 컴포지터 release → 생산자 release, 가렸다 다시 보일 때 재부착, 목록에 없는 view 정리.
      - 배치(`compute_geometry`): 최상위 client 영역과 서버가 준 보이는 영역으로 자르고, 크기 조절 중 버퍼 크기가 다르면 창 크기로 늘림. i64 로 계산하고 viewport 출처는 `wl_fixed_t` 정수로 늘 버퍼 안.
      - 쌓기(`restack_plan`, `Consumer::restack`): view 는 부모 표면 아래에 두고(`place_below`), 같은 부모에 붙은 이 최상위 창의 view 만, 중복 없이, 기준은 부모 또는 앞서 놓은 다른 view. 자기 자신 기준 `place_above` 로 smithay 0.7 이 패닉해 niri 가 죽은 사고(2026-12-08)의 회귀 테스트 포함.
+     - 조각(`view_pieces`): 서버가 준 보이는 영역 사각형마다 `compute_geometry` 를 다시 불러 하위 표면 조각을 만든다. 사각형이 경계 상자를 빈틈없이 채우면 하나, `MAX_PIECES`(16) 보다 많으면 `merge_rects` 로 이웃끼리 합치고 `MAX_MERGE_RECTS`(256) 를 넘으면 경계 상자 하나. 조각마다 출처가 버퍼 안·도착지가 양수 크기인 불변식은 그대로이고 단위 테스트로 고정.
      - 구멍(punch-through): `view_holes`(서버의 보이는 영역 → 부모 표면 좌표, 최상위·자식 client 로 자르고 빈 사각형 버림, 창당 32·전체 256 초과는 경계 사각형), `Consumer::commit_holes`(붙어 있고 보이는 view 만 모음, 버전 관리), `holes_applied`(모르는 버전은 반영으로 치지 않음).
      - **검증**: `wm-rust-test` (`frames::tests` 30여 개: FFI 구조체 크기, 링·토큰, 캐시, 독 값·경계값 1천여 조합의 배치 불변식), 중첩 niri 에서 시험 프로그램·교보eBook.
   9. **크기 고정 판정 (`policy.rs`, `patches/0010-winewayland-window.patch`)**: `decide_window_resizeable(style, has_owner)` — 테두리 없는 창의 `WS_MAXIMIZEBOX` 는 owner 가 없을 때만 크기 조절 가능. 교보eBook 로그인 창(WinForms 테두리 없는 owned 폼)이 타일로 늘어나던 문제. 테스트 `owned_borderless_dialog_keeps_its_size`.
