@@ -626,6 +626,8 @@ struct View {
     /// 지금 붙어 있는 버퍼
     current: Option<usize>,
     geometry: Option<Geometry>,
+    /// 부모 표면 좌표의 구멍 (보이는 영역)
+    holes: Vec<RawRect>,
 }
 
 impl View {
@@ -766,17 +768,18 @@ pub fn compute_geometry(info: &FrameInfo, host: &HostGeometry, buffer_width: u32
     }
 }
 
-/// 쌓기 순서를 바꾸는 요청 하나: `view` 를 `below` 바로 위에 (`below` 가 0 이면 부모 바로 위).
+/// 쌓기 순서를 바꾸는 요청 하나: `view` 를 `sibling` 바로 **아래**에 (`sibling` 이 0 이면 부모 바로 아래).
+/// view 는 부모 표면 아래에 두고, 부모 버퍼의 구멍(투명)으로 보인다 (punch-through).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Restack {
     pub view: usize,
-    pub below: usize,
+    pub sibling: usize,
 }
 
-/// 위에서 아래 순서 목록으로 `place_above` 요청들을 만든다. 0 과 중복은 뺀다. 결과에서
-/// `view != below` 이고, `below` 는 0(부모)이거나 앞 요청에서 놓은 다른 view 다.
-/// (자기 자신을 기준으로 한 place_above 는 프로토콜 위반이고, smithay 0.7 은 이때 패닉한다.)
+/// 위에서 아래 순서 목록으로 `place_below` 요청들을 만든다. 0 과 중복은 뺀다. 결과에서
+/// `view != sibling` 이고, `sibling` 은 0(부모)이거나 앞 요청에서 놓은 다른 view 다.
+/// (자기 자신을 기준으로 한 place_above/below 는 프로토콜 위반이고, smithay 0.7 은 place_above 때 패닉한다.)
 pub fn restack_plan(order: &[usize]) -> (Vec<usize>, Vec<Restack>) {
     let mut unique: Vec<usize> = Vec::with_capacity(order.len());
     for &v in order {
@@ -785,12 +788,63 @@ pub fn restack_plan(order: &[usize]) -> (Vec<usize>, Vec<Restack>) {
         }
     }
     let mut plan = Vec::with_capacity(unique.len());
-    let mut below = 0;
-    for &view in unique.iter().rev() {
-        plan.push(Restack { view, below });
-        below = view;
+    let mut sibling = 0;
+    for &view in &unique {
+        plan.push(Restack { view, sibling });
+        sibling = view;
     }
     (unique, plan)
+}
+
+/// 창 하나의 구멍이 이보다 많으면 경계 사각형 하나로 합친다
+pub const MAX_VIEW_HOLES: usize = 32;
+/// 최상위 창의 구멍이 이보다 많으면 창마다 경계 사각형 하나로 합친다
+pub const MAX_HOLES: usize = 256;
+
+fn bounding(rects: &[RawRect]) -> RawRect {
+    rects.iter().fold(RawRect::default(), |acc, &r| union(acc, r))
+}
+
+/// 서버가 준 보이는 영역(최상위 client 기준) → 부모 표면 좌표의 구멍. 최상위 client 영역과 자식
+/// client 영역 밖은 버리고, 빈 사각형(서버는 빈 영역을 빈 사각형 하나로 준다)도 버린다.
+pub fn view_holes(rects: &[RawRect], client: RawRect, host: &HostGeometry) -> Vec<RawRect> {
+    if host.client_width <= 0 || host.client_height <= 0 {
+        return Vec::new();
+    }
+    let host_client = RawRect {
+        left: 0,
+        top: 0,
+        right: host.client_width,
+        bottom: host.client_height,
+    };
+    let limit = intersect(host_client, client);
+    let mut holes: Vec<RawRect> = rects
+        .iter()
+        .map(|&r| intersect(r, limit))
+        .filter(|&r| !rect_is_empty(r))
+        .map(|r| RawRect {
+            left: clamp_i32(r.left as i64 + host.client_x as i64),
+            top: clamp_i32(r.top as i64 + host.client_y as i64),
+            right: clamp_i32(r.right as i64 + host.client_x as i64),
+            bottom: clamp_i32(r.bottom as i64 + host.client_y as i64),
+        })
+        .filter(|&r| !rect_is_empty(r))
+        .collect();
+    if holes.len() > MAX_VIEW_HOLES {
+        holes = vec![bounding(&holes)];
+    }
+    holes
+}
+
+/// 최상위 창 하나의 구멍 상태
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Holes {
+    toplevel: usize,
+    rects: Vec<RawRect>,
+    /// 바뀔 때마다 올린다 (0 은 쓰지 않음)
+    version: u64,
+    /// flush 가 버퍼에 반영한 버전
+    applied: u64,
 }
 
 /// 수신자 목록. 모든 최상위 창의 view 를 갖는다.
@@ -803,6 +857,8 @@ pub struct Consumer {
     releases: Vec<ReleaseItem>,
     /// 최상위 창별 마지막 쌓기 순서 (위에서 아래)
     orders: Vec<(usize, Vec<usize>)>,
+    /// 최상위 창별 구멍
+    holes: Vec<Holes>,
 }
 
 impl Consumer {
@@ -812,6 +868,7 @@ impl Consumer {
             dead: Vec::new(),
             releases: Vec::new(),
             orders: Vec::new(),
+            holes: Vec::new(),
         }
     }
 
@@ -894,6 +951,7 @@ impl Consumer {
             pending: None,
             current: None,
             geometry: None,
+            holes: Vec::new(),
         });
     }
 
@@ -1171,7 +1229,79 @@ impl Consumer {
     /// 최상위 창이 사라진다: 그 view 를 모두 뺀다.
     pub fn remove_toplevel(&mut self, toplevel: usize, max: usize) -> Vec<usize> {
         self.begin(toplevel);
-        self.end(toplevel, max)
+        let removed = self.end(toplevel, max);
+        if !self.has_views(toplevel) {
+            self.holes.retain(|h| h.toplevel != toplevel);
+        }
+        removed
+    }
+
+    /// 창의 구멍(부모 표면 좌표)을 기록한다. `commit_holes` 때 최상위 창의 구멍에 반영된다.
+    pub fn set_view_holes(&mut self, hwnd: usize, holes: Vec<RawRect>) {
+        if let Some(v) = self.view_mut(hwnd) {
+            v.holes = holes;
+        }
+    }
+
+    /// 최상위 창의 구멍을 다시 모은다: 버퍼가 붙어 있고 보이는 view 만. 반환값은 아직 flush 가
+    /// 반영하지 않은 구멍이 있는지.
+    pub fn commit_holes(&mut self, toplevel: usize) -> bool {
+        let shown: Vec<&View> = self
+            .views
+            .iter()
+            .filter(|v| {
+                v.toplevel == toplevel && v.current.is_some() && v.geometry.is_some_and(|g| g.visible != 0)
+            })
+            .collect();
+        let mut rects: Vec<RawRect> = shown.iter().flat_map(|v| v.holes.iter().copied()).collect();
+        if rects.len() > MAX_HOLES {
+            rects = shown
+                .iter()
+                .filter(|v| !v.holes.is_empty())
+                .map(|v| bounding(&v.holes))
+                .take(MAX_HOLES)
+                .collect();
+        }
+        let i = match self.holes.iter().position(|h| h.toplevel == toplevel) {
+            Some(i) => i,
+            None if rects.is_empty() => return false,
+            None => {
+                self.holes.push(Holes {
+                    toplevel,
+                    ..Default::default()
+                });
+                self.holes.len() - 1
+            }
+        };
+        let h = &mut self.holes[i];
+        if h.rects != rects {
+            h.rects = rects;
+            h.version += 1;
+        }
+        h.version != h.applied
+    }
+
+    /// 최상위 창의 구멍과 버전 (없으면 빈 목록, 0)
+    pub fn holes(&self, toplevel: usize) -> (Vec<RawRect>, u64) {
+        self.holes
+            .iter()
+            .find(|h| h.toplevel == toplevel)
+            .map_or((Vec::new(), 0), |h| (h.rects.clone(), h.version))
+    }
+
+    /// flush 가 이 버전의 구멍을 버퍼에 반영했다.
+    pub fn holes_applied(&mut self, toplevel: usize, version: u64) {
+        if let Some(h) = self.holes.iter_mut().find(|h| h.toplevel == toplevel) {
+            if version <= h.version {
+                h.applied = h.applied.max(version);
+            }
+        }
+    }
+
+    pub fn holes_pending(&self, toplevel: usize) -> bool {
+        self.holes
+            .iter()
+            .any(|h| h.toplevel == toplevel && h.version != h.applied)
     }
 
     pub fn take_dead(&mut self, max: usize) -> Vec<usize> {
@@ -1317,6 +1447,66 @@ pub unsafe extern "C" fn winewayland_frames_restack(
         }
         copy_out(plan, out)
     })
+}
+
+/// 창의 보이는 영역 사각형(최상위 client 기준, `count` 개)으로 구멍을 기록한다.
+///
+/// # Safety
+/// `rects` 는 `count` 개의 RawRect, `info`·`host` 는 읽을 수 있어야 한다.
+#[no_mangle]
+pub unsafe extern "C" fn winewayland_frames_set_view_holes(
+    hwnd: usize,
+    rects: *const RawRect,
+    count: usize,
+    info: *const FrameInfo,
+    host: *const HostGeometry,
+) {
+    ffi_guard("winewayland_frames_set_view_holes", (), || {
+        let slice = if count == 0 || rects.is_null() {
+            &[][..]
+        } else {
+            std::slice::from_raw_parts(rects, count)
+        };
+        let holes = view_holes(slice, (*info).client, &*host);
+        consumer().set_view_holes(hwnd, holes);
+    })
+}
+
+/// 최상위 창의 구멍을 다시 모으고, flush 가 아직 반영하지 않았으면 1.
+#[no_mangle]
+pub extern "C" fn winewayland_frames_commit_holes(toplevel: usize) -> i32 {
+    ffi_guard("winewayland_frames_commit_holes", 0, || i32::from(consumer().commit_holes(toplevel)))
+}
+
+#[no_mangle]
+pub extern "C" fn winewayland_frames_holes_pending(toplevel: usize) -> i32 {
+    ffi_guard("winewayland_frames_holes_pending", 0, || i32::from(consumer().holes_pending(toplevel)))
+}
+
+/// 최상위 창의 구멍을 `out` 에 (최대 `max` 개, `MAX_HOLES` 이상을 주면 다 들어간다), 버전은 `*version`.
+///
+/// # Safety
+/// `out` 은 `max` 개의 RawRect, `version` 은 쓸 수 있어야 한다.
+#[no_mangle]
+pub unsafe extern "C" fn winewayland_frames_holes(
+    toplevel: usize,
+    out: *mut RawRect,
+    max: usize,
+    version: *mut u64,
+) -> usize {
+    ffi_guard("winewayland_frames_holes", 0, || {
+        let (mut rects, v) = consumer().holes(toplevel);
+        if rects.len() > max {
+            rects = vec![bounding(&rects)];
+        }
+        *version = v;
+        copy_out(rects, out)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn winewayland_frames_holes_applied(toplevel: usize, version: u64) {
+    ffi_guard("winewayland_frames_holes_applied", (), || consumer().holes_applied(toplevel, version))
 }
 
 fn copy_out<T: Copy>(items: Vec<T>, out: *mut T) -> usize {

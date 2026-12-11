@@ -133,10 +133,10 @@ index 67d3dc8..6580831 100644
  }
 diff --git a/dlls/winewayland.drv/hwnd_frames.c b/dlls/winewayland.drv/hwnd_frames.c
 new file mode 100644
-index 0000000..bbc114f
+index 0000000..7cb17f2
 --- /dev/null
 +++ b/dlls/winewayland.drv/hwnd_frames.c
-@@ -0,0 +1,953 @@
+@@ -0,0 +1,989 @@
 +/*
 + * Frames of windows whose toplevel belongs to another process
 + *
@@ -252,7 +252,7 @@ index 0000000..bbc114f
 +struct wayland_rs_restack
 +{
 +    uintptr_t view;
-+    uintptr_t below; /* 0: the parent */
++    uintptr_t sibling; /* place view right below it, 0: the parent */
 +};
 +
 +C_ASSERT(sizeof(hwnd_dmabuf_frame_desc_t) == 184);
@@ -303,6 +303,11 @@ index 0000000..bbc114f
 +extern size_t winewayland_frames_remove_toplevel(uintptr_t toplevel, uintptr_t *out, size_t max);
 +extern size_t winewayland_frames_take_dead(uintptr_t *out, size_t max);
 +extern size_t winewayland_frames_take_releases(struct wayland_rs_release_item *out, size_t max);
++extern void winewayland_frames_set_view_holes(uintptr_t hwnd, const struct rectangle *rects, size_t count,
++                                              const hwnd_dmabuf_frame_info_t *info,
++                                              const struct wayland_rs_host_geometry *host);
++extern int32_t winewayland_frames_commit_holes(uintptr_t toplevel);
++extern int32_t winewayland_frames_holes_pending(uintptr_t toplevel);
 +
 +static void post_wake(HWND hwnd)
 +{
@@ -397,6 +402,7 @@ index 0000000..bbc114f
 +{
 +    HWND hwnd = surface->header.hwnd;
 +    HANDLE handle;
++    uint64_t producer_id;
 +    int fd = -1;
 +
 +    if (surface->channel_fd >= 0) return TRUE;
@@ -410,8 +416,9 @@ index 0000000..bbc114f
 +    if (fd < 0) return FALSE;
 +
 +    surface->channel_fd = fd;
-+    TRACE("hwnd=%p channel %d producer %s\n", hwnd, fd,
-+          wine_dbgstr_longlong(winewayland_frames_producer_channel_opened(surface->rs)));
++    /* not inside TRACE: its arguments are not evaluated with the channel off */
++    producer_id = winewayland_frames_producer_channel_opened(surface->rs);
++    TRACE("hwnd=%p channel %d producer %s\n", hwnd, fd, wine_dbgstr_longlong(producer_id));
 +    return TRUE;
 +}
 +
@@ -915,6 +922,26 @@ index 0000000..bbc114f
 +    wp_viewport_set_destination(view->wp_viewport, max(1, rect.right - rect.left), max(1, rect.bottom - rect.top));
 +}
 +
++/* where the parent's buffer becomes transparent to show the view below it: the
++ * visible region of the window (it excludes the parent's own children above it) */
++static void view_update_holes(HWND hwnd, const hwnd_dmabuf_frame_info_t *info,
++                              const struct wayland_rs_host_geometry *host, BOOL visible)
++{
++    struct rectangle stack[32], *rects = stack;
++    unsigned int total = 0, count = 0;
++    NTSTATUS status = STATUS_UNSUCCESSFUL;
++
++    if (visible)
++    {
++        status = wine_hwnd_dmabuf_get_visible_region(hwnd, rects, ARRAY_SIZE(stack), &total, &count);
++        if (status == STATUS_BUFFER_OVERFLOW && total && total < 65536 && (rects = malloc(total * sizeof(*rects))))
++            status = wine_hwnd_dmabuf_get_visible_region(hwnd, rects, total, &total, &count);
++    }
++    if (status) count = 0;
++    winewayland_frames_set_view_holes((uintptr_t)hwnd, rects, count, info, host);
++    if (rects != stack) free(rects);
++}
++
 +/* consumer_mutex held */
 +static void destroy_removed_views(uintptr_t *removed, size_t count)
 +{
@@ -1020,6 +1047,7 @@ index 0000000..bbc114f
 +            }
 +        }
 +        if (commit) wl_surface_commit(view->wl_surface);
++        view_update_holes(hwnd, &frames[i], &host, geometry.visible);
 +        order[ordered++] = (uintptr_t)view;
 +    }
 +
@@ -1041,12 +1069,17 @@ index 0000000..bbc114f
 +        for (i = 0; i < n; i++)
 +        {
 +            struct frame_view *view = (struct frame_view *)plan[i].view;
-+            struct frame_view *below = (struct frame_view *)plan[i].below;
++            struct frame_view *sibling = (struct frame_view *)plan[i].sibling;
 +
-+            wl_subsurface_place_above(view->wl_subsurface, below ? below->wl_surface : parent->wl_surface);
++            wl_subsurface_place_below(view->wl_subsurface, sibling ? sibling->wl_surface : parent->wl_surface);
 +        }
 +        if (n) parent_changed = TRUE;
 +    }
++
++    /* the parent's window surface punches the new holes on its next flush; from the
++     * reconfigure path, ask the toplevel's thread to get one (wayland_frames_wake) */
++    if (winewayland_frames_commit_holes((uintptr_t)toplevel) && !force)
++        NtUserPostMessage(toplevel, WM_WAYLAND_FRAMES_WAKE, 0, 0);
 +
 +    send_releases();
 +    destroy_dead_buffers();
@@ -1072,6 +1105,9 @@ index 0000000..bbc114f
 +        wl_surface_commit(surface->wl_surface);
 +    wl_display_flush(process_wayland.wl_display);
 +    wayland_win_data_release(data);
++
++    /* outside of the win_data mutex: a flush takes the surface lock first */
++    if (winewayland_frames_holes_pending((uintptr_t)toplevel)) wayland_window_surface_invalidate(toplevel);
 +}
 +
 +/* the toplevel's win_data is being destroyed, win_data mutex held */
@@ -1090,6 +1126,202 @@ index 0000000..bbc114f
 +    destroy_dead_buffers();
 +    pthread_mutex_unlock(&consumer_mutex);
 +}
+diff --git a/dlls/winewayland.drv/window_surface.c b/dlls/winewayland.drv/window_surface.c
+index 36a825a..c6108f9 100644
+--- a/dlls/winewayland.drv/window_surface.c
++++ b/dlls/winewayland.drv/window_surface.c
+@@ -46,8 +46,27 @@ struct wayland_window_surface
+     struct window_surface header;
+     struct wayland_buffer_queue *wayland_buffer_queue;
+     BOOL layered;
++    struct list entry;        /* in window_surfaces */
++    uint64_t holes_version;   /* version of the holes in the buffers */
++    BOOL opaque_region;       /* an opaque region is set on the wl_surface */
+ };
+ 
++/* winewayland-rs frames.rs: where windows drawn by other processes show through
++ * the toplevel's buffer (their subsurfaces are below it) */
++struct wayland_rs_frames_rect
++{
++    int32_t left, top, right, bottom;
++};
++
++#define MAX_HOLES 256 /* MAX_HOLES in frames.rs */
++extern size_t winewayland_frames_holes(uintptr_t toplevel, struct wayland_rs_frames_rect *out, size_t max,
++                                       uint64_t *version);
++extern void winewayland_frames_holes_applied(uintptr_t toplevel, uint64_t version);
++
++/* the surfaces of this driver, to invalidate them; taken before a surface lock */
++static struct list window_surfaces = LIST_INIT(window_surfaces);
++static pthread_mutex_t window_surfaces_mutex = PTHREAD_MUTEX_INITIALIZER;
++
+ static struct wayland_window_surface *wayland_window_surface_cast(
+     struct window_surface *window_surface)
+ {
+@@ -365,6 +384,54 @@ static void wayland_shm_buffer_copy_shape(struct wayland_shm_buffer *buffer, con
+     }
+ }
+ 
++/**********************************************************************
++ *          wayland_shm_buffer_punch_holes
++ *
++ * Make the holes fully transparent (premultiplied ARGB: all zero).
++ */
++static void wayland_shm_buffer_punch_holes(struct wayland_shm_buffer *buffer,
++                                           const struct wayland_rs_frames_rect *holes, size_t count)
++{
++    RECT buffer_rect = {0, 0, buffer->width, buffer->height}, rect, hole;
++    size_t i;
++    int y;
++
++    for (i = 0; i < count; i++)
++    {
++        SetRect(&hole, holes[i].left, holes[i].top, holes[i].right, holes[i].bottom);
++        if (!intersect_rect(&rect, &hole, &buffer_rect)) continue;
++        for (y = rect.top; y < rect.bottom; y++)
++            memset((UINT32 *)buffer->map_data + (size_t)y * buffer->width + rect.left, 0,
++                   (size_t)(rect.right - rect.left) * 4);
++    }
++}
++
++/***********************************************************************
++ *           wayland_window_surface_invalidate
++ *
++ * The holes of a toplevel changed: mark its whole surface dirty, so that
++ * win32u flushes it when the thread is idle and the flush punches them.
++ * Called without the win_data mutex (a flush takes the surface lock first).
++ */
++void wayland_window_surface_invalidate(HWND hwnd)
++{
++    struct wayland_window_surface *wws;
++
++    pthread_mutex_lock(&window_surfaces_mutex);
++    LIST_FOR_EACH_ENTRY(wws, &window_surfaces, struct wayland_window_surface, entry)
++    {
++        if (wws->header.hwnd != hwnd) continue;
++        /* destroy waits on window_surfaces_mutex, so the surface stays valid */
++        pthread_mutex_lock(&wws->header.mutex);
++        SetRect(&wws->header.bounds, 0, 0, wws->header.rect.right - wws->header.rect.left,
++                wws->header.rect.bottom - wws->header.rect.top);
++        pthread_mutex_unlock(&wws->header.mutex);
++        TRACE("hwnd=%p surface=%p\n", hwnd, wws);
++        break;
++    }
++    pthread_mutex_unlock(&window_surfaces_mutex);
++}
++
+ /***********************************************************************
+  *           wayland_window_surface_flush
+  */
+@@ -378,26 +445,26 @@ static BOOL wayland_window_surface_flush(struct window_surface *window_surface,
+     BOOL flushed = FALSE;
+     HRGN surface_damage_region = NULL;
+     HRGN copy_from_window_region;
+-    uint32_t buffer_format;
++    struct wayland_rs_frames_rect holes[MAX_HOLES];
++    uint64_t holes_version = 0;
++    size_t hole_count;
++    BOOL holes_changed;
++
++    hole_count = winewayland_frames_holes((uintptr_t)window_surface->hwnd, holes, ARRAY_SIZE(holes), &holes_version);
++    holes_changed = holes_version != wws->holes_version;
+ 
+-    surface_damage_region = NtGdiCreateRectRgn(rect->left + dirty->left, rect->top + dirty->top,
+-                                               rect->left + dirty->right, rect->top + dirty->bottom);
++    /* new holes: copy everything again from the window surface, it has the pixels of the old ones */
++    if (holes_changed)
++        surface_damage_region = NtGdiCreateRectRgn(0, 0, surface_rect.right, surface_rect.bottom);
++    else
++        surface_damage_region = NtGdiCreateRectRgn(rect->left + dirty->left, rect->top + dirty->top,
++                                                   rect->left + dirty->right, rect->top + dirty->bottom);
+     if (!surface_damage_region)
+     {
+         ERR("failed to create surface damage region\n");
+         goto done;
+     }
+ 
+-    buffer_format = (shape_bits || wws->layered) ? WL_SHM_FORMAT_ARGB8888 : WL_SHM_FORMAT_XRGB8888;
+-    if (wws->wayland_buffer_queue->format != buffer_format)
+-    {
+-        int width = wws->wayland_buffer_queue->width;
+-        int height = wws->wayland_buffer_queue->height;
+-        TRACE("recreating buffer queue with format %d\n", buffer_format);
+-        wayland_buffer_queue_destroy(wws->wayland_buffer_queue);
+-        wws->wayland_buffer_queue = wayland_buffer_queue_create(width, height, buffer_format);
+-    }
+-
+     wayland_buffer_queue_add_damage(wws->wayland_buffer_queue, surface_damage_region);
+ 
+     shm_buffer = wayland_buffer_queue_get_free_buffer(wws->wayland_buffer_queue);
+@@ -440,11 +507,39 @@ static BOOL wayland_window_surface_flush(struct window_surface *window_surface,
+     }
+ 
+     wayland_shm_buffer_copy_data(shm_buffer, color_bits, &surface_rect, copy_from_window_region,
+-                                 shape_bits && !wws->layered);
++                                 !wws->layered);
+     if (shape_bits) wayland_shm_buffer_copy_shape(shm_buffer, rect, shape_info, shape_bits);
++    /* the copies above may cover them */
++    if (hole_count) wayland_shm_buffer_punch_holes(shm_buffer, holes, hole_count);
++    if (holes_changed)
++    {
++        TRACE("hwnd=%p %u holes, version %s\n", window_surface->hwnd, (int)hole_count,
++              wine_dbgstr_longlong(holes_version));
++        wws->holes_version = holes_version;
++        winewayland_frames_holes_applied((uintptr_t)window_surface->hwnd, holes_version);
++    }
+ 
+     NtGdiSetRectRgn(shm_buffer->damage_region, 0, 0, 0, 0);
+ 
++    /* Buffers are always ARGB: with niri, windows drawn below a surface whose buffer changes from
++     * XRGB to ARGB after its first commit (the first holes) stay hidden until its window surface
++     * is created again (a resize). Tell the compositor where it is opaque instead (a layered or
++     * shaped window has alpha). */
++    {
++        BOOL opaque = !shape_bits && !wws->layered;
++
++        if (opaque ? (holes_changed || !wws->opaque_region) : wws->opaque_region)
++        {
++            RECT hole_rects[MAX_HOLES];
++            size_t k;
++
++            for (k = 0; k < hole_count; k++)
++                SetRect(&hole_rects[k], holes[k].left, holes[k].top, holes[k].right, holes[k].bottom);
++            if (set_window_surface_opaque_region(window_surface->hwnd, opaque, hole_rects, hole_count))
++                wws->opaque_region = opaque;
++        }
++    }
++
+     flushed = set_window_surface_contents(window_surface->hwnd, shm_buffer, surface_damage_region);
+     wl_display_flush(process_wayland.wl_display);
+ 
+@@ -462,6 +557,9 @@ static void wayland_window_surface_destroy(struct window_surface *window_surface
+ 
+     TRACE("surface=%p\n", wws);
+ 
++    pthread_mutex_lock(&window_surfaces_mutex);
++    list_remove(&wws->entry);
++    pthread_mutex_unlock(&window_surfaces_mutex);
+     wayland_buffer_queue_destroy(wws->wayland_buffer_queue);
+ }
+ 
+@@ -499,11 +597,13 @@ static struct window_surface *wayland_window_surface_create(HWND hwnd, const REC
+     if ((window_surface = window_surface_create(&wayland_window_surface_funcs, hwnd, rect, info, 0)))
+     {
+         struct wayland_window_surface *wws = wayland_window_surface_cast(window_surface);
+-        wws->wayland_buffer_queue =
+-            wayland_buffer_queue_create(width, height,
+-                                        layered ? WL_SHM_FORMAT_ARGB8888 :
+-                                                  WL_SHM_FORMAT_XRGB8888);
++        wws->wayland_buffer_queue = wayland_buffer_queue_create(width, height, WL_SHM_FORMAT_ARGB8888);
+         wws->layered = layered;
++        wws->holes_version = 0;
++        wws->opaque_region = FALSE;
++        pthread_mutex_lock(&window_surfaces_mutex);
++        list_add_tail(&window_surfaces, &wws->entry);
++        pthread_mutex_unlock(&window_surfaces_mutex);
+     }
+ 
+     return window_surface;
 diff --git a/include/Makefile.in b/include/Makefile.in
 index edda06b..1e21cbc 100644
 --- a/include/Makefile.in
@@ -1120,10 +1352,10 @@ index 1b431fe..43d086b 100644
  
 diff --git a/include/wine/hwnd_dmabuf.h b/include/wine/hwnd_dmabuf.h
 new file mode 100644
-index 0000000..c586507
+index 0000000..cf7f6ef
 --- /dev/null
 +++ b/include/wine/hwnd_dmabuf.h
-@@ -0,0 +1,121 @@
+@@ -0,0 +1,140 @@
 +/*
 + * Cross-process HWND frames
 + *
@@ -1244,9 +1476,28 @@ index 0000000..c586507
 +    return status;
 +}
 +
++/* rectangles relative to the toplevel's client area; *total_count may exceed max_rects */
++static inline NTSTATUS wine_hwnd_dmabuf_get_visible_region( HWND hwnd, struct rectangle *rects, unsigned int max_rects,
++                                                            unsigned int *total_count, unsigned int *copied_count )
++{
++    NTSTATUS status;
++
++    *total_count = *copied_count = 0;
++    SERVER_START_REQ( hwnd_dmabuf_get_visible_region )
++    {
++        req->hwnd = wine_server_user_handle( hwnd );
++        wine_server_set_reply( req, rects, max_rects * sizeof(*rects) );
++        status = wine_server_call( req );
++        *total_count = reply->total_size / sizeof(*rects);
++        if (!status) *copied_count = wine_server_reply_size( reply ) / sizeof(*rects);
++    }
++    SERVER_END_REQ;
++    return status;
++}
++
 +#endif /* __WINE_HWND_DMABUF_H */
 diff --git a/include/wine/server_protocol.h b/include/wine/server_protocol.h
-index dae25d0..7deb93f 100644
+index dae25d0..19065e5 100644
 --- a/include/wine/server_protocol.h
 +++ b/include/wine/server_protocol.h
 @@ -271,6 +271,79 @@ struct rectangle
@@ -1329,7 +1580,7 @@ index dae25d0..7deb93f 100644
  
  struct async_data
  {
-@@ -6331,6 +6404,69 @@ struct dcomp_get_shared_visual_info_reply
+@@ -6331,6 +6404,84 @@ struct dcomp_get_shared_visual_info_reply
  };
  
  
@@ -1396,10 +1647,25 @@ index dae25d0..7deb93f 100644
 +};
 +
 +
++
++struct hwnd_dmabuf_get_visible_region_request
++{
++    struct request_header __header;
++    user_handle_t  hwnd;
++};
++struct hwnd_dmabuf_get_visible_region_reply
++{
++    struct reply_header __header;
++    data_size_t    total_size;
++    /* VARARG(region,rectangles); */
++    char __pad_12[4];
++};
++
++
  enum request
  {
      REQ_new_process,
-@@ -6647,6 +6783,10 @@ enum request
+@@ -6647,6 +6798,11 @@ enum request
      REQ_dcomp_create_shared_visual,
      REQ_dcomp_set_shared_visual_info,
      REQ_dcomp_get_shared_visual_info,
@@ -1407,10 +1673,11 @@ index dae25d0..7deb93f 100644
 +    REQ_hwnd_dmabuf_get_channel,
 +    REQ_hwnd_dmabuf_claim_channel,
 +    REQ_hwnd_dmabuf_release_channel,
++    REQ_hwnd_dmabuf_get_visible_region,
      REQ_NB_REQUESTS
  };
  
-@@ -6968,6 +7108,10 @@ union generic_request
+@@ -6968,6 +7124,11 @@ union generic_request
      struct dcomp_create_shared_visual_request dcomp_create_shared_visual_request;
      struct dcomp_set_shared_visual_info_request dcomp_set_shared_visual_info_request;
      struct dcomp_get_shared_visual_info_request dcomp_get_shared_visual_info_request;
@@ -1418,10 +1685,11 @@ index dae25d0..7deb93f 100644
 +    struct hwnd_dmabuf_get_channel_request hwnd_dmabuf_get_channel_request;
 +    struct hwnd_dmabuf_claim_channel_request hwnd_dmabuf_claim_channel_request;
 +    struct hwnd_dmabuf_release_channel_request hwnd_dmabuf_release_channel_request;
++    struct hwnd_dmabuf_get_visible_region_request hwnd_dmabuf_get_visible_region_request;
  };
  union generic_reply
  {
-@@ -7287,8 +7431,12 @@ union generic_reply
+@@ -7287,8 +7448,13 @@ union generic_reply
      struct dcomp_create_shared_visual_reply dcomp_create_shared_visual_reply;
      struct dcomp_set_shared_visual_info_reply dcomp_set_shared_visual_info_reply;
      struct dcomp_get_shared_visual_info_reply dcomp_get_shared_visual_info_reply;
@@ -1429,14 +1697,15 @@ index dae25d0..7deb93f 100644
 +    struct hwnd_dmabuf_get_channel_reply hwnd_dmabuf_get_channel_reply;
 +    struct hwnd_dmabuf_claim_channel_reply hwnd_dmabuf_claim_channel_reply;
 +    struct hwnd_dmabuf_release_channel_reply hwnd_dmabuf_release_channel_reply;
++    struct hwnd_dmabuf_get_visible_region_reply hwnd_dmabuf_get_visible_region_reply;
  };
  
 -#define SERVER_PROTOCOL_VERSION 972
-+#define SERVER_PROTOCOL_VERSION 973
++#define SERVER_PROTOCOL_VERSION 974
  
  #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
 diff --git a/server/protocol.def b/server/protocol.def
-index 0c240c8..e084d07 100644
+index 0c240c8..bc9bdb7 100644
 --- a/server/protocol.def
 +++ b/server/protocol.def
 @@ -287,6 +287,79 @@ struct rectangle
@@ -1519,7 +1788,7 @@ index 0c240c8..e084d07 100644
  /* structure for parameters of async I/O calls */
  struct async_data
  {
-@@ -4391,3 +4464,42 @@ enum inproc_sync_type
+@@ -4391,3 +4464,51 @@ enum inproc_sync_type
  @REPLY
      client_ptr_t  target_root;                /* root IDCompositionVisual pointer for the target created from this shared visual */
  @END
@@ -1562,11 +1831,20 @@ index 0c240c8..e084d07 100644
 +@REPLY
 +    unsigned int   status;              /* enum hwnd_dmabuf_status */
 +@END
++
++
++/* Consumer: the visible region of a window drawn by another process, relative to its toplevel's client area */
++@REQ(hwnd_dmabuf_get_visible_region)
++    user_handle_t  hwnd;                /* window drawn into */
++@REPLY
++    data_size_t    total_size;          /* total size of the rectangles */
++    VARARG(region,rectangles);          /* visible region */
++@END
 diff --git a/server/request_handlers.h b/server/request_handlers.h
-index ff30a78..afe660f 100644
+index ff30a78..50ea945 100644
 --- a/server/request_handlers.h
 +++ b/server/request_handlers.h
-@@ -321,6 +321,10 @@ DECL_HANDLER(alpc_create_port);
+@@ -321,6 +321,11 @@ DECL_HANDLER(alpc_create_port);
  DECL_HANDLER(dcomp_create_shared_visual);
  DECL_HANDLER(dcomp_set_shared_visual_info);
  DECL_HANDLER(dcomp_get_shared_visual_info);
@@ -1574,10 +1852,11 @@ index ff30a78..afe660f 100644
 +DECL_HANDLER(hwnd_dmabuf_get_channel);
 +DECL_HANDLER(hwnd_dmabuf_claim_channel);
 +DECL_HANDLER(hwnd_dmabuf_release_channel);
++DECL_HANDLER(hwnd_dmabuf_get_visible_region);
  
  typedef void (*req_handler)( const void *req, void *reply );
  static const req_handler req_handlers[REQ_NB_REQUESTS] =
-@@ -639,6 +643,10 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
+@@ -639,6 +644,11 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
      (req_handler)req_dcomp_create_shared_visual,
      (req_handler)req_dcomp_set_shared_visual_info,
      (req_handler)req_dcomp_get_shared_visual_info,
@@ -1585,10 +1864,11 @@ index ff30a78..afe660f 100644
 +    (req_handler)req_hwnd_dmabuf_get_channel,
 +    (req_handler)req_hwnd_dmabuf_claim_channel,
 +    (req_handler)req_hwnd_dmabuf_release_channel,
++    (req_handler)req_hwnd_dmabuf_get_visible_region,
  };
  
  C_ASSERT( sizeof(abstime_t) == 8 );
-@@ -2429,3 +2437,25 @@ C_ASSERT( offsetof(struct dcomp_get_shared_visual_info_request, handle) == 12 );
+@@ -2429,3 +2439,29 @@ C_ASSERT( offsetof(struct dcomp_get_shared_visual_info_request, handle) == 12 );
  C_ASSERT( sizeof(struct dcomp_get_shared_visual_info_request) == 16 );
  C_ASSERT( offsetof(struct dcomp_get_shared_visual_info_reply, target_root) == 8 );
  C_ASSERT( sizeof(struct dcomp_get_shared_visual_info_reply) == 16 );
@@ -1614,11 +1894,15 @@ index ff30a78..afe660f 100644
 +C_ASSERT( sizeof(struct hwnd_dmabuf_release_channel_request) == 24 );
 +C_ASSERT( offsetof(struct hwnd_dmabuf_release_channel_reply, status) == 8 );
 +C_ASSERT( sizeof(struct hwnd_dmabuf_release_channel_reply) == 16 );
++C_ASSERT( offsetof(struct hwnd_dmabuf_get_visible_region_request, hwnd) == 12 );
++C_ASSERT( sizeof(struct hwnd_dmabuf_get_visible_region_request) == 16 );
++C_ASSERT( offsetof(struct hwnd_dmabuf_get_visible_region_reply, total_size) == 8 );
++C_ASSERT( sizeof(struct hwnd_dmabuf_get_visible_region_reply) == 16 );
 diff --git a/server/request_trace.h b/server/request_trace.h
-index a2b2b91..1f80bc4 100644
+index a2b2b91..c8b3bea 100644
 --- a/server/request_trace.h
 +++ b/server/request_trace.h
-@@ -3588,6 +3588,53 @@ static void dump_dcomp_get_shared_visual_info_reply( const struct dcomp_get_shar
+@@ -3588,6 +3588,64 @@ static void dump_dcomp_get_shared_visual_info_reply( const struct dcomp_get_shar
      dump_uint64( " target_root=", &req->target_root );
  }
  
@@ -1669,10 +1953,21 @@ index a2b2b91..1f80bc4 100644
 +    fprintf( stderr, " status=%08x", req->status );
 +}
 +
++static void dump_hwnd_dmabuf_get_visible_region_request( const struct hwnd_dmabuf_get_visible_region_request *req )
++{
++    fprintf( stderr, " hwnd=%08x", req->hwnd );
++}
++
++static void dump_hwnd_dmabuf_get_visible_region_reply( const struct hwnd_dmabuf_get_visible_region_reply *req )
++{
++    fprintf( stderr, " total_size=%u", req->total_size );
++    dump_varargs_rectangles( ", region=", cur_size );
++}
++
  typedef void (*dump_func)( const void *req );
  
  static const dump_func req_dumpers[REQ_NB_REQUESTS] =
-@@ -3906,6 +3953,10 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
+@@ -3906,6 +3964,11 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
      (dump_func)dump_dcomp_create_shared_visual_request,
      (dump_func)dump_dcomp_set_shared_visual_info_request,
      (dump_func)dump_dcomp_get_shared_visual_info_request,
@@ -1680,10 +1975,11 @@ index a2b2b91..1f80bc4 100644
 +    (dump_func)dump_hwnd_dmabuf_get_channel_request,
 +    (dump_func)dump_hwnd_dmabuf_claim_channel_request,
 +    (dump_func)dump_hwnd_dmabuf_release_channel_request,
++    (dump_func)dump_hwnd_dmabuf_get_visible_region_request,
  };
  
  static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
-@@ -4224,6 +4275,10 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
+@@ -4224,6 +4287,11 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
      (dump_func)dump_dcomp_create_shared_visual_reply,
      NULL,
      (dump_func)dump_dcomp_get_shared_visual_info_reply,
@@ -1691,10 +1987,11 @@ index a2b2b91..1f80bc4 100644
 +    (dump_func)dump_hwnd_dmabuf_get_channel_reply,
 +    (dump_func)dump_hwnd_dmabuf_claim_channel_reply,
 +    (dump_func)dump_hwnd_dmabuf_release_channel_reply,
++    (dump_func)dump_hwnd_dmabuf_get_visible_region_reply,
  };
  
  static const char * const req_names[REQ_NB_REQUESTS] =
-@@ -4542,6 +4597,10 @@ static const char * const req_names[REQ_NB_REQUESTS] =
+@@ -4542,6 +4610,11 @@ static const char * const req_names[REQ_NB_REQUESTS] =
      "dcomp_create_shared_visual",
      "dcomp_set_shared_visual_info",
      "dcomp_get_shared_visual_info",
@@ -1702,11 +1999,12 @@ index a2b2b91..1f80bc4 100644
 +    "hwnd_dmabuf_get_channel",
 +    "hwnd_dmabuf_claim_channel",
 +    "hwnd_dmabuf_release_channel",
++    "hwnd_dmabuf_get_visible_region",
  };
  
  static const struct
 diff --git a/server/window.c b/server/window.c
-index 3cd82b0..06eb22e 100644
+index 3cd82b0..2c7268c 100644
 --- a/server/window.c
 +++ b/server/window.c
 @@ -22,6 +22,8 @@
@@ -1769,7 +2067,7 @@ index 3cd82b0..06eb22e 100644
      destroy_properties( win );
      if (is_desktop_window(win))
      {
-@@ -3327,3 +3339,208 @@ DECL_HANDLER(set_window_layered_info)
+@@ -3327,3 +3339,236 @@ DECL_HANDLER(set_window_layered_info)
      }
      else set_win32_error( ERROR_INVALID_WINDOW_HANDLE );
  }
@@ -1843,6 +2141,21 @@ index 3cd82b0..06eb22e 100644
 +    return flags;
 +}
 +
++/* the visible part of a window's client DC, relative to the host's client area */
++static struct region *get_frame_region( struct window *host, struct window *win )
++{
++    struct rectangle window = win->window_rect;
++    int host_x = 0, host_y = 0;
++    struct region *region;
++
++    /* relative to the window rect, see get_visible_region */
++    if (!(region = get_visible_region( win, frame_visible_region_flags( win ) ))) return NULL;
++    client_to_screen_rect( win->parent, &window );
++    client_to_screen( host, &host_x, &host_y );
++    offset_region( region, window.left - host_x, window.top - host_y );
++    return region;
++}
++
 +static void get_frame_info( struct window *host, struct window *win, hwnd_dmabuf_frame_info_t *info )
 +{
 +    int host_x = 0, host_y = 0;
@@ -1868,14 +2181,12 @@ index 3cd82b0..06eb22e 100644
 +        info->alpha = win->alpha & 0xff;
 +    if (win->frame_producers) info->opened |= HWND_DMABUF_FRAME_OPENED;
 +
-+    /* relative to the window rect, see get_visible_region */
-+    if (!(region = get_visible_region( win, frame_visible_region_flags( win ) ))) return;
++    if (!(region = get_frame_region( host, win ))) return;
 +    if (!is_region_empty( region ) && (rects = get_region_data( region, ~0u, &size )))
 +    {
 +        info->visible_rects = size / sizeof(*rects);
 +        free( rects );
 +        get_region_extents( region, &info->visible );
-+        offset_rect( &info->visible, info->window.left, info->window.top );
 +    }
 +    free_region( region );
 +}
@@ -1977,4 +2288,19 @@ index 3cd82b0..06eb22e 100644
 +    if (!win) return;
 +    if (win->frame_producers && !--win->frame_producers) release_frame_channel( win );
 +    reply->status = HWND_DMABUF_OK;
++}
++
++/* the rectangles of the visible client part of a window drawn by another process,
++ * relative to its host's client area: the host shows the frame through them */
++DECL_HANDLER(hwnd_dmabuf_get_visible_region)
++{
++    struct window *host, *win = get_window( req->hwnd );
++    struct rectangle *data;
++    struct region *region;
++
++    reply->total_size = 0;
++    if (!win || !(host = get_frame_host( win )) || host == win) return;
++    if (!is_visible( win ) || !(region = get_frame_region( host, win ))) return;
++    if ((data = get_region_data_and_free( region, get_reply_max_size(), &reply->total_size )))
++        set_reply_data_ptr( data, min( reply->total_size, get_reply_max_size() ) );
 +}

@@ -434,7 +434,7 @@ fn geometry_change_and_order_tracking() {
     assert!(c.set_geometry(HWND, g));
     assert!(!c.set_geometry(HWND, g));
     c.set_parent(HWND, 5);
-    assert_eq!(c.restack(TOP, 5, &[VIEW], false), vec![Restack { view: VIEW, below: 0 }]);
+    assert_eq!(c.restack(TOP, 5, &[VIEW], false), vec![Restack { view: VIEW, sibling: 0 }]);
     assert!(c.restack(TOP, 5, &[VIEW], false).is_empty(), "그대로면 요청 없음");
     assert_eq!(c.restack(TOP, 5, &[VIEW], true).len(), 1, "다시 붙였으면 강제로");
 }
@@ -459,23 +459,120 @@ fn restack_never_places_relative_to_itself() {
         let (unique, plan) = restack_plan(&order);
         let mut placed = vec![0usize];
         for r in &plan {
-            assert_ne!(r.view, r.below, "{order:?}");
-            assert!(placed.contains(&r.below), "기준은 부모(0)이거나 먼저 놓은 view: {order:?}");
+            assert_ne!(r.view, r.sibling, "{order:?}");
+            assert!(placed.contains(&r.sibling), "기준은 부모(0)이거나 먼저 놓은 view: {order:?}");
             assert!(!placed.contains(&r.view), "한 view 를 두 번 놓지 않는다: {order:?}");
             placed.push(r.view);
         }
         assert_eq!(plan.len(), unique.len());
     }
-    // 위에서 아래 [3,2,1] → 1 을 부모 위, 2 를 1 위, 3 을 2 위
+    // 위에서 아래 [3,2,1] → 3 을 부모 아래, 2 를 3 아래, 1 을 2 아래
     let (_, plan) = restack_plan(&[3, 2, 1]);
     assert_eq!(
         plan,
         vec![
-            Restack { view: 1, below: 0 },
-            Restack { view: 2, below: 1 },
-            Restack { view: 3, below: 2 }
+            Restack { view: 3, sibling: 0 },
+            Restack { view: 2, sibling: 3 },
+            Restack { view: 1, sibling: 2 }
         ]
     );
+}
+
+fn host_geometry() -> HostGeometry {
+    HostGeometry {
+        client_x: 4,
+        client_y: 30,
+        client_width: 400,
+        client_height: 300,
+    }
+}
+
+#[test]
+fn view_holes_clip_and_offset() {
+    let host = host_geometry();
+    let client = rect(10, 20, 210, 120);
+    // 형제 컨트롤이 가운데를 가린 보이는 영역 (3개) + 서버의 빈 사각형 + 밖으로 나간 것
+    let rects = [
+        rect(10, 20, 210, 50),
+        rect(10, 50, 60, 120),
+        rect(160, 50, 210, 120),
+        rect(0, 0, 0, 0),
+        rect(500, 500, 600, 600),
+    ];
+    let holes = view_holes(&rects, client, &host);
+    assert_eq!(
+        holes,
+        vec![rect(14, 50, 214, 80), rect(14, 80, 64, 150), rect(164, 80, 214, 150)]
+    );
+    // 최상위 client 밖으로 나간 부분은 잘린다
+    let holes = view_holes(&[rect(350, 250, 450, 350)], rect(350, 250, 450, 350), &host);
+    assert_eq!(holes, vec![rect(354, 280, 404, 330)]);
+    // 너무 많으면 경계 사각형 하나
+    let many: Vec<RawRect> = (0..40).map(|i| rect(i * 2, 0, i * 2 + 1, 10)).collect();
+    assert_eq!(view_holes(&many, rect(0, 0, 400, 300), &host), vec![rect(4, 30, 83, 40)]);
+}
+
+fn consumer_showing_frame() -> Consumer {
+    let mut c = consumer_with_view();
+    c.set_parent(HWND, 5);
+    let d0 = desc(7, 1, 0, 1);
+    c.frame(HWND, &d0, Some(400));
+    c.import_done(HWND, &d0, 0xb0);
+    c
+}
+
+#[test]
+fn holes_only_for_presented_visible_views() {
+    let mut c = consumer_showing_frame();
+    let shown = Geometry {
+        visible: 1,
+        dst: rect(0, 0, 10, 10),
+        ..Default::default()
+    };
+    c.set_geometry(HWND, shown);
+    c.set_view_holes(HWND, vec![rect(0, 0, 10, 10)]);
+    // 아직 붙이지 않았다: 구멍 없음 (호스트 내용이 보여야 한다)
+    assert!(!c.commit_holes(TOP));
+    assert_eq!(c.holes(TOP), (vec![], 0));
+    c.present(HWND);
+    assert!(c.commit_holes(TOP), "새 구멍은 flush 를 기다린다");
+    let (rects, version) = c.holes(TOP);
+    assert_eq!(rects, vec![rect(0, 0, 10, 10)]);
+    c.holes_applied(TOP, version);
+    assert!(!c.holes_pending(TOP));
+    assert!(!c.commit_holes(TOP), "그대로면 버전 그대로");
+    // 가려지면 구멍이 사라진다
+    c.set_geometry(HWND, Geometry::default());
+    c.detach(HWND);
+    assert!(c.commit_holes(TOP));
+    assert_eq!(c.holes(TOP).0, vec![]);
+    assert!(c.holes(TOP).1 > version);
+}
+
+#[test]
+fn holes_applied_ignores_future_versions_and_removal_clears() {
+    let mut c = consumer_showing_frame();
+    c.set_geometry(
+        HWND,
+        Geometry {
+            visible: 1,
+            dst: rect(0, 0, 10, 10),
+            ..Default::default()
+        },
+    );
+    c.present(HWND);
+    c.set_view_holes(HWND, vec![rect(0, 0, 10, 10)]);
+    c.commit_holes(TOP);
+    let (_, v) = c.holes(TOP);
+    c.holes_applied(TOP, v + 5);
+    assert!(c.holes_pending(TOP), "모르는 버전은 반영으로 치지 않는다");
+    // view 가 사라지면 구멍도 사라진다
+    c.begin(TOP);
+    c.end(TOP, 8);
+    assert!(c.commit_holes(TOP));
+    assert_eq!(c.holes(TOP).0, vec![]);
+    c.remove_toplevel(TOP, 8);
+    assert_eq!(c.holes(TOP), (vec![], 0));
 }
 
 #[test]
@@ -488,7 +585,7 @@ fn restack_only_attached_views_of_this_parent() {
     c.set_parent(HWND + 2, 9);
     // VIEW+1 은 아직 안 붙었고, VIEW+2 는 다른 최상위 창, 0xdead 는 모르는 값
     let plan = c.restack(TOP, 9, &[VIEW + 1, VIEW, VIEW + 2, 0xdead, VIEW], true);
-    assert_eq!(plan, vec![Restack { view: VIEW, below: 0 }]);
+    assert_eq!(plan, vec![Restack { view: VIEW, sibling: 0 }]);
     assert!(c.restack(TOP, 0, &[VIEW], true).is_empty(), "부모 id 0 이면 없음");
 }
 

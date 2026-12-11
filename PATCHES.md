@@ -224,21 +224,24 @@ Windows의 UAC는 일반 실행 토큰에서 Administrators를 deny-only로 바�
 
 **원인**: X11은 남의 창에 바로 그리지만 Wayland 버퍼는 프로세스 안에만 있다. win32u는 이런 창의 DC에 그릴 표면을 주지 않았다.
 
-**수정** — 구조는 GE-Proton11-6 이 쓰는 wine-wineland(Erhan Bilgili, 브랜치 `wineland_20260713-reorg`)의 hwnd_dmabuf 다리를 따랐다 (`winewayland, win32u: Add cross-process dmabuf compositing`, `win32u: Forward foreign GDI window surfaces on Wayland`). GPU(dmabuf) 생산자, 호스트 그림 보존(punch-through), 다른 프로세스의 owned 팝업은 가져오지 않았다.
-- wineserver (`server/window.c`, `protocol.def` 끝에 요청 4개, 프로토콜 973): 창마다 소켓쌍 채널을 두고, 생산자(`hwnd_dmabuf_get_channel`/`release_channel`)와 최상위 창 프로세스만 가져갈 수 있는 수신자 끝(`hwnd_dmabuf_claim_channel`)을 준다. `hwnd_list_dmabuf_frames` 는 최상위 창 아래에서 다른 프로세스가 그리는 창을 위→아래 순으로, 최상위 client 기준 좌표와 보이는 영역(창 영역·형제 가림 반영)과 함께 돌려준다. 요청을 끝에 붙여 다시 빌드하지 않는 모듈의 요청 번호는 그대로다 (ntdll·wineserver 는 0001 이 함께 빌드).
+**수정** — 구조는 GE-Proton11-6 이 쓰는 wine-wineland(Erhan Bilgili, 브랜치 `wineland_20260713-reorg`)의 hwnd_dmabuf 다리를 따랐다 (`winewayland, win32u: Add cross-process dmabuf compositing`, `win32u: Forward foreign GDI window surfaces on Wayland`). GPU(dmabuf) 생산자와 다른 프로세스의 owned 팝업은 가져오지 않았다. 호스트 그림 보존(punch-through)은 아래처럼 직접 구현했다.
+- wineserver (`server/window.c`, `protocol.def` 끝에 요청 5개, 프로토콜 974): 창마다 소켓쌍 채널을 두고, 생산자(`hwnd_dmabuf_get_channel`/`release_channel`)와 최상위 창 프로세스만 가져갈 수 있는 수신자 끝(`hwnd_dmabuf_claim_channel`)을 준다. `hwnd_list_dmabuf_frames` 는 최상위 창 아래에서 다른 프로세스가 그리는 창을 위→아래 순으로, 최상위 client 기준 좌표와 보이는 영역(창 영역·형제 가림 반영)과 함께 돌려준다. 요청을 끝에 붙여 다시 빌드하지 않는 모듈의 요청 번호는 그대로다 (ntdll·wineserver 는 0001 이 함께 빌드).
 - `include/wine/hwnd_dmabuf.h`: release 구조체와 서버 요청 래퍼. 설명자·목록 구조체는 `protocol.def` (GE 와 같은 배치).
 - `dlls/win32u/dce.c`: 최상위 창이 다른 프로세스인 창의 client DC 에 드라이버가 표면을 준다 (`window_surface_set_foreign_provider`, window DC 는 제외). `window_surface_register_foreign` 으로 그 표면을 idle flush 목록에 넣어, 수신자가 슬롯을 늦게 돌려줘 못 보낸 프레임을 다시 보낸다.
 - `hwnd_frames.c` 생산자: 창마다 공유 메모리 슬롯 3개, 설명자와 슬롯 fd 를 `SCM_RIGHTS` 로 보내고 최상위 창을 깨운다 (`WM_WAYLAND_FRAMES_WAKE`). 크기가 바뀌면 새 표면(새 생산자 id·세대)을 만든다.
 - `hwnd_frames.c` 수신자: 깨우거나 최상위 창이 reconfigure 할 때 서버 목록을 받아 창마다 입력을 받지 않는 `wl_subsurface`(+ viewport)에 슬롯을 `wl_shm` 버퍼로 얹고, 컴포지터가 놓으면 슬롯을 돌려준다. 붙이기 전에 밀린 프레임은 DROPPED, 사라진 창은 ORPHANED 로 돌려준다.
 - 판정은 `winewayland-rs` `frames.rs` ([rust/PATCHES.md](rust/PATCHES.md)). C 는 소켓·section·Wayland 호출만 한다.
+- **punch-through** (`window_surface.c`, `hwnd_frames.c`, `window.c`·`waylanddrv.h` 는 0010): view 의 `wl_subsurface` 는 부모 표면 **아래**에 `place_below` 로 둔다. 서버가 `hwnd_dmabuf_get_visible_region`(protocol 974)으로 준 창의 보이는 영역(형제 가림·최상위 client 기준)을 `frames.rs` `view_holes` 가 부모 표면 좌표 구멍으로 바꾸고, 부모의 window surface flush 가 그 구멍을 ARGB 투명(0)으로 뚫는다. 창 표면 버퍼는 늘 ARGB 이고(XRGB 로 첫 커밋을 한 표면이 나중에 ARGB 로 바뀌면 niri 가 그 아래 창을 계속 안 그린다), 불투명 영역은 `wl_surface.set_opaque_region`(표면 전체에서 구멍을 뺀 것)으로 알린다 (`set_window_surface_opaque_region`; 레이어드·모양 있는 창은 알파가 있어 지정하지 않음). 구멍이 바뀌면(버전) 전체를 다시 복사하고, 최상위 창 스레드가 idle 일 때 flush 하도록 표면을 dirty 로 표시한다 (`wayland_window_surface_invalidate`). 호스트가 자식 위에 그린 GDI 그림(자식이 가리지 않는 부분)과 같은 프로세스 자식 창이 형제 순서대로 보인다.
 - 커서(`wayland_pointer.c`, 0009): 다른 프로세스의 커서 핸들은 읽을 수 없어서, 포인터 아래 창에 커서 모양을 물어본다.
+
+**주의**: Wine 의 `TRACE` 인자는 채널이 꺼지면 평가되지 않는다. 생산자 id 를 만드는 호출(`winewayland_frames_producer_channel_opened`)이 `TRACE` 인자 안에 있어서, `WINEDEBUG` 없이는 id 가 0 이라 수신자가 모든 프레임을 버렸다 (고침: 호출을 밖으로 뺌).
 
 **Wayland 프로토콜**: 2026-12-08 첫 시험에서 서버 목록 버그로 같은 창이 여러 번 와 `wl_subsurface.place_above(자기 자신)` 이 나갔고, smithay 0.7.0 이 프로토콜 오류 대신 패닉해 niri 가 죽었다 (smithay 쪽 보고서는 `.cache/handoff/smithay-subsurface-reorder-panic.md`). 지금은 쌓기 요청을 `frames.rs` 가 만들어 기준이 늘 부모이거나 같은 부모에 붙은 다른 view 이고, 같은 창이 두 번 오면 건너뛴다. `wp_viewport.set_source` 는 고정소수점으로 계산해 늘 버퍼 안에 있다. 단위 테스트로 고정.
 
-**한계**: 호스트가 자식 위에 그린 GDI 그림은 가려진다 (자식이 위). 불투명만 된다. GPU 로 그리는 생산자는 지원하지 않는다. 웹의 사용자 지정 커서는 화살표로 보인다.
+**한계**: 자식 창이 반투명(알파)이면 합성되지 않는다 (불투명만). 구멍이 많은 창(32개 초과, 최상위 전체 256개 초과)은 경계 사각형으로 뭉쳐 그 사이 호스트 그림이 가려질 수 있다. GPU 로 그리는 생산자는 지원하지 않는다. 웹의 사용자 지정 커서는 화살표로 보인다.
 
 **WebView2**: GPU 그리기는 되지 않는다. 시험한 prefix에서는 `msedgewebview2.exe`에만 내장 `dxgi`·`d3d11`·`d3d10core`를
-쓰도록 DllOverrides를 따로 넣었다 (prefix 설정이며 패치에 들어 있지 않다). GPU 경로가 실패한 뒤 소프트웨어 그리기로 넘어가서 처음 뜨는 데 오래 걸린다.
+쓰도록 DllOverrides(`HKCU\Software\Wine\AppDefaults\msedgewebview2.exe\DllOverrides`)를 넣는다. 패치가 아니라 prefix 설정이고, `scripts/gen-prefix-reg.py` 가 만들어 wiku 가 prefix 에 적용한다. GPU 경로가 실패한 뒤 소프트웨어 그리기로 넘어가서 처음 뜨는 데 오래 걸린다.
 
 **확인** (2026-12-08, 중첩 niri 안에서): 1·2·3 프로세스가 자식 창에 그리는 시험 프로그램 6칸 표시와 크기 조절, 교보eBook 로그인 창 표시 (0010 의 고정 크기 판정과 함께). 로그는 `WINEDEBUG=+waylanddrv` (`producer_flush`, `wayland_frames_update`).
 
@@ -285,6 +288,7 @@ nixpkgs의 DXVK 버전이 바뀌면 이 패치를 새 버전에 맞춰 다시 �
   `Helvetica Neue` → Malgun Gothic: LINE 설치기가 요청하고 `GetGlyphIndices`로 그려서 FontLink가 안 먹는다).
 - `FontLink`: Tahoma, Segoe UI, Arial 등 한글이 없는 서양 UI 폰트에 한글 폴백 (GDI용).
 - `HKCU\Software\Wine\Explorer\ShowSystray=0`: explorer의 대체 트레이 창 끄기 (0007이 바로 보낸다).
+- `HKCU\Software\Wine\AppDefaults\msedgewebview2.exe\DllOverrides`: `dxgi`·`d3d11`·`d3d10core` = builtin (WebView2 의 GPU 프로세스가 DXVK 대신 내장 dxgi 를 쓰도록. wiku 의 전역 DXVK 토글보다 앱별 설정이 우선).
 
 Wayland 드라이버(`Graphics=wayland`), DXVK DllOverrides, winemenubuilder 끄기는 wiku 토글이 이 파일 **다음에** 적용한다.
 이 스크립트를 고치면 다음 실행 때 자동으로 다시 적용된다 (개발 셸에서는 `nix develop`을 다시 할 것).
