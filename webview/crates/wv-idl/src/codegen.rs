@@ -15,7 +15,7 @@
 //!     pub mod pfn  { pub type get_IsVisible = unsafe extern "system" fn(this: *mut c_void, isVisible: *mut BOOL) -> HRESULT; … }
 //! }
 //! pub static DECLS: [(&str, &str); M];   // 전역 선언 번호 → (인터페이스, 메서드)
-//! pub static STUBS: [StubFn; M];         // 전역 선언 번호 → 이름을 찍고 E_NOTIMPL 을 돌려주는 함수
+//! pub fn stub_addr(k) -> usize;          // 전역 선언 번호 → 실제 시그니처의 미구현 stub (이름 기록 후 E_NOTIMPL)
 //! ```
 //! 같은 사슬 안에서 이름이 겹치면 뒤의 것에 `_2`, `_3` … 을 붙인다.
 
@@ -138,13 +138,22 @@ pub fn generate(idl: &Idl) -> Result<String, String> {
     }
 
     // 전역 선언 번호: IUnknown 3개 + IDL 의 모든 메서드
-    let mut decls: Vec<(String, String)> =
-        ["QueryInterface", "AddRef", "Release"].iter().map(|m| ("IUnknown".to_string(), m.to_string())).collect();
+    // (인터페이스, 메서드, this 뒤 인자 타입들). 미구현 stub 은 실제 시그니처로 만든다:
+    // x86 stdcall 은 피호출자가 스택을 정리하므로 인자 크기가 맞아야 한다.
+    let mut decls: Vec<(String, String, Vec<String>)> = ["QueryInterface", "AddRef", "Release"]
+        .iter()
+        .map(|m| ("IUnknown".to_string(), m.to_string(), Vec::new()))
+        .collect();
     let mut decl_of: HashMap<(&str, usize), usize> = HashMap::new();
     for i in &idl.interfaces {
         for (k, m) in i.methods.iter().enumerate() {
             decl_of.insert((i.name.as_str(), k), decls.len());
-            decls.push((i.name.clone(), m.c_name()));
+            let tys = m
+                .params
+                .iter()
+                .map(|p| cx.rust_type(&p.ty).map_err(|e| format!("{}::{}: {e}", i.name, m.name)))
+                .collect::<Result<Vec<_>, _>>()?;
+            decls.push((i.name.clone(), m.c_name(), tys));
         }
     }
 
@@ -226,14 +235,23 @@ pub fn generate(idl: &Idl) -> Result<String, String> {
 
     writeln!(o, "pub const N_DECLS: usize = {};", decls.len()).unwrap();
     o.push_str("pub static DECLS: [(&str, &str); N_DECLS] = [\n");
-    for (i, m) in &decls {
+    for (i, m, _) in &decls {
         writeln!(o, "    (\"{i}\", \"{m}\"),").unwrap();
     }
-    o.push_str("];\npub static STUBS: [StubFn; N_DECLS] = [\n");
-    for k in 0..decls.len() {
-        writeln!(o, "    stub::<{k}>,").unwrap();
-    }
     o.push_str("];\n");
+    // 미구현 stub: 선언 번호 K 마다 실제 시그니처로, 몸체는 crate::stub_hit(K)
+    for (k, (_, _, tys)) in decls.iter().enumerate() {
+        let mut args = String::from("_this: *mut c_void");
+        for (n, t) in tys.iter().enumerate() {
+            write!(args, ", _a{n}: {t}").unwrap();
+        }
+        writeln!(o, "unsafe extern \"system\" fn stub_{k}({args}) -> HRESULT {{ crate::stub_hit({k}) }}").unwrap();
+    }
+    o.push_str("/// 선언 번호 → 미구현 stub 주소\npub fn stub_addr(k: usize) -> usize {\n    match k {\n");
+    for k in 0..decls.len() {
+        writeln!(o, "        {k} => stub_{k} as *const () as usize,").unwrap();
+    }
+    o.push_str("        _ => 0,\n    }\n}\n");
     Ok(o)
 }
 

@@ -124,6 +124,31 @@
         name = "miku-unpatched";
         inherit (winemiku) dxvk;
       });
+
+      webviewShell =
+        cross: arch:
+        let
+          T = lib.toUpper arch;
+        in
+        pkgs.mkShell {
+          nativeBuildInputs = [
+            pkgs.git
+            cross.buildPackages.rustc
+            cross.buildPackages.gcc
+            pkgs.cargo
+            pkgs.clippy
+            pkgs.rustfmt
+            pkgs.rust-analyzer
+            pkgs.pkg-config
+          ];
+          # mingw pthread 는 Windows 대상 링크에만 (buildInputs 에 두면 리눅스 링크에 섞인다)
+          "CARGO_TARGET_${T}_PC_WINDOWS_GNU_LINKER" = "${arch}-w64-mingw32-gcc";
+          "CARGO_TARGET_${T}_PC_WINDOWS_GNU_RUSTFLAGS" = "-L native=${cross.windows.pthreads}/lib";
+          WV_TARGET = "${arch}-pc-windows-gnu";
+          shellHook = ''
+            source ${./scripts/dev.sh}
+          '';
+        };
     in
     {
       packages.${system} = {
@@ -162,25 +187,10 @@
         });
 
         # WebView2 → WebKit 번역 계층 개발 셸 (webview/):
-        # Windows PE DLL(x86_64-pc-windows-gnu)과 리눅스 호스트를 같은 cargo 로 빌드한다
-        webview = pkgs.mkShell {
-          nativeBuildInputs = [
-            pkgs.git
-            pkgs.pkgsCross.mingwW64.buildPackages.rustc
-            pkgs.pkgsCross.mingwW64.buildPackages.gcc
-            pkgs.cargo
-            pkgs.clippy
-            pkgs.rustfmt
-            pkgs.rust-analyzer
-            pkgs.pkg-config
-          ];
-          # mingw pthread 는 Windows 대상 링크에만 (buildInputs 에 두면 리눅스 링크에 섞인다)
-          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER = "x86_64-w64-mingw32-gcc";
-          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS = "-L native=${pkgs.pkgsCross.mingwW64.windows.pthreads}/lib";
-          shellHook = ''
-            source ${./scripts/dev.sh}
-          '';
-        };
+        # Windows PE DLL 과 리눅스 쪽을 같은 cargo 로 빌드한다. 32비트 앱(교보 등)용 DLL 은 webview32 에서
+        # (mingw rustc 는 대상 하나의 std 만 가지므로 셸을 나눈다)
+        webview = webviewShell pkgs.pkgsCross.mingwW64 "x86_64";
+        webview32 = webviewShell pkgs.pkgsCross.mingw32 "i686";
 
         # 경량 개발 셸: patches/ 변경 시 wine-miku-modules 재빌드 없이 Rust 테스트·wm-build 즉시 실행
         rust = wine-vanilla.overrideAttrs (o: {

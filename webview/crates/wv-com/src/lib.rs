@@ -18,17 +18,16 @@ pub use types::*;
 
 #[allow(non_snake_case, non_camel_case_types, non_upper_case_globals, dead_code, clippy::all)]
 pub mod wv2 {
-    use crate::stub;
     use crate::types::*;
     include!(concat!(env!("OUT_DIR"), "/webview2.rs"));
 }
 
-/// 구현하지 않은 메서드. 처음 불릴 때만 기록한다 (같은 메서드를 반복 호출하는 앱이 많다).
-pub unsafe extern "system" fn stub<const K: usize>(_this: *mut c_void) -> HRESULT {
+/// 구현하지 않은 메서드 (생성된 stub_K 가 부른다). 처음 불릴 때만 기록한다 (같은 메서드를 반복 호출하는 앱이 많다).
+pub fn stub_hit(k: usize) -> HRESULT {
     static SEEN: OnceLock<std::sync::Mutex<std::collections::HashSet<usize>>> = OnceLock::new();
     let seen = SEEN.get_or_init(Default::default);
-    if seen.lock().map(|mut s| s.insert(K)).unwrap_or(false) {
-        let (i, m) = wv2::DECLS[K];
+    if seen.lock().map(|mut s| s.insert(k)).unwrap_or(false) {
+        let (i, m) = wv2::DECLS[k];
         wvlog!("미구현 {i}::{m}");
     }
     E_NOTIMPL
@@ -50,7 +49,7 @@ pub trait Class: Sized + 'static {
 
 /// vtable 만들기 ([`com_class!`] 가 부른다)
 pub fn build_vtable<T: Class>() -> &'static [usize] {
-    let mut vt: Vec<usize> = T::DECL.iter().map(|&d| wv2::STUBS[d as usize] as usize).collect();
+    let mut vt: Vec<usize> = T::DECL.iter().map(|&d| wv2::stub_addr(d as usize)).collect();
     vt[0] = qi::<T> as *const () as usize;
     vt[1] = add_ref::<T> as *const () as usize;
     vt[2] = release::<T> as *const () as usize;

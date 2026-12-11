@@ -84,8 +84,3 @@ pub const E_OUTOFMEMORY: HRESULT = 0x8007_000Eu32 as i32;
 pub const E_INVALIDARG: HRESULT = 0x8007_0057u32 as i32;
 
 pub const IID_IUNKNOWN: GUID = GUID::from_u128(0x00000000_0000_0000_c000_000000000046);
-
-/// 미구현 슬롯에 들어가는 함수 (인자는 this 하나만 받는다).
-/// x64 는 호출자가 스택을 정리하므로 실제 인자 수가 달라도 안전하다.
-/// x86 stdcall 은 피호출자가 정리하므로, 32비트 빌드에서는 stub 을 인자 크기별로 따로 만들어야 한다 (지금은 x64 만).
-pub type StubFn = unsafe extern "system" fn(*mut c_void) -> HRESULT;
