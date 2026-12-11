@@ -12,9 +12,11 @@
 mod props;
 mod args;
 mod controller;
+mod cookies;
 mod entry;
 mod env;
 mod host;
+mod profile;
 mod settings;
 mod surface;
 mod ui;

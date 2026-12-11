@@ -21,6 +21,8 @@ macro_rules! log {
     ($($t:tt)*) => { eprintln!("wm-webview-host[{}]: {}", std::process::id(), format_args!($($t)*)) };
 }
 
+mod cookies;
+
 /// `window.chrome.webview` 흉내 (문서 시작 때 모든 프레임에)
 const POLYFILL: &str = r#"(function () {
   if (window.chrome && window.chrome.webview) return;
@@ -353,6 +355,10 @@ fn handle(m: ToHost) {
                 // TODO(2단계): WPEInputMethodContext
             }
             ToHost::FrameDone { view, seq } => frame_done(view, seq),
+            ToHost::GetCookies { view, req, uri } => cookies::get(view, req, &uri),
+            ToHost::SetCookie { cookie, .. } => cookies::set(&cookie),
+            ToHost::DeleteCookies { name, uri, domain, path, .. } => cookies::delete(name, &uri, domain, path),
+            ToHost::DeleteAllCookies { .. } => cookies::delete(String::new(), "", String::new(), String::new()),
         }
     }
 }

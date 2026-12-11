@@ -64,6 +64,28 @@ pub enum ToHost {
     ImePreedit { view: ViewId, text: String, cursor: u32 },
     ImeCommit { view: ViewId, text: String },
     FrameDone { view: ViewId, seq: u64 },
+    /// 그 URI 로 보낼 쿠키들 → ToClient::Cookies. uri 가 비면 모든 쿠키
+    GetCookies { view: ViewId, req: u64, uri: String },
+    /// 추가 또는 같은 (이름, 도메인, 경로) 덮어쓰기
+    SetCookie { view: ViewId, cookie: Cookie },
+    /// 조건에 맞는 쿠키 삭제. 빈 문자열은 조건 없음. uri 는 그 URI 로 보내지는 쿠키만
+    DeleteCookies { view: ViewId, name: String, uri: String, domain: String, path: String },
+    DeleteAllCookies { view: ViewId },
+}
+
+/// 쿠키 (WebView2 ICoreWebView2Cookie 와 같은 뜻)
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Cookie {
+    pub name: String,
+    pub value: String,
+    pub domain: String,
+    pub path: String,
+    /// 유닉스 초. 세션 쿠키는 -1
+    pub expires: f64,
+    pub http_only: bool,
+    pub secure: bool,
+    /// COREWEBVIEW2_COOKIE_SAME_SITE_KIND (NONE=0, LAX=1, STRICT=2), libsoup 의 SoupSameSitePolicy 와 같다
+    pub same_site: u32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -84,6 +106,7 @@ pub enum ToClient {
     WindowCloseRequested { view: ViewId },
     Cursor { view: ViewId, name: String },
     ProcessFailed { view: ViewId, reason: String },
+    Cookies { view: ViewId, req: u64, cookies: Vec<Cookie> },
 }
 
 // ---- 부호화 ----
@@ -112,6 +135,22 @@ impl W {
     fn str(&mut self, s: &str) {
         self.u32(s.len() as u32);
         self.0.extend_from_slice(s.as_bytes());
+    }
+    fn cookie(&mut self, c: &Cookie) {
+        self.str(&c.name);
+        self.str(&c.value);
+        self.str(&c.domain);
+        self.str(&c.path);
+        self.f64(c.expires);
+        self.bool(c.http_only);
+        self.bool(c.secure);
+        self.u32(c.same_site);
+    }
+    fn cookies(&mut self, v: &[Cookie]) {
+        self.u32(v.len() as u32);
+        for c in v {
+            self.cookie(c);
+        }
     }
 }
 
@@ -154,6 +193,25 @@ impl R<'_> {
     fn str(&mut self) -> io::Result<String> {
         let n = self.u32()? as usize;
         String::from_utf8(self.take(n)?.to_vec()).map_err(|_| bad("UTF-8 아님"))
+    }
+    fn cookie(&mut self) -> io::Result<Cookie> {
+        Ok(Cookie {
+            name: self.str()?,
+            value: self.str()?,
+            domain: self.str()?,
+            path: self.str()?,
+            expires: self.f64()?,
+            http_only: self.bool()?,
+            secure: self.bool()?,
+            same_site: self.u32()?,
+        })
+    }
+    fn cookies(&mut self) -> io::Result<Vec<Cookie>> {
+        let n = self.u32()? as usize;
+        if n > 100_000 {
+            return Err(bad("쿠키가 너무 많음"));
+        }
+        (0..n).map(|_| self.cookie()).collect()
     }
     fn mouse_kind(&mut self) -> io::Result<MouseKind> {
         Ok(match self.u8()? {
@@ -222,6 +280,8 @@ macro_rules! messages {
     (@w $w:ident, bool, $f:ident) => { $w.bool(*$f) };
     (@w $w:ident, str, $f:ident) => { $w.str($f) };
     (@w $w:ident, kind, $f:ident) => { $w.u8(*$f as u8) };
+    (@w $w:ident, cookie, $f:ident) => { $w.cookie($f) };
+    (@w $w:ident, cookies, $f:ident) => { $w.cookies($f) };
     (@r $r:ident, u32) => { $r.u32()? };
     (@r $r:ident, i32) => { $r.i32()? };
     (@r $r:ident, u64) => { $r.u64()? };
@@ -229,6 +289,8 @@ macro_rules! messages {
     (@r $r:ident, bool) => { $r.bool()? };
     (@r $r:ident, str) => { $r.str()? };
     (@r $r:ident, kind) => { $r.mouse_kind()? };
+    (@r $r:ident, cookie) => { $r.cookie()? };
+    (@r $r:ident, cookies) => { $r.cookies()? };
 }
 
 messages!(ToHost {
@@ -258,6 +320,10 @@ messages!(ToHost {
     24 ImePreedit { view: u32, text: str, cursor: u32 }
     25 ImeCommit { view: u32, text: str }
     26 FrameDone { view: u32, seq: u64 }
+    27 GetCookies { view: u32, req: u64, uri: str }
+    28 SetCookie { view: u32, cookie: cookie }
+    29 DeleteCookies { view: u32, name: str, uri: str, domain: str, path: str }
+    30 DeleteAllCookies { view: u32 }
 });
 
 messages!(ToClient {
@@ -276,6 +342,7 @@ messages!(ToClient {
     13 WindowCloseRequested { view: u32 }
     14 Cursor { view: u32, name: str }
     15 ProcessFailed { view: u32, reason: str }
+    16 Cookies { view: u32, req: u64, cookies: cookies }
 });
 
 #[cfg(test)]
@@ -301,6 +368,8 @@ mod tests {
         round_host(ToHost::ImeCommit { view: 1, text: "한글 입력".into() });
         round_host(ToHost::Navigate { view: 1, nav: u64::MAX, uri: "https://예시.한국/".into() });
         round_client(ToClient::Frame { view: 1, seq: 7, shm: "/dev/shm/x".into(), width: 800, height: 600, stride: 3200 });
+        round_host(ToHost::SetCookie { view: 1, cookie: Cookie { name: "accessToken".into(), value: "x=y".into(), domain: ".kyobobook.co.kr".into(), path: "/".into(), expires: -1.0, http_only: true, secure: true, same_site: 1 } });
+        round_client(ToClient::Cookies { view: 1, req: 3, cookies: vec![Cookie::default(), Cookie { name: "a".into(), expires: 1.7e9, ..Default::default() }] });
         round_client(ToClient::NavigationCompleted { view: 2, nav: 5, success: false, http_status: 404, error: -3 });
     }
 

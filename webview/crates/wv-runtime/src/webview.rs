@@ -36,6 +36,7 @@ pub struct WebView {
     next_script: Cell<u64>,
     next_req: Cell<u64>,
     script_handlers: RefCell<HashMap<u64, ComPtr>>,
+    cookie_handlers: RefCell<HashMap<u64, ComPtr>>,
     scripts: RefCell<Vec<(String, String)>>,
     host_objects: RefCell<Vec<String>>,
     resource_filters: RefCell<Vec<(String, COREWEBVIEW2_WEB_RESOURCE_CONTEXT)>>,
@@ -80,6 +81,7 @@ impl WebView {
             next_script: Cell::new(1),
             next_req: Cell::new(1),
             script_handlers: Default::default(),
+            cookie_handlers: Default::default(),
             scripts: Default::default(),
             host_objects: Default::default(),
             resource_filters: Default::default(),
@@ -115,6 +117,31 @@ impl WebView {
     pub fn set_zoom(this: *mut c_void, zoom: f64) {
         let w = me(this);
         w.send(ToHost::SetZoom { view: w.view, zoom });
+    }
+
+    /// 쿠키 관리자 등 다른 객체가 이 WebView 의 연결로 보낼 때
+    pub fn host_send(this: *mut c_void, f: impl FnOnce(ViewId) -> ToHost) {
+        let w = me(this);
+        if w.conn.is_some() {
+            w.send(f(w.view));
+        }
+    }
+
+    /// 쿠키 조회. 결과(ToClient::Cookies)가 오면 처리기에 CookieList 를 넘긴다. 엔진이 없으면 빈 목록
+    pub fn get_cookies(this: *mut c_void, uri: String, handler: ComPtr) {
+        let w = me(this);
+        if w.conn.is_none() {
+            ui::post(move || unsafe {
+                let l = crate::cookies::CookieList::create(Vec::new());
+                com_call!(handler.as_ptr(), ICoreWebView2GetCookiesCompletedHandler, Invoke, S_OK, l);
+                drop(ComPtr::from_owned(l));
+            });
+            return;
+        }
+        let req = w.next_req.get();
+        w.next_req.set(req + 1);
+        w.cookie_handlers.borrow_mut().insert(req, handler);
+        w.send(ToHost::GetCookies { view: w.view, req, uri });
     }
 
     fn send(&self, m: ToHost) {
@@ -171,6 +198,8 @@ com_class!(WebView, ICoreWebView2_29, |vt| {
     set!(vt, ICoreWebView2_29, AddWebResourceRequestedFilter, add_resource_filter);
     set!(vt, ICoreWebView2_29, RemoveWebResourceRequestedFilter, remove_resource_filter);
     set!(vt, ICoreWebView2_29, get_Environment, get_environment);
+    set!(vt, ICoreWebView2_29, get_CookieManager, get_cookie_manager);
+    set!(vt, ICoreWebView2_29, get_Profile, get_profile);
     set!(vt, ICoreWebView2_29, SetVirtualHostNameToFolderMapping, set_virtual_host);
     set!(vt, ICoreWebView2_29, ClearVirtualHostNameToFolderMapping, clear_virtual_host);
 });
@@ -181,6 +210,16 @@ unsafe extern "system" fn ok0(_this: *mut c_void) -> HRESULT {
 
 unsafe extern "system" fn get_settings(this: *mut c_void, out: *mut *mut c_void) -> HRESULT {
     out_val(out, me(this).settings.clone().into_raw())
+}
+
+unsafe extern "system" fn get_profile(this: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+    let env = me(this).env.as_ptr();
+    let udf = Obj::<env::Environment>::from_this(env).inner.user_data_folder.borrow().clone();
+    out_val(out, crate::profile::Profile::create(ComPtr::from_borrowed(this).unwrap(), &udf))
+}
+
+unsafe extern "system" fn get_cookie_manager(this: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+    out_val(out, crate::cookies::CookieManager::create(ComPtr::from_borrowed(this).unwrap()))
 }
 
 unsafe extern "system" fn get_environment(this: *mut c_void, out: *mut *mut c_void) -> HRESULT {
@@ -319,7 +358,8 @@ pub fn on_host(conn: u32, m: ToClient) {
         | ToClient::NewWindowRequested { view, .. }
         | ToClient::WindowCloseRequested { view }
         | ToClient::Cursor { view, .. }
-        | ToClient::ProcessFailed { view, .. } => *view,
+        | ToClient::ProcessFailed { view, .. }
+        | ToClient::Cookies { view, .. } => *view,
     };
     let Some(p) = VIEWS.with(|v| v.borrow().get(&(conn, view)).copied()) else { return };
     let this = p as *mut c_void;
@@ -378,6 +418,16 @@ pub fn on_host(conn: u32, m: ToClient) {
         }
         ToClient::Cursor { name, .. } => w.surface.set_cursor(&name),
         ToClient::ProcessFailed { reason, .. } => wvlog!("웹 프로세스 실패 {reason} (ProcessFailed 미구현)"),
+        ToClient::Cookies { req, cookies, .. } => {
+            wvlog!("쿠키 {}개 받음", cookies.len());
+            if let Some(h) = w.cookie_handlers.borrow_mut().remove(&req) {
+                let l = crate::cookies::CookieList::create(cookies);
+                unsafe {
+                    com_call!(h.as_ptr(), ICoreWebView2GetCookiesCompletedHandler, Invoke, S_OK, l);
+                    drop(ComPtr::from_owned(l));
+                }
+            }
+        }
         ToClient::Ready { .. } => {}
     }
 }
