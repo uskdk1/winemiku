@@ -360,7 +360,8 @@ pub fn on_host(conn: u32, m: ToClient) {
         | ToClient::Cursor { view, .. }
         | ToClient::ProcessFailed { view, .. }
         | ToClient::Cookies { view, .. }
-        | ToClient::HostCall { view, .. } => *view,
+        | ToClient::HostCall { view, .. }
+        | ToClient::ImeCursorArea { view, .. } => *view,
     };
     let Some(p) = VIEWS.with(|v| v.borrow().get(&(conn, view)).copied()) else { return };
     let this = p as *mut c_void;
@@ -418,6 +419,7 @@ pub fn on_host(conn: u32, m: ToClient) {
             fire!(w.events, "WindowCloseRequested", ICoreWebView2WindowCloseRequestedEventHandler, this, std::ptr::null_mut())
         }
         ToClient::Cursor { name, .. } => w.surface.set_cursor(&name),
+        ToClient::ImeCursorArea { x, y, width, height, .. } => w.surface.set_ime_area(x, y, width, height),
         ToClient::ProcessFailed { reason, .. } => wvlog!("웹 프로세스 실패 {reason} (ProcessFailed 미구현)"),
         ToClient::HostCall { req, json, .. } => {
             let reply = w.host_objects.handle(&json);

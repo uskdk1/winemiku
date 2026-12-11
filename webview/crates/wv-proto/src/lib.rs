@@ -115,6 +115,8 @@ pub enum ToClient {
     /// 페이지 JS 가 호스트 객체를 불렀다 (동기 XHR 로 기다리는 중). json 은 [`hostobj`] 요청 형식.
     /// DLL 은 HostReply 로 답해야 페이지가 계속된다
     HostCall { view: ViewId, req: u64, json: String },
+    /// 입력 중인 곳(캐럿)의 뷰 기준 사각형. IME 조합·후보 창 위치에 쓴다
+    ImeCursorArea { view: ViewId, x: i32, y: i32, width: i32, height: i32 },
 }
 
 // ---- 부호화 ----
@@ -353,6 +355,7 @@ messages!(ToClient {
     15 ProcessFailed { view: u32, reason: str }
     16 Cookies { view: u32, req: u64, cookies: cookies }
     17 HostCall { view: u32, req: u64, json: str }
+    18 ImeCursorArea { view: u32, x: i32, y: i32, width: i32, height: i32 }
 });
 
 #[cfg(test)]

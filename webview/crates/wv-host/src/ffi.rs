@@ -225,3 +225,9 @@ extern "C" {
     pub fn g_bytes_unref(b: Ptr);
     pub fn g_memory_input_stream_new_from_bytes(b: Ptr) -> Ptr;
 }
+
+// glue.c 입력기 컨텍스트
+extern "C" {
+    pub fn wm_im_set_preedit(view: Ptr, text: *const c_char, cursor: c_uint);
+    pub fn wm_im_commit(view: Ptr, text: *const c_char);
+}

@@ -5,6 +5,7 @@
 
 use crate::host::{z_path, HostConn};
 use std::cell::{Cell, RefCell};
+use std::ffi::c_void;
 use std::rc::Rc;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -22,6 +23,59 @@ const WM_MOUSELEAVE: u32 = 0x02a3;
 const MK_LBUTTON: u32 = 0x0001;
 const MK_RBUTTON: u32 = 0x0002;
 const MK_MBUTTON: u32 = 0x0010;
+
+// IME (imm32). 조합은 Wine 의 IME 가 하고, 우리는 조합·확정 문자열만 호스트(WPE 입력기 컨텍스트)로 넘긴다
+const WM_IME_STARTCOMPOSITION: u32 = 0x010d;
+const WM_IME_ENDCOMPOSITION: u32 = 0x010e;
+const WM_IME_COMPOSITION: u32 = 0x010f;
+const WM_IME_SETCONTEXT: u32 = 0x0281;
+const WM_IME_CHAR: u32 = 0x0286;
+const GCS_COMPSTR: u32 = 0x0008;
+const GCS_CURSORPOS: u32 = 0x0080;
+const GCS_RESULTSTR: u32 = 0x0800;
+const ISC_SHOWUICOMPOSITIONWINDOW: isize = 0x8000_0000u32 as isize;
+const VK_PROCESSKEY: u32 = 0xe5;
+const CFS_POINT: u32 = 0x0002;
+const CFS_EXCLUDE: u32 = 0x0080;
+
+#[repr(C)]
+struct CompositionForm {
+    style: u32,
+    pos: POINT,
+    area: RECT,
+}
+
+#[repr(C)]
+struct CandidateForm {
+    index: u32,
+    style: u32,
+    pos: POINT,
+    area: RECT,
+}
+
+#[link(name = "imm32")]
+extern "system" {
+    fn ImmGetContext(hwnd: HWND) -> *mut c_void;
+    fn ImmReleaseContext(hwnd: HWND, himc: *mut c_void) -> i32;
+    fn ImmGetCompositionStringW(himc: *mut c_void, index: u32, buf: *mut c_void, len: u32) -> i32;
+    fn ImmSetCompositionWindow(himc: *mut c_void, form: *const CompositionForm) -> i32;
+    fn ImmSetCandidateWindow(himc: *mut c_void, form: *const CandidateForm) -> i32;
+}
+
+fn char_index(s: &str, u16_off: u32) -> u32 {
+    conv::utf16_to_char_index(s, u16_off)
+}
+
+/// 조합 문자열 하나 읽기 (GCS_COMPSTR / GCS_RESULTSTR)
+unsafe fn ime_string(himc: *mut c_void, index: u32) -> String {
+    let bytes = ImmGetCompositionStringW(himc, index, std::ptr::null_mut(), 0);
+    if bytes <= 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; bytes as usize / 2];
+    ImmGetCompositionStringW(himc, index, buf.as_mut_ptr() as *mut c_void, bytes as u32);
+    String::from_utf16_lossy(&buf)
+}
 
 struct Frame {
     path: String,
@@ -140,6 +194,27 @@ impl Surface {
             }
         }
         self.send(ToHost::FrameDone { view: self.view, seq });
+    }
+
+    /// 입력 중인 곳(뷰 기준) → IME 조합·후보 창 위치
+    pub fn set_ime_area(&self, x: i32, y: i32, width: i32, height: i32) {
+        let h = self.hwnd.get();
+        if h.is_null() {
+            return;
+        }
+        unsafe {
+            let himc = ImmGetContext(h);
+            if himc.is_null() {
+                return;
+            }
+            let area = RECT { left: x, top: y, right: x + width.max(1), bottom: y + height.max(1) };
+            let comp = CompositionForm { style: CFS_POINT, pos: POINT { x, y }, area };
+            ImmSetCompositionWindow(himc, &comp);
+            // 후보 창은 입력 줄 아래 (입력 줄을 가리지 않게)
+            let cand = CandidateForm { index: 0, style: CFS_EXCLUDE, pos: POINT { x, y: y + height }, area };
+            ImmSetCandidateWindow(himc, &cand);
+            ImmReleaseContext(h, himc);
+        }
     }
 
     pub fn set_cursor(&self, name: &str) {
@@ -328,6 +403,44 @@ pub unsafe fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESU
             });
             Some(0)
         }
+        // IME: 기본 조합 창을 숨긴다 (조합 중 글자는 웹 페이지 안에 그린다)
+        WM_IME_SETCONTEXT => Some(DefWindowProcW(hwnd, msg, wp, lp & !ISC_SHOWUICOMPOSITIONWINDOW)),
+        WM_IME_STARTCOMPOSITION => Some(0),
+        WM_IME_COMPOSITION => {
+            let himc = ImmGetContext(hwnd);
+            if !himc.is_null() {
+                let flags = lp as u32;
+                // 한글 IME 는 한 메시지에 "확정 + 새 조합"을 같이 보낸다: 확정을 먼저
+                if flags & GCS_RESULTSTR != 0 {
+                    let text = ime_string(himc, GCS_RESULTSTR);
+                    if !text.is_empty() {
+                        s.send(ToHost::ImeCommit { view, text });
+                    }
+                }
+                if flags & GCS_COMPSTR != 0 {
+                    let text = ime_string(himc, GCS_COMPSTR);
+                    let cursor = if flags & GCS_CURSORPOS != 0 {
+                        ImmGetCompositionStringW(himc, GCS_CURSORPOS, std::ptr::null_mut(), 0).max(0) as u32
+                    } else {
+                        text.encode_utf16().count() as u32
+                    };
+                    // 커서 위치는 UTF-16 단위 → 글자 단위
+                    let cursor = char_index(&text, cursor);
+                    s.send(ToHost::ImePreedit { view, text, cursor });
+                } else if flags & GCS_RESULTSTR != 0 {
+                    s.send(ToHost::ImePreedit { view, text: String::new(), cursor: 0 });
+                }
+                ImmReleaseContext(hwnd, himc);
+            }
+            Some(0) // DefWindowProc 로 넘기면 WM_IME_CHAR → WM_CHAR 로 한 번 더 들어간다
+        }
+        WM_IME_ENDCOMPOSITION => {
+            s.send(ToHost::ImePreedit { view, text: String::new(), cursor: 0 });
+            Some(0)
+        }
+        WM_IME_CHAR => Some(0),
+        // IME 가 처리한 키는 웹 페이지에 보내지 않는다 (조합 결과는 위에서 따로 온다)
+        WM_KEYDOWN | WM_KEYUP if wp as u32 == VK_PROCESSKEY => Some(0),
         WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
             let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
             let vk = wp as u32;

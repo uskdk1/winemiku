@@ -113,6 +113,18 @@ pub fn cursor_to_idc(name: &str) -> u16 {
     }
 }
 
+/// UTF-16 단위 위치 → 글자(char) 단위 위치 (IME 커서: Windows 는 UTF-16, WPE 는 글자)
+pub fn utf16_to_char_index(s: &str, u16_off: u32) -> u32 {
+    let mut n = 0u32;
+    for (i, c) in s.chars().enumerate() {
+        if n >= u16_off {
+            return i as u32;
+        }
+        n += c.len_utf16() as u32;
+    }
+    s.chars().count() as u32
+}
+
 /// %XX 풀기 (UTF-8 이 아니면 None)
 pub fn percent_decode(s: &str) -> Option<String> {
     let b = s.as_bytes();
@@ -271,6 +283,14 @@ mod tests {
         assert_eq!(scancode_to_keycode(0x1e, false), 38); // A → KEY_A(30)+8
         assert_eq!(scancode_to_keycode(0x4b, true), 113); // Left → KEY_LEFT(105)+8
         assert_eq!(scancode_to_keycode(0, false), 0);
+    }
+
+    #[test]
+    fn ime_cursor() {
+        assert_eq!(utf16_to_char_index("한글", 1), 1);
+        assert_eq!(utf16_to_char_index("a😀b", 3), 2); // 😀 는 UTF-16 두 단위
+        assert_eq!(utf16_to_char_index("가", 9), 1);
+        assert_eq!(utf16_to_char_index("", 0), 0);
     }
 
     #[test]

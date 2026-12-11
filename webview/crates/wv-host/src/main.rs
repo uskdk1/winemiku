@@ -386,8 +386,17 @@ fn handle(m: ToHost) {
                     dispatch(wpe, e);
                 }
             }
-            ToHost::ImePreedit { .. } | ToHost::ImeCommit { .. } => {
-                // TODO(2단계): WPEInputMethodContext
+            ToHost::ImePreedit { view, text, cursor } => {
+                if let Some((_, wpe)) = view_ptrs(view) {
+                    let s = c(&text);
+                    wm_im_set_preedit(wpe, s.as_ptr(), cursor);
+                }
+            }
+            ToHost::ImeCommit { view, text } => {
+                if let Some((_, wpe)) = view_ptrs(view) {
+                    let s = c(&text);
+                    wm_im_commit(wpe, s.as_ptr());
+                }
             }
             ToHost::FrameDone { view, seq } => frame_done(view, seq),
             ToHost::GetCookies { view, req, uri } => cookies::get(view, req, &uri),
@@ -780,6 +789,14 @@ fn frame_done(id: ViewId, _seq: u64) {
     .flatten();
     if let Some((px, w, h)) = pending {
         write_frame(id, &px, w, h);
+    }
+}
+
+/// glue.c 입력기 컨텍스트: 입력 중인 곳의 사각형
+#[no_mangle]
+pub unsafe extern "C" fn wm_rs_im_cursor_area(wpe: Ptr, x: c_int, y: c_int, width: c_int, height: c_int) {
+    if let Some(id) = with(|h| h.by_wpe.get(&(wpe as usize)).copied()).flatten() {
+        send(ToClient::ImeCursorArea { view: id, x, y, width, height });
     }
 }
 

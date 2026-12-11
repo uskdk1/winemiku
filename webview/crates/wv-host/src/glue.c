@@ -33,10 +33,127 @@ static void set_cursor_from_name(WPEView *view, const char *name)
     wm_rs_cursor(view, name);
 }
 
+/* ---- 입력기 컨텍스트 ----
+ * 조합은 Windows 쪽 IME(Wine)가 하고, 결과(조합 중 문자열·확정 문자열)를 DLL 이 보내 온다.
+ * 이 컨텍스트는 그 값을 보관하고 WebKit 이 듣는 시그널만 발생시킨다 (키 이벤트는 거르지 않는다).
+ * headless 디스플레이에는 create_input_method_context 가 없어 "입력기 없음"이 쓰이므로 끼워 넣는다. */
+
+extern void wm_rs_im_cursor_area(WPEView *view, int x, int y, int width, int height);
+
+typedef struct {
+    WPEInputMethodContext parent;
+    char *preedit;
+    guint cursor;
+    gboolean active;
+} WmIm;
+typedef struct {
+    WPEInputMethodContextClass parent_class;
+} WmImClass;
+
+G_DEFINE_TYPE(WmIm, wm_im, WPE_TYPE_INPUT_METHOD_CONTEXT)
+
+static void wm_im_get_preedit_string(WPEInputMethodContext *ctx, gchar **text, GList **underlines, guint *cursor)
+{
+    WmIm *im = (WmIm *)ctx;
+    const char *s = im->preedit ? im->preedit : "";
+    if (text)
+        *text = g_strdup(s);
+    if (underlines) {
+        glong n = g_utf8_strlen(s, -1);
+        *underlines = n ? g_list_append(NULL, wpe_input_method_underline_new(0, (guint)n)) : NULL;
+    }
+    if (cursor)
+        *cursor = im->cursor;
+}
+
+static gboolean wm_im_filter_key_event(WPEInputMethodContext *ctx, WPEEvent *event)
+{
+    (void)ctx;
+    (void)event;
+    return FALSE;
+}
+
+static void wm_im_set_cursor_area(WPEInputMethodContext *ctx, int x, int y, int w, int h)
+{
+    WPEView *view = wpe_input_method_context_get_view(ctx);
+    if (view)
+        wm_rs_im_cursor_area(view, x, y, w, h);
+}
+
+static void wm_im_finalize(GObject *obj)
+{
+    g_free(((WmIm *)obj)->preedit);
+    G_OBJECT_CLASS(wm_im_parent_class)->finalize(obj);
+}
+
+static void wm_im_class_init(WmImClass *klass)
+{
+    G_OBJECT_CLASS(klass)->finalize = wm_im_finalize;
+    WPEInputMethodContextClass *ic = WPE_INPUT_METHOD_CONTEXT_CLASS(klass);
+    ic->get_preedit_string = wm_im_get_preedit_string;
+    ic->filter_key_event = wm_im_filter_key_event;
+    ic->set_cursor_area = wm_im_set_cursor_area;
+}
+
+static void wm_im_init(WmIm *im)
+{
+    (void)im;
+}
+
+static WPEInputMethodContext *create_input_method_context(WPEDisplay *display, WPEView *view)
+{
+    (void)display;
+    WPEInputMethodContext *ctx = g_object_new(wm_im_get_type(), "view", view, NULL);
+    /* 뷰 → 컨텍스트 (Rust 가 뷰로 찾는다). 컨텍스트 수명은 WebKit 이 쥔다 */
+    g_object_set_data(G_OBJECT(view), "wm-im", ctx);
+    return ctx;
+}
+
+static WmIm *im_of(WPEView *view)
+{
+    return view ? (WmIm *)g_object_get_data(G_OBJECT(view), "wm-im") : NULL;
+}
+
+/* 조합 중 문자열 (빈 문자열이면 조합 끝). cursor 는 글자 단위 */
+void wm_im_set_preedit(WPEView *view, const char *text, guint cursor)
+{
+    WmIm *im = im_of(view);
+    if (!im)
+        return;
+    gboolean empty = !text || !*text;
+    if (empty && !im->active)
+        return;
+    if (!im->active) {
+        im->active = TRUE;
+        g_signal_emit_by_name(im, "preedit-started");
+    }
+    g_free(im->preedit);
+    im->preedit = g_strdup(empty ? "" : text);
+    im->cursor = cursor;
+    g_signal_emit_by_name(im, "preedit-changed");
+    if (empty) {
+        im->active = FALSE;
+        g_signal_emit_by_name(im, "preedit-finished");
+    }
+}
+
+/* 확정 문자열 */
+void wm_im_commit(WPEView *view, const char *text)
+{
+    WmIm *im = im_of(view);
+    if (!im || !text)
+        return;
+    if (im->active)
+        wm_im_set_preedit(view, "", 0);
+    g_signal_emit_by_name(im, "committed", text);
+}
+
 void wm_glue_install(void)
 {
     WPEViewClass *klass = g_type_class_ref(WPE_TYPE_VIEW_HEADLESS);
     orig_render_buffer = klass->render_buffer;
     klass->render_buffer = render_buffer;
     klass->set_cursor_from_name = set_cursor_from_name;
+    WPEDisplayClass *dk = g_type_class_ref(WPE_TYPE_DISPLAY_HEADLESS);
+    dk->create_input_method_context = create_input_method_context;
 }
