@@ -308,3 +308,19 @@ pub unsafe extern "system" fn remove_event<T: EventSource, const S: usize>(
 ) -> HRESULT {
     Obj::<T>::from_this(this).inner.events().remove(event_name::<T>(S, "remove_"), token)
 }
+
+/// 32비트 mingw 의 정적 mcfgthread 가 부르는 스택 보호 심볼 (libssp DLL 의존을 피한다).
+/// 링크 순서 때문에 rlib 이 아니라 최종 크레이트(DLL·exe) 안에 있어야 해서 매크로로 넣는다.
+#[macro_export]
+macro_rules! ssp_shim {
+    () => {
+        #[cfg(target_arch = "x86")]
+        #[no_mangle]
+        pub static mut __stack_chk_guard: usize = 0x2f8a_7c13;
+        #[cfg(target_arch = "x86")]
+        #[no_mangle]
+        pub extern "C" fn __stack_chk_fail() -> ! {
+            std::process::abort()
+        }
+    };
+}

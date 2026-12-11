@@ -128,7 +128,7 @@
       wpewebkit = pkgs.callPackage ./webview/nix/wpewebkit.nix { };
 
       webviewShell =
-        cross: arch: extra:
+        cross: arch: extra: extraRustflags:
         let
           T = lib.toUpper arch;
         in
@@ -146,7 +146,7 @@
           ++ extra;
           # mingw pthread 는 Windows 대상 링크에만 (buildInputs 에 두면 리눅스 링크에 섞인다)
           "CARGO_TARGET_${T}_PC_WINDOWS_GNU_LINKER" = "${arch}-w64-mingw32-gcc";
-          "CARGO_TARGET_${T}_PC_WINDOWS_GNU_RUSTFLAGS" = "-L native=${cross.windows.pthreads}/lib";
+          "CARGO_TARGET_${T}_PC_WINDOWS_GNU_RUSTFLAGS" = "-L native=${cross.windows.pthreads}/lib ${extraRustflags}";
           WV_TARGET = "${arch}-pc-windows-gnu";
           # wv-host 가 https 용 TLS 모듈 경로를 실행 파일에 넣는다
           WM_GIO_MODULES = "${pkgs.glib-networking}/lib/gio/modules";
@@ -194,8 +194,9 @@
         # WebView2 → WebKit 번역 계층 개발 셸 (webview/):
         # Windows PE DLL 과 리눅스 쪽을 같은 cargo 로 빌드한다. 32비트 앱(교보 등)용 DLL 은 webview32 에서
         # (mingw rustc 는 대상 하나의 std 만 가지므로 셸을 나눈다)
-        webview = webviewShell pkgs.pkgsCross.mingwW64 "x86_64" [ wpewebkit pkgs.libxkbcommon ]; # wv-host 가 WPE 에 링크 (WPE 헤더가 xkbcommon 을 포함)
-        webview32 = webviewShell pkgs.pkgsCross.mingw32 "i686" [ ];
+        webview = webviewShell pkgs.pkgsCross.mingwW64 "x86_64" [ wpewebkit pkgs.libxkbcommon ] ""; # wv-host 가 WPE 에 링크 (WPE 헤더가 xkbcommon 을 포함)
+        # i686 는 DWARF 예외 처리라 libgcc_eh 가 mcfgthread 를 부른다 → 정적 링크 (DLL 을 따로 배포하지 않게)
+        webview32 = webviewShell pkgs.pkgsCross.mingw32 "i686" [ ] "-C link-arg=-L${pkgs.pkgsCross.mingw32.windows.mcfgthreads}/lib -C link-arg=-l:libmcfgthread.a -C link-arg=-lkernel32 -C link-arg=-lntdll";
 
         # 경량 개발 셸: patches/ 변경 시 wine-miku-modules 재빌드 없이 Rust 테스트·wm-build 즉시 실행
         rust = wine-vanilla.overrideAttrs (o: {

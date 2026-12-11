@@ -22,3 +22,5 @@ mod webview;
 
 /// 우리가 알리는 런타임 버전 (가짜 런타임 폴더 이름과 같아야 한다)
 pub const BROWSER_VERSION: &str = "158.0.4370.61";
+
+wv_com::ssp_shim!();

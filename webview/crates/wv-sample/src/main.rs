@@ -19,6 +19,8 @@ macro_rules! say {
     ($($t:tt)*) => { println!("sample: {}", format_args!($($t)*)) };
 }
 
+wv_com::ssp_shim!();
+
 type CreateEnv = unsafe extern "system" fn(LPCWSTR, LPCWSTR, *mut c_void, *mut c_void) -> HRESULT;
 
 thread_local! {

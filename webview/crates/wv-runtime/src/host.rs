@@ -96,7 +96,8 @@ struct SockaddrUn {
 
 /// Windows 경로 → 유닉스 경로 (Wine 의 wine_get_unix_file_name)
 pub fn unix_path(win: &str) -> Option<String> {
-    type F = unsafe extern "system" fn(*const u16) -> *mut u8;
+    // Wine 에서 cdecl 로 내보낸다 (32비트에서 stdcall 로 부르면 스택이 어긋난다)
+    type F = unsafe extern "C" fn(*const u16) -> *mut u8;
     unsafe {
         let k = GetModuleHandleW(wide("kernel32").as_ptr());
         let f: F = std::mem::transmute(GetProcAddress(k, c"wine_get_unix_file_name".as_ptr() as _)?);

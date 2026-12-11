@@ -624,11 +624,34 @@ unsafe extern "C" fn on_script_done(wv: Ptr, res: Ptr, data: Ptr) {
 pub unsafe extern "C" fn wm_rs_frame(wpe: Ptr, data: *const u8, size: usize, width: c_int, height: c_int) {
     let Some(id) = with(|h| h.by_wpe.get(&(wpe as usize)).copied()).flatten() else { return };
     let px = std::slice::from_raw_parts(data, size);
+    dump_frame(px, width, height);
     let busy = with(|h| h.views.get(&id).map(|v| v.busy)).flatten().unwrap_or(true);
     if busy {
         with(|h| h.views.get_mut(&id).map(|v| v.pending_frame = Some((px.to_vec(), width, height))));
     } else {
         write_frame(id, px, width, height);
+    }
+}
+
+/// 시험용: WM_WEBVIEW_DUMP=<경로> 면 세 번째 프레임을 PPM(RGB)으로 한 번 저장 (픽셀 순서 확인용, BGRA 가정)
+fn dump_frame(px: &[u8], width: i32, height: i32) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static N: AtomicU32 = AtomicU32::new(0);
+    let Some(path) = std::env::var_os("WM_WEBVIEW_DUMP") else { return };
+    if N.fetch_add(1, Ordering::Relaxed) != 2 || width <= 0 || height <= 0 {
+        return;
+    }
+    let mut out = format!("P6\n{width} {height}\n255\n").into_bytes();
+    let stride = px.len() / height as usize;
+    for y in 0..height as usize {
+        for x in 0..width as usize {
+            let p = &px[y * stride + x * 4..];
+            out.extend_from_slice(&[p[2], p[1], p[0]]);
+        }
+    }
+    match std::fs::write(&path, out) {
+        Ok(()) => log!("프레임 저장 {width}x{height} → {}", path.to_string_lossy()),
+        Err(e) => log!("프레임 저장 실패: {e}"),
     }
 }
 

@@ -101,7 +101,7 @@ impl Surface {
     /// 콘텐츠 창에 붙이기 (Surface 는 Box 안이라 주소가 고정)
     pub fn attach(&self, hwnd: HWND) {
         self.hwnd.set(hwnd);
-        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, self as *const Surface as isize) };
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, self as *const Surface as _) };
     }
 
     /// 창이 없어짐 (컨트롤러 Close)
@@ -124,6 +124,7 @@ impl Surface {
             let mut f = self.frame.borrow_mut();
             let same = f.as_ref().is_some_and(|f| f.path == path);
             if !same {
+                wvlog!("프레임 {width}x{height} stride={stride} {path}");
                 *f = Frame::open(path, width as i32, height as i32, stride as i32);
             } else if let Some(fr) = f.as_mut() {
                 fr.width = width as i32;
