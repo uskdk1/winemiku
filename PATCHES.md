@@ -23,6 +23,7 @@
 | [0013](#0013-uiautomationcore-pattern-properties) | uiautomationcore (`uia_client.c`, `uia_com_client.c`, `uia_ids.c`) | `ValuePattern`·`LegacyIAccessible` 문자열 프로퍼티 및 `GetCurrentPropertyValue` 지원 |
 | [0014](#0014-gdiplus) | gdiplus (`brush.c`, `graphics.c`) | 선형 그라데이션 회전 구현·경계 색 감김, 경로 그라데이션 브러시 변환 |
 | [0015](#0015-winewayland-hwnd-frames) | wineserver (`window.c`, 프로토콜), win32u (`dce.c`), winewayland.drv (`hwnd_frames.c`), `gdi_driver.h`, `hwnd_dmabuf.h` | 다른 프로세스의 최상위 창 아래에 있는 창에 그린 GDI 그림 표시 (GE-Proton wineland 구조) |
+| [0016](#0016-win32u-bitmap-sfnt-outline-metrics) | win32u (`font.c`, `freetype.c`, `ntgdi_private.h`) | 비트맵 strike 만 있는 sfnt 폰트(CBDT 컬러 이모지)도 `GetOutlineTextMetrics` 가 값을 돌려줌 (LINE 채팅창 크래시) |
 | [dxvk 0001](#dxvk-0001-d3d11-auto-generate-mips) | DXVK d3d11 | 큰 이미지를 작게 그릴 때 숨은 mipmap |
 
 ---
@@ -244,6 +245,22 @@ Windows의 UAC는 일반 실행 토큰에서 Administrators를 deny-only로 바�
 쓰도록 DllOverrides(`HKCU\Software\Wine\AppDefaults\msedgewebview2.exe\DllOverrides`)를 넣는다. 패치가 아니라 prefix 설정이고, `scripts/gen-prefix-reg.py` 가 만들어 wiku 가 prefix 에 적용한다. GPU 경로가 실패한 뒤 소프트웨어 그리기로 넘어가서 처음 뜨는 데 오래 걸린다.
 
 **확인** (2026-12-08, 중첩 niri 안에서): 1·2·3 프로세스가 자식 창에 그리는 시험 프로그램 6칸 표시와 크기 조절, 교보eBook 로그인 창 표시 (0010 의 고정 크기 판정과 함께). 로그는 `WINEDEBUG=+waylanddrv` (`producer_flush`, `wayland_frames_update`).
+
+---
+
+## 0016 win32u-bitmap-sfnt-outline-metrics
+
+**문제**: LINE 26.7 은 채팅창을 열면 `Qt6Core.dll` 의 `QString::fromUtf16` 안에서 접근 위반으로 죽는다 (Wine 은 크래시 메시지 없이 `exit_code=0xC0000005` 만 남김).
+
+**원인**: 시스템에 `Noto Color Emoji`(CBDT 비트맵 컬러 이모지 폰트)가 있다. Wine 은 이 폰트를 시스템 폰트 목록에는 올리지만 FreeType 은 outline 이 없다고 보고(`FT_IS_SCALABLE` 거짓, `units_per_EM`·bbox 가 0), 그래서 `GetOutlineTextMetricsW` 가 0 을 돌려줬다. LINE 의 Qt 는 0 을 확인하지 않고 빈 버퍼의 `OUTLINETEXTMETRICW` 이름 오프셋(쓰레기 값 1)에 버퍼 주소를 더해 `QString::fromWCharArray` 로 넘기고, 홀수 주소에 16바이트 정렬 SSE 로드(`pcmpeqw`)를 해서 죽는다. 실제 Windows 는 이런 sfnt 폰트에도 테이블(OS/2, hhea, head, post, name)에서 만든 값을 준다.
+
+**수정**: 비트맵 strike 만 있는 sfnt 폰트용 별도 경로를 `GetOutlineTextMetrics` 에만 둔다.
+- `freetype_set_outline_text_metrics` 는 의미를 그대로 둔다 ("TRUE = scalable 아웃라인 폰트". 폰트 열거(`get_face_enum_data`)의 `-lfHeight / otmEMSquare` 등 내부 5곳이 이 전제를 쓴다). 처음 시도한 대로 이 함수가 비트맵 폰트에도 TRUE 를 주게 하면 열거에서 0 나누기가 나서 LINE 이 시작하자마자 죽는다.
+- 본체를 `freetype_set_outline_text_metrics_ex(font, bitmap_sfnt)` 로 빼고, `bitmap_sfnt` 가 참이면 non-scalable 이어도 sfnt 이면 계속한다. FreeType 이 0 으로 두는 `units_per_EM`·bbox 는 `head` 테이블에서 읽는다.
+- 새 백엔드 훅 `get_bitmap_outline_text_metrics`(`freetype_get_bitmap_outline_text_metrics`): `font->otm` 과 `ntmAvgWidth` 를 저장해 두고 위 함수로 전체 구조체를 만든 뒤 복원한다. 비트맵 strike 의 텍스트 메트릭(`GetTextMetrics` 등)은 그대로이고, 이름 4개는 복사본이라 호출자가 해제한다.
+- `font.c`: 이름 오프셋을 채우는 코드를 `copy_outline_text_metrics` 로 빼서 두 경로가 함께 쓴다. `font_GetOutlineTextMetrics` 는 scalable 이 아니면 바로 0 을 돌려주던 것을 새 훅을 먼저 시도하도록 바꿨다. .fon 같은 비-sfnt 비트맵 폰트는 전과 같이 0.
+
+**확인**: 같은 조건의 시험 프로그램(`GetOutlineTextMetricsW` 로 `Noto Color Emoji`·Tahoma·Malgun Gothic·Arimo)에서 이모지가 `size=0` → `size=350`(이름 오프셋 232/282/266/316, 모두 짝수), 나머지 폰트는 그대로. LINE 26.7 채팅창을 열어도 더 이상 죽지 않는다. 로그는 `WINEDEBUG=+font`.
 
 ---
 

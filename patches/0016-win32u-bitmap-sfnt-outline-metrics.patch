@@ -1,0 +1,225 @@
+diff --git a/dlls/win32u/font.c b/dlls/win32u/font.c
+index 286822f..4d2ef8b 100644
+--- a/dlls/win32u/font.c
++++ b/dlls/win32u/font.c
+@@ -4165,9 +4165,33 @@ static void scale_outline_font_metrics( const struct gdi_font *font, OUTLINETEXT
+ /*************************************************************
+  * font_GetOutlineTextMetrics
+  */
++static UINT copy_outline_text_metrics( const struct gdi_font *font, const OUTLINETEXTMETRICW *otm,
++                                       UINT size, OUTLINETEXTMETRICW *metrics )
++{
++    if (metrics && size >= otm->otmSize)
++    {
++        WCHAR *ptr = (WCHAR *)(metrics + 1);
++        *metrics = *otm;
++        metrics->otmpFamilyName = (char *)ptr - (ULONG_PTR)metrics;
++        lstrcpyW( ptr, (WCHAR *)otm->otmpFamilyName );
++        ptr += lstrlenW(ptr) + 1;
++        metrics->otmpStyleName = (char *)ptr - (ULONG_PTR)metrics;
++        lstrcpyW( ptr, (WCHAR *)otm->otmpStyleName );
++        ptr += lstrlenW(ptr) + 1;
++        metrics->otmpFaceName = (char *)ptr - (ULONG_PTR)metrics;
++        lstrcpyW( ptr, (WCHAR *)otm->otmpFaceName );
++        ptr += lstrlenW(ptr) + 1;
++        metrics->otmpFullName = (char *)ptr - (ULONG_PTR)metrics;
++        lstrcpyW( ptr, (WCHAR *)otm->otmpFullName );
++        scale_outline_font_metrics( font, metrics );
++    }
++    return otm->otmSize;
++}
++
+ static UINT font_GetOutlineTextMetrics( PHYSDEV dev, UINT size, OUTLINETEXTMETRICW *metrics )
+ {
+     struct font_physdev *physdev = get_font_dev( dev );
++    OUTLINETEXTMETRICW otm;
+     UINT ret = 0;
+ 
+     if (!physdev->font)
+@@ -4176,29 +4200,18 @@ static UINT font_GetOutlineTextMetrics( PHYSDEV dev, UINT size, OUTLINETEXTMETRI
+         return dev->funcs->pGetOutlineTextMetrics( dev, size, metrics );
+     }
+ 
+-    if (!physdev->font->scalable) return 0;
+-
+     pthread_mutex_lock( &font_lock );
+     if (font_funcs->set_outline_text_metrics( physdev->font ))
+-    {
+-	ret = physdev->font->otm.otmSize;
+-        if (metrics && size >= physdev->font->otm.otmSize)
+-        {
+-            WCHAR *ptr = (WCHAR *)(metrics + 1);
+-            *metrics = physdev->font->otm;
+-            metrics->otmpFamilyName = (char *)ptr - (ULONG_PTR)metrics;
+-            lstrcpyW( ptr, (WCHAR *)physdev->font->otm.otmpFamilyName );
+-            ptr += lstrlenW(ptr) + 1;
+-            metrics->otmpStyleName = (char *)ptr - (ULONG_PTR)metrics;
+-            lstrcpyW( ptr, (WCHAR *)physdev->font->otm.otmpStyleName );
+-            ptr += lstrlenW(ptr) + 1;
+-            metrics->otmpFaceName = (char *)ptr - (ULONG_PTR)metrics;
+-            lstrcpyW( ptr, (WCHAR *)physdev->font->otm.otmpFaceName );
+-            ptr += lstrlenW(ptr) + 1;
+-            metrics->otmpFullName = (char *)ptr - (ULONG_PTR)metrics;
+-            lstrcpyW( ptr, (WCHAR *)physdev->font->otm.otmpFullName );
+-            scale_outline_font_metrics( physdev->font, metrics );
+-        }
++        ret = copy_outline_text_metrics( physdev->font, &physdev->font->otm, size, metrics );
++    else if (!physdev->font->scalable && font_funcs->get_bitmap_outline_text_metrics( physdev->font, &otm ))
++    {
++        /* an sfnt font with only bitmap strikes (e.g. a CBDT color emoji font): Windows gives
++         * its metrics too, and apps such as Qt use the result without checking for 0 */
++        ret = copy_outline_text_metrics( physdev->font, &otm, size, metrics );
++        free( otm.otmpFamilyName );
++        free( otm.otmpStyleName );
++        free( otm.otmpFaceName );
++        free( otm.otmpFullName );
+     }
+     pthread_mutex_unlock( &font_lock );
+     return ret;
+diff --git a/dlls/win32u/freetype.c b/dlls/win32u/freetype.c
+index ce89912..a24ef3a 100644
+--- a/dlls/win32u/freetype.c
++++ b/dlls/win32u/freetype.c
+@@ -229,6 +229,7 @@ static LCID system_lcid;
+ 
+ static BOOL freetype_set_outline_text_metrics( struct gdi_font *font );
+ static BOOL freetype_set_bitmap_text_metrics( struct gdi_font *font );
++static BOOL freetype_set_outline_text_metrics_ex( struct gdi_font *font, BOOL bitmap_sfnt );
+ 
+ /****************************************
+  *   Notes on .fon files
+@@ -3317,21 +3318,35 @@ static BOOL face_has_symbol_charmap(FT_Face ft_face)
+ /*************************************************************
+  * freetype_set_outline_text_metrics
+  */
+-static BOOL freetype_set_outline_text_metrics( struct gdi_font *font )
++static BOOL freetype_set_outline_text_metrics_ex( struct gdi_font *font, BOOL bitmap_sfnt )
+ {
+     FT_Face ft_face = get_ft_face( font );
+     UINT needed;
+     TT_OS2 *pOS2;
+     TT_HoriHeader *pHori;
+     TT_Postscript *pPost;
++    TT_Header *pHead;
+     FT_Fixed em_scale;
+     INT ascent, descent;
+     USHORT windescent;
++    UINT units_per_EM = ft_face->units_per_EM;
++    FT_Pos bbox_width = ft_face->bbox.xMax - ft_face->bbox.xMin;
+ 
+     TRACE("font=%p\n", font);
+ 
+-    if (!font->scalable) return FALSE;
++    if (!font->scalable)
++    {
++        /* An sfnt font with only bitmap strikes (e.g. a CBDT color emoji font) has no outlines
++         * for FreeType (units_per_EM and the bounding box are 0) but Windows still gives its
++         * metrics from the sfnt tables, see freetype_get_bitmap_outline_text_metrics. */
++        if (!bitmap_sfnt || !FT_IS_SFNT( ft_face )) return FALSE;
++        if (!(pHead = pFT_Get_Sfnt_Table( ft_face, ft_sfnt_head ))) return FALSE;
++        if (!units_per_EM) units_per_EM = pHead->Units_Per_EM;
++        if (!bbox_width) bbox_width = pHead->xMax - pHead->xMin;
++        if (!units_per_EM) return FALSE;
++    }
+     if (font->otm.otmSize) return TRUE;  /* already set */
++    if (!font->otm.otmEMSquare) font->otm.otmEMSquare = units_per_EM;
+ 
+     /* note: we store actual pointers in the names instead of offsets,
+        they are fixed up when returned to the app */
+@@ -3346,7 +3361,7 @@ static BOOL freetype_set_outline_text_metrics( struct gdi_font *font )
+                                   lstrlenW( (WCHAR *)font->otm.otmpFaceName ) + 1 +
+                                   lstrlenW( (WCHAR *)font->otm.otmpFullName ) + 1) * sizeof(WCHAR);
+ 
+-    em_scale = (FT_Fixed)pFT_MulDiv(font->ppem, 1 << 16, ft_face->units_per_EM);
++    em_scale = (FT_Fixed)pFT_MulDiv(font->ppem, 1 << 16, units_per_EM);
+ 
+     pOS2 = pFT_Get_Sfnt_Table(ft_face, ft_sfnt_os2);
+     if(!pOS2) {
+@@ -3395,7 +3410,7 @@ static BOOL freetype_set_outline_text_metrics( struct gdi_font *font )
+     } else {
+ 	TM.tmAscent = SCALE_Y(ascent);
+ 	TM.tmDescent = SCALE_Y(descent);
+-	TM.tmInternalLeading = SCALE_Y(ascent + descent - ft_face->units_per_EM);
++	TM.tmInternalLeading = SCALE_Y(ascent + descent - units_per_EM);
+     }
+ 
+     TM.tmHeight = TM.tmAscent + TM.tmDescent;
+@@ -3411,7 +3426,7 @@ static BOOL freetype_set_outline_text_metrics( struct gdi_font *font )
+     if (TM.tmAveCharWidth == 0) {
+         TM.tmAveCharWidth = 1; 
+     }
+-    TM.tmMaxCharWidth = SCALE_X(ft_face->bbox.xMax - ft_face->bbox.xMin);
++    TM.tmMaxCharWidth = SCALE_X(bbox_width);
+     TM.tmWeight = font->fake_bold ? FW_BOLD : pOS2->usWeightClass;
+ 
+     TM.tmOverhang = 0;
+@@ -3582,6 +3597,49 @@ static BOOL freetype_set_outline_text_metrics( struct gdi_font *font )
+ /*************************************************************
+  * freetype_get_char_width_info
+  */
++/*************************************************************
++ * freetype_set_outline_text_metrics
++ */
++static BOOL freetype_set_outline_text_metrics( struct gdi_font *font )
++{
++    return freetype_set_outline_text_metrics_ex( font, FALSE );
++}
++
++/*************************************************************
++ * freetype_get_bitmap_outline_text_metrics
++ *
++ * The outline text metrics of an sfnt font that only has bitmap strikes, for
++ * GetOutlineTextMetrics. They are built from the sfnt tables and not kept in
++ * font->otm, that has the metrics of the bitmap strike for everything else.
++ * The four names of the result are allocated, the caller frees them.
++ */
++static BOOL freetype_get_bitmap_outline_text_metrics( struct gdi_font *font, OUTLINETEXTMETRICW *otm )
++{
++    OUTLINETEXTMETRICW saved = font->otm;
++    UINT saved_avg_width = font->ntmAvgWidth;
++    BOOL ret;
++
++    if (font->scalable) return FALSE;
++
++    font->otm.otmSize = 0;
++    font->otm.otmEMSquare = 0;
++    font->otm.otmpFullName = NULL;
++    if ((ret = freetype_set_outline_text_metrics_ex( font, TRUE )))
++    {
++        *otm = font->otm;
++        otm->otmpFamilyName = (char *)wcsdup( (WCHAR *)saved.otmpFamilyName );
++        otm->otmpStyleName = (char *)wcsdup( (WCHAR *)saved.otmpStyleName );
++        otm->otmpFaceName = (char *)wcsdup( (WCHAR *)saved.otmpFaceName );
++        /* otmpFullName was allocated above */
++    }
++    else free( font->otm.otmpFullName );
++
++    font->otm = saved;
++    font->ntmAvgWidth = saved_avg_width;
++    return ret;
++}
++
++
+ static BOOL freetype_get_char_width_info( struct gdi_font *font, struct char_width_info *info )
+ {
+     FT_Face ft_face = get_ft_face( font );
+@@ -3894,6 +3952,7 @@ static const struct font_backend_funcs font_funcs =
+     freetype_get_char_width_info,
+     freetype_set_outline_text_metrics,
+     freetype_set_bitmap_text_metrics,
++    freetype_get_bitmap_outline_text_metrics,
+     freetype_get_kerning_pairs,
+     freetype_destroy_font
+ };
+diff --git a/dlls/win32u/ntgdi_private.h b/dlls/win32u/ntgdi_private.h
+index fcfbce5..4c20a31 100644
+--- a/dlls/win32u/ntgdi_private.h
++++ b/dlls/win32u/ntgdi_private.h
+@@ -336,6 +336,7 @@ struct font_backend_funcs
+     BOOL  (*get_char_width_info)( struct gdi_font *font, struct char_width_info *info );
+     BOOL  (*set_outline_text_metrics)( struct gdi_font *font );
+     BOOL  (*set_bitmap_text_metrics)( struct gdi_font *font );
++    BOOL  (*get_bitmap_outline_text_metrics)( struct gdi_font *font, OUTLINETEXTMETRICW *otm );
+     UINT  (*get_kerning_pairs)( struct gdi_font *gdi_font, KERNINGPAIR **kern_pair );
+     void  (*destroy_font)( struct gdi_font *font );
+ };
