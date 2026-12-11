@@ -12,6 +12,7 @@ members = [
     "crates/wv-sample",
     "crates/wv-proto",
     "crates/wv-host",
+    "crates/wv-webext",
 ]
 
 [workspace.package]

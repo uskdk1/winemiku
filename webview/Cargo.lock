@@ -137,3 +137,7 @@ dependencies = [
  "windows-sys",
  "wv-com",
 ]
+
+[[package]]
+name = "wv-webext"
+version = "0.1.0"

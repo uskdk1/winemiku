@@ -16,6 +16,7 @@
 //! [`ToHost::FrameDone`] 을 보낸다. 호스트는 FrameDone 전에는 같은 뷰의 다음 프레임을 쓰지 않는다.
 
 pub mod conv;
+pub mod identity;
 
 use std::io::{self, Read, Write};
 

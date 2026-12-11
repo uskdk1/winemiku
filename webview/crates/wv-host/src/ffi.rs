@@ -196,3 +196,11 @@ pub fn c(s: &str) -> std::ffi::CString {
 pub unsafe fn connect(inst: Ptr, sig: &std::ffi::CStr, cb: *const c_void, data: Ptr) {
     g_signal_connect_data(inst, sig.as_ptr(), cb, data, std::ptr::null(), 0);
 }
+
+// 웹 프로세스 확장 설정
+extern "C" {
+    pub fn webkit_web_context_get_default() -> Ptr;
+    pub fn webkit_web_context_set_web_process_extensions_directory(ctx: Ptr, dir: *const c_char);
+    pub fn webkit_web_context_set_web_process_extensions_initialization_user_data(ctx: Ptr, data: Ptr);
+    pub fn g_variant_new_string(s: *const c_char) -> Ptr;
+}

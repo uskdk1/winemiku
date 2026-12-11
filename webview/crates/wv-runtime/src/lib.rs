@@ -23,6 +23,6 @@ mod ui;
 mod webview;
 
 /// 우리가 알리는 런타임 버전 (가짜 런타임 폴더 이름과 같아야 한다)
-pub const BROWSER_VERSION: &str = "158.0.4370.61";
+pub const BROWSER_VERSION: &str = wv_proto::identity::FULL_VERSION;
 
 wv_com::ssp_shim!();

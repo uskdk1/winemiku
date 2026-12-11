@@ -25,8 +25,8 @@ pub struct Settings {
     pub non_client_region: Cell<BOOL>,
 }
 
-/// Edge WebView2 158 과 같은 모양의 기본 UA (사이트가 Chromium/Edge 로 판정하게)
-pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0";
+/// Edge WebView2 와 같은 기본 UA (사이트가 Chromium/Edge 로 판정하게). 값은 wv_proto::identity 한 곳에서
+pub const DEFAULT_USER_AGENT: &str = wv_proto::identity::USER_AGENT;
 
 impl Settings {
     pub fn create() -> ComPtr {

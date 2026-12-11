@@ -144,6 +144,7 @@ fn main() {
             log!("WPE 디스플레이 연결 실패: {}", if err.is_null() { String::new() } else { cstr((*err).message) });
             std::process::exit(1);
         }
+        setup_web_process_extension();
         let data = c(&format!("{data_dir}/data"));
         let cache = c(&format!("{data_dir}/cache"));
         let session = webkit_network_session_new(data.as_ptr(), cache.as_ptr());
@@ -187,6 +188,33 @@ fn main() {
         }
     });
     log!("끝");
+}
+
+/// 웹 프로세스 확장(wv-webext) 폴더: WM_WEBVIEW_WEBEXT_DIR, 없으면 <실행 파일>/../lib/wm-webview/webext
+fn web_process_extension_dir() -> Option<String> {
+    if let Ok(d) = std::env::var("WM_WEBVIEW_WEBEXT_DIR") {
+        return Some(d);
+    }
+    let exe = std::env::current_exe().ok()?;
+    let d = exe.parent()?.parent()?.join("lib/wm-webview/webext");
+    d.is_dir().then(|| d.to_string_lossy().into_owned())
+}
+
+/// 확장 폴더와 붙일 헤더(Client Hints)를 정한다. 뷰(=웹 프로세스)를 만들기 전에 불러야 한다.
+/// `initialize-web-process-extensions` 시그널 안에서 지정하면 그 웹 프로세스의 샌드박스 바인드 목록이 이미 정해진 뒤라
+/// 폴더가 샌드박스 안에서 보이지 않는다 (확장이 아예 로드되지 않았음). 그래서 시작할 때 바로 지정한다.
+unsafe fn setup_web_process_extension() {
+    let Some(dir) = web_process_extension_dir() else {
+        log!("웹 프로세스 확장 폴더 없음 → Client Hints 헤더 없이 동작");
+        return;
+    };
+    let ctx = webkit_web_context_get_default();
+    let d = c(&dir);
+    webkit_web_context_set_web_process_extensions_directory(ctx, d.as_ptr());
+    let lines: String = wv_proto::identity::client_hint_headers().iter().map(|(n, v)| format!("{n}: {v}\n")).collect();
+    let s = c(&lines);
+    webkit_web_context_set_web_process_extensions_initialization_user_data(ctx, g_variant_new_string(s.as_ptr()));
+    log!("웹 프로세스 확장 {dir}");
 }
 
 unsafe extern "C" fn on_message(p: Ptr) -> gboolean {
@@ -400,7 +428,8 @@ unsafe fn create_view(id: ViewId, width: u32, height: u32, _scale: f64) {
     }
     let ucm = webkit_user_content_manager_new();
     webkit_user_content_manager_register_script_message_handler(ucm, c"wmWebView".as_ptr(), std::ptr::null());
-    let poly = c(POLYFILL);
+    // chrome.webview + navigator.userAgentData (Chromium 전용 API, WebView2 와 같은 brands)
+    let poly = c(&format!("{}\n{POLYFILL}", wv_proto::identity::user_agent_data_js()));
     let us = webkit_user_script_new(
         poly.as_ptr(),
         WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,

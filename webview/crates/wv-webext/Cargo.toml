@@ -1,0 +1,12 @@
+[package]
+name = "wv-webext"
+description = "WPE 웹 프로세스 확장: https 요청마다 Client Hints(Sec-CH-UA 등) 헤더를 붙인다"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+# WebKit 이 확장 폴더의 .so 를 모두 연다 (호스트가 폴더를 지정)
+name = "wm_webview_webext"
+crate-type = ["cdylib"]
+
+[dependencies]
