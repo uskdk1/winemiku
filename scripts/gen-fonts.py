@@ -5,13 +5,16 @@
 - 영어·숫자: Wine 내장 Tahoma/Arial 은 Wine 이 만든 대체품이라 작은 글씨가 깨진다
   -> 내장본은 빼고 prefix.reg 의 Replacements 로 Tahoma -> DejaVu Sans, Arial -> Arimo
   -> Noto Sans 는 "Segoe UI" 로 (Segoe UI 를 직접 찾는 앱용)
+- 이모지: 시스템의 Noto Color Emoji 는 컬러 비트맵(CBDT)이라 GDI 로는 그릴 수 없다 (점 쓰레기가 되고,
+  GDI 글꼴 엔진을 쓰는 Qt 앱 -- LINE -- 이 네모로 보임). Windows 앱은 이모지를 "Segoe UI Emoji" 로 찾으므로
+  윤곽선이 있는 흑백 Noto Emoji 를 그 이름으로 등록한다 (글자색 흑백으로 보인다)
 - 한글: 맞는 이름이 없으면 시스템의 가변 Noto CJK 로 빠지는데, Wine 은 가변 폰트를 제대로
   못 다뤄서 글자 간격이 벌어진다 -> 고정 굵기 Noto Sans CJK KR 을 "Malgun Gothic" 으로
 Wine 의 DirectWrite 는 레지스트리 FontSubstitutes 를 보지 않아서 이름 자체를 바꿔야 한다.
 가변 폰트는 고정 굵기(Regular 400, Bold 700)로 뽑는다.
 
 사용법: gen-fonts.py <NotoSans.ttf(가변)> <NotoSansCJK-Regular.ttc> <NotoSansCJK-Bold.ttc>
-                    <DejaVuSans.ttf> <DejaVuSans-Bold.ttf> <Arimo[wght].ttf(가변)> <출력 디렉터리>
+                    <DejaVuSans.ttf> <DejaVuSans-Bold.ttf> <Arimo[wght].ttf(가변)> <NotoEmoji.ttf(가변)> <출력 디렉터리>
 """
 import os
 import shutil
@@ -54,7 +57,7 @@ def rename(font, family, bold):
 
 
 def main():
-    sans, cjk_regular, cjk_bold, dejavu, dejavu_bold, arimo, out = sys.argv[1:8]
+    sans, cjk_regular, cjk_bold, dejavu, dejavu_bold, arimo, emoji, out = sys.argv[1:9]
     os.makedirs(out, exist_ok=True)
     rename(static_instance(sans, 400), "Segoe UI", False).save(os.path.join(out, "segoeui.ttf"))
     rename(static_instance(sans, 700), "Segoe UI", True).save(os.path.join(out, "segoeuib.ttf"))
@@ -65,6 +68,7 @@ def main():
     shutil.copyfile(dejavu_bold, os.path.join(out, "DejaVuSans-Bold.ttf"))
     rename(static_instance(arimo, 400), "Arimo", False).save(os.path.join(out, "arimo.ttf"))
     rename(static_instance(arimo, 700), "Arimo", True).save(os.path.join(out, "arimobd.ttf"))
+    rename(static_instance(emoji, 400), "Segoe UI Emoji", False).save(os.path.join(out, "seguiemj.ttf"))
 
 
 if __name__ == "__main__":

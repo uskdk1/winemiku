@@ -42,14 +42,14 @@
       };
 
       # prefix 에 넣을 고정 굵기 폰트: Segoe UI = Noto Sans, Malgun Gothic = Noto Sans CJK KR,
-      # DejaVu Sans(Tahoma 대체), Arimo(Arial 대체). scripts/gen-fonts.py 설명 참고
+      # DejaVu Sans(Tahoma 대체), Arimo(Arial 대체), Noto Emoji = Segoe UI Emoji. scripts/gen-fonts.py 설명 참고
       winemiku-fonts = pkgs.runCommand "winemiku-fonts"
         { nativeBuildInputs = [ (pkgs.python3.withPackages (p: [ p.fonttools ])) ]; } ''
         python3 -I ${./scripts/gen-fonts.py} ${pkgs.noto-fonts}/share/fonts/noto/NotoSans.ttf \
           ${cjkFonts}/NotoSansCJK-Regular.ttc ${cjkFonts}/NotoSansCJK-Bold.ttc \
           ${pkgs.dejavu_fonts}/share/fonts/truetype/DejaVuSans.ttf \
           ${pkgs.dejavu_fonts}/share/fonts/truetype/DejaVuSans-Bold.ttf \
-          ${arimo} $out
+          ${arimo} ${pkgs.noto-fonts-monochrome-emoji}/share/fonts/noto/NotoEmoji.ttf $out
       '';
 
       # prefix 레지스트리 (폰트 등록·대체·FontLink, 트레이 창 끄기). scripts/gen-prefix-reg.py

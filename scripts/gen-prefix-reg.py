@@ -19,6 +19,7 @@ FONTS = {
     "Malgun Gothic": "malgun.otf", "Malgun Gothic Bold": "malgunbd.otf",  # Noto Sans CJK KR
     "DejaVu Sans": "DejaVuSans.ttf", "DejaVu Sans Bold": "DejaVuSans-Bold.ttf",
     "Arimo": "arimo.ttf", "Arimo Bold": "arimobd.ttf",
+    "Segoe UI Emoji": "seguiemj.ttf",                                    # Noto Emoji (흑백, 윤곽선)
 }
 
 # Wine 내장 Tahoma/Arial(대체품, 작은 글씨가 깨짐) 대신 쓸 폰트. 카카오톡은 영어·숫자를 이 둘로 그린다

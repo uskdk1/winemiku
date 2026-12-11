@@ -296,6 +296,7 @@ nixpkgs의 DXVK 버전이 바뀌면 이 패치를 새 버전에 맞춰 다시 �
 - **영어·숫자**: Wine 내장 Tahoma·Arial은 Wine이 만든 대체품이라 작은 글씨가 깨진다 (카카오톡이 영어·숫자를 이 둘로 그린다).
   → 내장본을 runtime에서 **뺀다** (`flake.nix`의 `runtimeHook`). Wine은 같은 이름의 폰트가 있으면 Replacements를 무시하기 때문이다.
   → `Replacements`로 Tahoma → DejaVu Sans, Arial → Arimo(Arial과 글자 폭이 같다). Noto Sans는 `Segoe UI` 이름으로.
+- **이모지**: 시스템의 `Noto Color Emoji`는 컬러 비트맵(CBDT)이라 GDI로 그릴 수 없다. 글리프를 GDI(`GGO_GRAY8_BITMAP`)로 요청하면 컬러 비트맵을 1비트로 억지 변환한 듬성듬성한 점(전체의 7%)이 나오고, GDI 글꼴 엔진을 쓰는 Qt 앱(LINE)에서는 네모로 보인다 (DirectWrite 엔진 `QT_QPA_PLATFORM=windows:fontengine=directwrite` 도 마찬가지였다). Windows 앱은 이모지를 `Segoe UI Emoji` 이름으로 찾으므로 윤곽선이 있는 흑백 Noto Emoji(`noto-fonts-monochrome-emoji`, 가변 -> 고정 400)를 그 이름으로 등록한다. 이모지가 글자색 흑백으로 보인다. 컬러 이모지는 Wine `dwrite` 와 Qt 쪽 지원이 필요해서 하지 않았다.
 - Wine의 DirectWrite는 레지스트리 `FontSubstitutes`를 보지 않고(GDI·Qt는 본다), `HKLM\...\Fonts`에 등록된 파일만 본다.
   그래서 대체가 아니라 **이름 자체를 바꿔 등록**한다.
 
