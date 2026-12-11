@@ -86,6 +86,86 @@ unsafe extern "system" fn web_message_as_string(this: *mut c_void, out: *mut LPW
     }
 }
 
+/// 지연 처리: 앱이 Complete 를 부르면 맡겨 둔 일을 한 번 실행한다 (UI 스레드)
+pub struct Deferral {
+    pub on_complete: std::cell::RefCell<Option<Box<dyn FnOnce()>>>,
+}
+
+com_class!(Deferral, ICoreWebView2Deferral, |vt| {
+    set!(vt, ICoreWebView2Deferral, Complete, deferral_complete);
+});
+
+unsafe extern "system" fn deferral_complete(this: *mut c_void) -> HRESULT {
+    let f = Obj::<Deferral>::from_this(this).inner.on_complete.borrow_mut().take();
+    match f {
+        Some(f) => {
+            f();
+            S_OK
+        }
+        None => E_UNEXPECTED, // 두 번 Complete
+    }
+}
+
+/// window.open 의 창 기능 (아직 위치·크기를 받지 않으므로 "지정 없음")
+pub struct WindowFeatures;
+
+com_class!(WindowFeatures, ICoreWebView2WindowFeatures, |vt| {
+    getter!(vt, ICoreWebView2WindowFeatures, WindowFeatures, get_HasPosition: BOOL, |_me| 0);
+    getter!(vt, ICoreWebView2WindowFeatures, WindowFeatures, get_HasSize: BOOL, |_me| 0);
+    getter!(vt, ICoreWebView2WindowFeatures, WindowFeatures, get_Left: u32, |_me| 0);
+    getter!(vt, ICoreWebView2WindowFeatures, WindowFeatures, get_Top: u32, |_me| 0);
+    getter!(vt, ICoreWebView2WindowFeatures, WindowFeatures, get_Height: u32, |_me| 0);
+    getter!(vt, ICoreWebView2WindowFeatures, WindowFeatures, get_Width: u32, |_me| 0);
+    getter!(vt, ICoreWebView2WindowFeatures, WindowFeatures, get_ShouldDisplayMenuBar: BOOL, |_me| 1);
+    getter!(vt, ICoreWebView2WindowFeatures, WindowFeatures, get_ShouldDisplayStatus: BOOL, |_me| 1);
+    getter!(vt, ICoreWebView2WindowFeatures, WindowFeatures, get_ShouldDisplayToolbar: BOOL, |_me| 1);
+    getter!(vt, ICoreWebView2WindowFeatures, WindowFeatures, get_ShouldDisplayScrollBars: BOOL, |_me| 1);
+});
+
+/// NewWindowRequested 인자. 앱의 결정(NewWindow / Handled / 지연)을 담는다
+pub struct NewWindowRequested {
+    pub uri: String,
+    pub user_initiated: BOOL,
+    pub handled: Cell<BOOL>,
+    pub new_window: std::cell::RefCell<Option<ComPtr>>,
+    /// GetDeferral 로 넘긴 지연 객체 (Complete 될 때 결정을 이어 간다)
+    pub deferral: std::cell::RefCell<Option<ComPtr>>,
+}
+
+com_class!(NewWindowRequested, ICoreWebView2NewWindowRequestedEventArgs3, |vt| {
+    str_getter!(vt, ICoreWebView2NewWindowRequestedEventArgs3, NewWindowRequested, get_Uri, |me| me.uri.clone());
+    set!(vt, ICoreWebView2NewWindowRequestedEventArgs3, put_NewWindow, nwr_put_new_window);
+    set!(vt, ICoreWebView2NewWindowRequestedEventArgs3, get_NewWindow, nwr_get_new_window);
+    prop!(vt, ICoreWebView2NewWindowRequestedEventArgs3, NewWindowRequested, get_Handled, put_Handled, handled: BOOL);
+    getter!(vt, ICoreWebView2NewWindowRequestedEventArgs3, NewWindowRequested, get_IsUserInitiated: BOOL, |me| me.user_initiated);
+    set!(vt, ICoreWebView2NewWindowRequestedEventArgs3, GetDeferral, nwr_get_deferral);
+    set!(vt, ICoreWebView2NewWindowRequestedEventArgs3, get_WindowFeatures, nwr_get_window_features);
+    str_getter!(vt, ICoreWebView2NewWindowRequestedEventArgs3, NewWindowRequested, get_Name, |_me| "");
+});
+
+unsafe extern "system" fn nwr_put_new_window(this: *mut c_void, wv: *mut c_void) -> HRESULT {
+    *Obj::<NewWindowRequested>::from_this(this).inner.new_window.borrow_mut() = ComPtr::from_borrowed(wv);
+    S_OK
+}
+
+unsafe extern "system" fn nwr_get_new_window(this: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+    let p = Obj::<NewWindowRequested>::from_this(this).inner.new_window.borrow().clone();
+    wv_com::strings::out_val(out, p.map_or(std::ptr::null_mut(), |p| p.into_raw()))
+}
+
+unsafe extern "system" fn nwr_get_deferral(this: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+    let me = &Obj::<NewWindowRequested>::from_this(this).inner;
+    let mut d = me.deferral.borrow_mut();
+    if d.is_none() {
+        *d = ComPtr::from_owned(Obj::new(Deferral { on_complete: Default::default() }));
+    }
+    wv_com::strings::out_val(out, d.as_ref().unwrap().clone().into_raw())
+}
+
+unsafe extern "system" fn nwr_get_window_features(_this: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+    wv_com::strings::out_val(out, Obj::new(WindowFeatures))
+}
+
 /// 인자 객체 하나를 만들어 쓰고 버리기
 pub fn with<T: Class>(v: T, f: impl FnOnce(*mut c_void)) {
     let p = Obj::new(v);

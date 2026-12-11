@@ -134,7 +134,7 @@ impl Frame {
 pub struct Surface {
     hwnd: Cell<HWND>,
     pub conn: Option<Rc<HostConn>>,
-    pub view: ViewId,
+    pub view: Cell<ViewId>,
     frame: RefCell<Option<Frame>>,
     cursor: Cell<u16>,
     tracking: Cell<bool>,
@@ -145,7 +145,7 @@ impl Surface {
         Box::new(Surface {
             hwnd: Cell::new(std::ptr::null_mut()),
             conn,
-            view,
+            view: Cell::new(view),
             frame: RefCell::new(None),
             cursor: Cell::new(32512),
             tracking: Cell::new(false),
@@ -193,7 +193,7 @@ impl Surface {
                 UpdateWindow(h);
             }
         }
-        self.send(ToHost::FrameDone { view: self.view, seq });
+        self.send(ToHost::FrameDone { view: self.view.get(), seq });
     }
 
     /// 입력 중인 곳(뷰 기준) → IME 조합·후보 창 위치
@@ -338,7 +338,7 @@ pub unsafe fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESU
         return None;
     }
     let time = GetMessageTime() as u32;
-    let view = s.view;
+    let view = s.view.get();
     match msg {
         WM_ERASEBKGND => Some(1),
         WM_SETCURSOR if (lp & 0xffff) as u32 == HTCLIENT => {

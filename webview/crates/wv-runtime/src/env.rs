@@ -84,7 +84,7 @@ unsafe extern "system" fn create_controller(this: *mut c_void, parent: HWND, han
         let Some(handler) = ComPtr::from_borrowed(handler) else { return E_POINTER };
         let env = ComPtr::from_borrowed(this).unwrap();
         ui::post(move || {
-            let (hr, ctl) = match controller::Controller::create(env, parent) {
+            let (hr, ctl) = match controller::Controller::create(env, parent, None) {
                 Ok(c) => (S_OK, Some(c)),
                 Err(hr) => (hr, None),
             };

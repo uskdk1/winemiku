@@ -17,6 +17,7 @@ mod dispatch;
 mod entry;
 mod env;
 mod host;
+mod popup;
 mod profile;
 mod settings;
 mod surface;

@@ -107,6 +107,9 @@ pub enum ToClient {
     HistoryChanged { view: ViewId, can_go_back: bool, can_go_forward: bool },
     ScriptResult { view: ViewId, req: u64, ok: bool, json: String },
     WebMessage { view: ViewId, source: String, json: String },
+    /// window.open 등. `decision` 은 호스트가 이미 만든 새 엔진 뷰 번호 (0x8000_0000 이상).
+    /// DLL 은 그 뷰를 WebView 에 붙이거나(그 뒤로 그 번호로 메시지가 온다) DestroyView 로 버린다.
+    /// 그 전에 그 번호로 오는 메시지는 DLL 이 모아 두었다가 붙일 때 재생한다
     NewWindowRequested { view: ViewId, decision: u64, uri: String, user_initiated: bool },
     WindowCloseRequested { view: ViewId },
     Cursor { view: ViewId, name: String },

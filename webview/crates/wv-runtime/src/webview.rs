@@ -19,6 +19,8 @@ use wv_proto::{conv, ToClient, ToHost, ViewId};
 thread_local! {
     /// (연결, 뷰) → WebView COM 포인터 (참조를 갖지 않는다. WebView 가 없어질 때 지운다)
     static VIEWS: RefCell<HashMap<(u32, ViewId), usize>> = RefCell::new(HashMap::new());
+    /// 새 창(window.open)으로 호스트가 만든 엔진 뷰 중 아직 WebView 에 안 붙은 것 → 그동안 온 메시지
+    static PENDING: RefCell<HashMap<(u32, ViewId), Vec<ToClient>>> = RefCell::new(HashMap::new());
 }
 
 pub struct WebView {
@@ -27,7 +29,7 @@ pub struct WebView {
     content: Cell<HWND>,
     surface: Box<Surface>,
     conn: Option<Rc<HostConn>>,
-    view: ViewId,
+    view: Cell<ViewId>,
     source: RefCell<String>,
     title: RefCell<String>,
     can_go_back: Cell<BOOL>,
@@ -42,6 +44,12 @@ pub struct WebView {
     resource_filters: RefCell<Vec<(String, COREWEBVIEW2_WEB_RESOURCE_CONTEXT)>>,
     virtual_hosts: RefCell<Vec<(String, String, COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND)>>,
     events: Events,
+    /// 엔진 뷰를 바꿔 붙일 때(새 창) 다시 보낼 상태
+    size: Cell<(u32, u32)>,
+    visible: Cell<bool>,
+    zoom: Cell<f64>,
+    /// WindowCloseRequested 때 우리 쪽에서 할 일 (기본 팝업 창 닫기)
+    pub on_close: RefCell<Option<Box<dyn Fn()>>>,
 }
 
 impl EventSource for WebView {
@@ -54,16 +62,17 @@ impl Drop for WebView {
     fn drop(&mut self) {
         self.surface.detach();
         if let Some(c) = &self.conn {
-            VIEWS.with(|v| v.borrow_mut().remove(&(c.id, self.view)));
-            c.send(ToHost::DestroyView { view: self.view });
+            VIEWS.with(|v| v.borrow_mut().remove(&(c.id, self.view.get())));
+            c.send(ToHost::DestroyView { view: self.view.get() });
         }
     }
 }
 
 impl WebView {
-    pub fn create(env: ComPtr, content: HWND) -> ComPtr {
+    /// `existing`: 호스트가 이미 만든 엔진 뷰(새 창)를 쓸 때. 없으면 새로 만들어 달라고 한다
+    pub fn create(env: ComPtr, content: HWND, existing: Option<ViewId>) -> ComPtr {
         let conn = unsafe { Obj::<env::Environment>::from_this(env.as_ptr()) }.inner.conn.clone();
-        let view = conn.as_ref().map_or(0, |c| c.new_view_id());
+        let view = existing.unwrap_or_else(|| conn.as_ref().map_or(0, |c| c.new_view_id()));
         let surface = Surface::new(conn.clone(), view);
         surface.attach(content);
         let wv = WebView {
@@ -72,7 +81,7 @@ impl WebView {
             content: Cell::new(content),
             surface,
             conn,
-            view,
+            view: Cell::new(view),
             source: RefCell::new("about:blank".into()),
             title: RefCell::new(String::new()),
             can_go_back: Cell::new(0),
@@ -87,14 +96,52 @@ impl WebView {
             resource_filters: Default::default(),
             virtual_hosts: Default::default(),
             events: Default::default(),
+            size: Cell::new((1, 1)),
+            visible: Cell::new(true),
+            zoom: Cell::new(1.0),
+            on_close: Default::default(),
         };
         let p = Obj::new(wv);
         let w = me(p);
+        let r = unsafe { ComPtr::from_owned(p).unwrap() };
         if let Some(c) = &w.conn {
             VIEWS.with(|v| v.borrow_mut().insert((c.id, view), p as usize));
-            c.send(ToHost::CreateView { view, width: 1, height: 1, scale: 1.0 });
+            if existing.is_some() {
+                replay_pending(c.id, view);
+            } else {
+                c.send(ToHost::CreateView { view, width: 1, height: 1, scale: 1.0 });
+            }
         }
-        unsafe { ComPtr::from_owned(p).unwrap() }
+        r
+    }
+
+    /// 앱이 NewWindow 로 지정한 이 WebView 를 새 창 엔진 뷰(`pending`)에 다시 붙인다.
+    /// 원래 엔진 뷰는 버리고, 크기·표시·확대·사용자 스크립트를 새 뷰에 다시 보낸 뒤 모아 둔 메시지를 재생한다.
+    /// 다른 연결(다른 환경)의 WebView 면 붙일 수 없어 false
+    pub fn adopt(this: *mut c_void, conn_id: u32, pending: ViewId) -> bool {
+        let w = me(this);
+        let Some(c) = w.conn.clone().filter(|c| c.id == conn_id) else { return false };
+        let old = w.view.get();
+        VIEWS.with(|v| {
+            let mut v = v.borrow_mut();
+            v.remove(&(c.id, old));
+            v.insert((c.id, pending), this as usize);
+        });
+        c.send(ToHost::DestroyView { view: old });
+        w.view.set(pending);
+        w.surface.view.set(pending);
+        let (width, height) = w.size.get();
+        c.send(ToHost::Resize { view: pending, width, height, scale: 1.0 });
+        c.send(ToHost::SetVisible { view: pending, visible: w.visible.get() });
+        if w.zoom.get() != 1.0 {
+            c.send(ToHost::SetZoom { view: pending, zoom: w.zoom.get() });
+        }
+        for (id, script) in w.scripts.borrow().iter() {
+            c.send(ToHost::AddUserScript { view: pending, id: id.clone(), script: script.clone() });
+        }
+        wvlog!("새 창 뷰 {pending:#x} 를 WebView(뷰 {old}) 에 붙임");
+        replay_pending(c.id, pending);
+        true
     }
 
     /// 컨트롤러가 닫힘: 콘텐츠 창은 이미 없다
@@ -106,24 +153,28 @@ impl WebView {
 
     pub fn resize(this: *mut c_void, width: i32, height: i32) {
         let w = me(this);
-        w.send(ToHost::Resize { view: w.view, width: width.max(1) as u32, height: height.max(1) as u32, scale: 1.0 });
+        let s = (width.max(1) as u32, height.max(1) as u32);
+        w.size.set(s);
+        w.send(ToHost::Resize { view: w.view.get(), width: s.0, height: s.1, scale: 1.0 });
     }
 
     pub fn set_visible(this: *mut c_void, visible: bool) {
         let w = me(this);
-        w.send(ToHost::SetVisible { view: w.view, visible });
+        w.visible.set(visible);
+        w.send(ToHost::SetVisible { view: w.view.get(), visible });
     }
 
     pub fn set_zoom(this: *mut c_void, zoom: f64) {
         let w = me(this);
-        w.send(ToHost::SetZoom { view: w.view, zoom });
+        w.zoom.set(zoom);
+        w.send(ToHost::SetZoom { view: w.view.get(), zoom });
     }
 
     /// 쿠키 관리자 등 다른 객체가 이 WebView 의 연결로 보낼 때
     pub fn host_send(this: *mut c_void, f: impl FnOnce(ViewId) -> ToHost) {
         let w = me(this);
         if w.conn.is_some() {
-            w.send(f(w.view));
+            w.send(f(w.view.get()));
         }
     }
 
@@ -141,7 +192,7 @@ impl WebView {
         let req = w.next_req.get();
         w.next_req.set(req + 1);
         w.cookie_handlers.borrow_mut().insert(req, handler);
-        w.send(ToHost::GetCookies { view: w.view, req, uri });
+        w.send(ToHost::GetCookies { view: w.view.get(), req, uri });
     }
 
     fn send(&self, m: ToHost) {
@@ -232,7 +283,7 @@ unsafe extern "system" fn navigate(this: *mut c_void, uri: LPCWSTR) -> HRESULT {
     let w = me(this);
     let nav = w.next_nav_id();
     if w.conn.is_some() {
-        w.send(ToHost::Navigate { view: w.view, nav, uri: uri_to_engine(&uri) });
+        w.send(ToHost::Navigate { view: w.view.get(), nav, uri: uri_to_engine(&uri) });
     } else {
         fake_navigation(this, nav, uri);
     }
@@ -245,7 +296,7 @@ unsafe extern "system" fn navigate_to_string(this: *mut c_void, html: LPCWSTR) -
     let w = me(this);
     let nav = w.next_nav_id();
     if w.conn.is_some() {
-        w.send(ToHost::LoadHtml { view: w.view, nav, html });
+        w.send(ToHost::LoadHtml { view: w.view.get(), nav, html });
     } else {
         fake_navigation(this, nav, "about:blank".into());
     }
@@ -255,7 +306,7 @@ unsafe extern "system" fn navigate_to_string(this: *mut c_void, html: LPCWSTR) -
 unsafe extern "system" fn reload(this: *mut c_void) -> HRESULT {
     let w = me(this);
     if w.conn.is_some() {
-        w.send(ToHost::Reload { view: w.view });
+        w.send(ToHost::Reload { view: w.view.get() });
     } else {
         let uri = w.source.borrow().clone();
         fake_navigation(this, w.next_nav_id(), uri);
@@ -265,19 +316,19 @@ unsafe extern "system" fn reload(this: *mut c_void) -> HRESULT {
 
 unsafe extern "system" fn stop(this: *mut c_void) -> HRESULT {
     let w = me(this);
-    w.send(ToHost::Stop { view: w.view });
+    w.send(ToHost::Stop { view: w.view.get() });
     S_OK
 }
 
 unsafe extern "system" fn go_back(this: *mut c_void) -> HRESULT {
     let w = me(this);
-    w.send(ToHost::GoBack { view: w.view });
+    w.send(ToHost::GoBack { view: w.view.get() });
     S_OK
 }
 
 unsafe extern "system" fn go_forward(this: *mut c_void) -> HRESULT {
     let w = me(this);
-    w.send(ToHost::GoForward { view: w.view });
+    w.send(ToHost::GoForward { view: w.view.get() });
     S_OK
 }
 
@@ -363,7 +414,18 @@ pub fn on_host(conn: u32, m: ToClient) {
         | ToClient::HostCall { view, .. }
         | ToClient::ImeCursorArea { view, .. } => *view,
     };
-    let Some(p) = VIEWS.with(|v| v.borrow().get(&(conn, view)).copied()) else { return };
+    let Some(p) = VIEWS.with(|v| v.borrow().get(&(conn, view)).copied()) else {
+        // 아직 WebView 에 안 붙은 새 창 뷰: 붙일 때까지 모아 둔다 (프레임은 마지막 것만)
+        PENDING.with(|p| {
+            if let Some(q) = p.borrow_mut().get_mut(&(conn, view)) {
+                if matches!(m, ToClient::Frame { .. }) {
+                    q.retain(|x| !matches!(x, ToClient::Frame { .. }));
+                }
+                q.push(m);
+            }
+        });
+        return;
+    };
     let this = p as *mut c_void;
     // 처리기 안에서 앱이 마지막 참조를 놓아도 끝까지 살아 있게
     let _keep = unsafe { ComPtr::from_borrowed(this) };
@@ -414,9 +476,14 @@ pub fn on_host(conn: u32, m: ToClient) {
         ToClient::WebMessage { source, json, .. } => args::with(args::WebMessage { source: uri_to_app(&source), json }, |a| {
             fire!(w.events, "WebMessageReceived", ICoreWebView2WebMessageReceivedEventHandler, this, a)
         }),
-        ToClient::NewWindowRequested { uri, .. } => wvlog!("미구현 NewWindowRequested {uri}"),
+        ToClient::NewWindowRequested { decision, uri, user_initiated, .. } => {
+            new_window_requested(this, conn, decision as ViewId, uri_to_app(&uri), user_initiated)
+        }
         ToClient::WindowCloseRequested { .. } => {
-            fire!(w.events, "WindowCloseRequested", ICoreWebView2WindowCloseRequestedEventHandler, this, std::ptr::null_mut())
+            fire!(w.events, "WindowCloseRequested", ICoreWebView2WindowCloseRequestedEventHandler, this, std::ptr::null_mut());
+            if let Some(f) = w.on_close.borrow().as_ref() {
+                f();
+            }
         }
         ToClient::Cursor { name, .. } => w.surface.set_cursor(&name),
         ToClient::ImeCursorArea { x, y, width, height, .. } => w.surface.set_ime_area(x, y, width, height),
@@ -440,6 +507,73 @@ pub fn on_host(conn: u32, m: ToClient) {
 }
 
 /// 호스트 연결이 끊김
+/// 모아 둔 새 창 메시지 재생 (이제 VIEWS 에 붙어 있다)
+fn replay_pending(conn: u32, view: ViewId) {
+    if let Some(q) = PENDING.with(|p| p.borrow_mut().remove(&(conn, view))) {
+        for m in q {
+            on_host(conn, m);
+        }
+    }
+}
+
+/// window.open: 앱에 NewWindowRequested 를 알리고, 결정(지연이면 Complete 때)에 따라
+/// NewWindow 로 지정된 WebView 에 붙이거나 / Handled 면 버리거나 / 아니면 기본 팝업 창을 연다
+fn new_window_requested(this: *mut c_void, conn: u32, pending: ViewId, uri: String, user: bool) {
+    wvlog!("NewWindowRequested {uri} (새 뷰 {pending:#x})");
+    PENDING.with(|p| p.borrow_mut().insert((conn, pending), Vec::new()));
+    let a = Obj::new(args::NewWindowRequested {
+        uri: uri.clone(),
+        user_initiated: user as BOOL,
+        handled: Cell::new(0),
+        new_window: Default::default(),
+        deferral: Default::default(),
+    });
+    let args = unsafe { ComPtr::from_owned(a).unwrap() };
+    let w = me(this);
+    fire!(w.events, "NewWindowRequested", ICoreWebView2NewWindowRequestedEventHandler, this, args.as_ptr());
+    let opener = unsafe { ComPtr::from_borrowed(this).unwrap() };
+    let deferral = unsafe { Obj::<args::NewWindowRequested>::from_this(args.as_ptr()) }.inner.deferral.borrow().clone();
+    match deferral {
+        Some(d) => {
+            let a2 = args.clone();
+            let slot = &unsafe { Obj::<args::Deferral>::from_this(d.as_ptr()) }.inner.on_complete;
+            *slot.borrow_mut() = Some(Box::new(move || decide_new_window(opener.as_ptr(), conn, pending, &uri, a2.as_ptr())));
+        }
+        None => decide_new_window(opener.as_ptr(), conn, pending, &uri, args.as_ptr()),
+    }
+}
+
+fn decide_new_window(opener: *mut c_void, conn: u32, pending: ViewId, uri: &str, args: *mut c_void) {
+    let a = unsafe { &Obj::<args::NewWindowRequested>::from_this(args).inner };
+    let target = a.new_window.borrow().clone();
+    if let Some(t) = target {
+        if WebView::adopt(t.as_ptr(), conn, pending) {
+            return;
+        }
+        // 다른 환경의 WebView: 엔진 뷰를 옮길 수 없으니 그쪽에서 주소를 연다
+        wvlog!("NewWindow 가 다른 환경의 WebView → 그쪽에서 {uri} 탐색");
+        drop_pending(opener, conn, pending);
+        let u = wide(uri);
+        unsafe { com_call!(t.as_ptr(), ICoreWebView2, Navigate, u.as_ptr()) };
+        return;
+    }
+    if a.handled.get() != 0 {
+        wvlog!("NewWindowRequested 처리됨 (창 안 염)");
+        drop_pending(opener, conn, pending);
+        return;
+    }
+    // 기본: 우리가 팝업 창을 연다
+    let env = me(opener).env.clone();
+    if crate::popup::open(env, pending, uri).is_none() {
+        drop_pending(opener, conn, pending);
+    }
+}
+
+fn drop_pending(opener: *mut c_void, conn: u32, pending: ViewId) {
+    PENDING.with(|p| p.borrow_mut().remove(&(conn, pending)));
+    me(opener).send(ToHost::DestroyView { view: pending });
+}
+
 pub fn on_host_lost(conn: u32) {
     let n = VIEWS.with(|v| v.borrow().keys().filter(|(c, _)| *c == conn).count());
     wvlog!("호스트 연결 {conn} 끊김 (뷰 {n}개) — ProcessFailed 미구현");
@@ -452,7 +586,7 @@ unsafe extern "system" fn add_script(this: *mut c_void, js: LPCWSTR, handler: *m
     let id = n.to_string();
     let js = from_wide(js);
     wvlog!("AddScriptToExecuteOnDocumentCreated #{id} ({}자)", js.chars().count());
-    w.send(ToHost::AddUserScript { view: w.view, id: id.clone(), script: js.clone() });
+    w.send(ToHost::AddUserScript { view: w.view.get(), id: id.clone(), script: js.clone() });
     w.scripts.borrow_mut().push((id.clone(), js));
     if let Some(h) = ComPtr::from_borrowed(handler) {
         ui::post(move || {
@@ -466,7 +600,7 @@ unsafe extern "system" fn add_script(this: *mut c_void, js: LPCWSTR, handler: *m
 unsafe extern "system" fn remove_script(this: *mut c_void, id: LPCWSTR) -> HRESULT {
     let w = me(this);
     let id = from_wide(id);
-    w.send(ToHost::RemoveUserScript { view: w.view, id: id.clone() });
+    w.send(ToHost::RemoveUserScript { view: w.view.get(), id: id.clone() });
     w.scripts.borrow_mut().retain(|(i, _)| *i != id);
     S_OK
 }
@@ -482,7 +616,7 @@ unsafe extern "system" fn execute_script(this: *mut c_void, js: LPCWSTR, handler
         if let Some(h) = h {
             w.script_handlers.borrow_mut().insert(req, h);
         }
-        w.send(ToHost::ExecuteScript { view: w.view, req, script: js });
+        w.send(ToHost::ExecuteScript { view: w.view.get(), req, script: js });
     } else if let Some(h) = h {
         ui::post(move || {
             let s = wide("null");
@@ -494,13 +628,13 @@ unsafe extern "system" fn execute_script(this: *mut c_void, js: LPCWSTR, handler
 
 unsafe extern "system" fn post_json(this: *mut c_void, json: LPCWSTR) -> HRESULT {
     let w = me(this);
-    w.send(ToHost::PostWebMessage { view: w.view, json: from_wide(json) });
+    w.send(ToHost::PostWebMessage { view: w.view.get(), json: from_wide(json) });
     S_OK
 }
 
 unsafe extern "system" fn post_string(this: *mut c_void, s: LPCWSTR) -> HRESULT {
     let w = me(this);
-    w.send(ToHost::PostWebMessage { view: w.view, json: conv::json_string(&from_wide(s)) });
+    w.send(ToHost::PostWebMessage { view: w.view.get(), json: conv::json_string(&from_wide(s)) });
     S_OK
 }
 

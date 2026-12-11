@@ -79,6 +79,8 @@ struct Host {
     /// DLL 의 HostReply 를 기다리는 wm-host 스킴 요청 (g_object_ref 한 WebKitURISchemeRequest)
     host_calls: HashMap<u64, Ptr>,
     next_host_call: u64,
+    /// window.open 으로 생기는 새 엔진 뷰 번호 (POPUP_VIEW_BASE 부터)
+    next_popup_view: ViewId,
     decisions: HashMap<u64, Ptr>,
     next_decision: u64,
     next_engine_nav: u64,
@@ -168,6 +170,7 @@ fn main() {
                 by_wv: HashMap::new(),
                 host_calls: HashMap::new(),
                 next_host_call: 1,
+                next_popup_view: POPUP_VIEW_BASE,
                 decisions: HashMap::new(),
                 next_decision: 1,
                 next_engine_nav: 1 << 48,
@@ -440,7 +443,17 @@ unsafe fn dispatch(wpe: Ptr, e: Ptr) {
 }
 
 unsafe fn create_view(id: ViewId, width: u32, height: u32, _scale: f64) {
-    let Some((display, session, ua)) = with(|h| (h.display, h.session, h.user_agent.clone())) else { return };
+    new_engine_view(id, std::ptr::null_mut(), width, height);
+}
+
+/// 새 창(팝업)용 뷰 번호: DLL 이 매기는 번호(1부터)와 겹치지 않게 위쪽 절반
+const POPUP_VIEW_BASE: ViewId = 0x8000_0000;
+
+/// 엔진 뷰 하나 만들기. `related` 가 있으면 그 뷰와 같은 웹 프로세스·세션을 쓰는 새 창(window.open 대상)
+unsafe fn new_engine_view(id: ViewId, related: Ptr, width: u32, height: u32) -> Ptr {
+    let Some((display, session, ua)) = with(|h| (h.display, h.session, h.user_agent.clone())) else {
+        return std::ptr::null_mut();
+    };
     let settings = webkit_settings_new();
     if !ua.is_empty() {
         let s = c(&ua);
@@ -460,18 +473,32 @@ unsafe fn create_view(id: ViewId, width: u32, height: u32, _scale: f64) {
     webkit_user_content_manager_add_script(ucm, us);
     webkit_user_script_unref(us);
 
-    let wv = g_object_new(
-        webkit_web_view_get_type(),
-        c"display".as_ptr(),
-        display,
-        c"network-session".as_ptr(),
-        session,
-        c"settings".as_ptr(),
-        settings,
-        c"user-content-manager".as_ptr(),
-        ucm,
-        std::ptr::null::<c_char>(),
-    );
+    let wv = if related.is_null() {
+        g_object_new(
+            webkit_web_view_get_type(),
+            c"display".as_ptr(),
+            display,
+            c"network-session".as_ptr(),
+            session,
+            c"settings".as_ptr(),
+            settings,
+            c"user-content-manager".as_ptr(),
+            ucm,
+            std::ptr::null::<c_char>(),
+        )
+    } else {
+        // 디스플레이·세션은 related 의 것을 쓴다 (같이 주면 WebKit 이 경고하고 무시)
+        g_object_new(
+            webkit_web_view_get_type(),
+            c"related-view".as_ptr(),
+            related,
+            c"settings".as_ptr(),
+            settings,
+            c"user-content-manager".as_ptr(),
+            ucm,
+            std::ptr::null::<c_char>(),
+        )
+    };
     g_object_unref(settings);
     let wpe = webkit_web_view_get_wpe_view(wv);
     let data = id as usize as Ptr;
@@ -512,7 +539,8 @@ unsafe fn create_view(id: ViewId, width: u32, height: u32, _scale: f64) {
             },
         );
     });
-    log!("뷰 {id} 생성 {width}x{height}");
+    log!("뷰 {id:#x} 생성 {width}x{height}{}", if related.is_null() { "" } else { " (새 창)" });
+    wv
 }
 
 unsafe fn destroy_view(id: ViewId) {
@@ -662,12 +690,26 @@ unsafe extern "C" fn on_close(_wv: Ptr, data: Ptr) {
     send(ToClient::WindowCloseRequested { view: id_of(data) });
 }
 
-unsafe extern "C" fn on_create(_wv: Ptr, action: Ptr, data: Ptr) -> Ptr {
-    // TODO(3단계): 새 WebView 를 만들어 돌려주기. 지금은 알리기만 한다
+/// window.open / target=_blank: 원래 뷰와 연결된 새 엔진 뷰를 바로 만들어 돌려주고 DLL 에 알린다.
+/// DLL 은 앱의 결정(NewWindow 지정 / Handled / 기본 팝업)에 따라 이 뷰를 WebView 에 붙이거나 DestroyView 한다.
+/// 결정 전에 이 뷰에서 나는 이벤트는 DLL 이 모아 둔다.
+unsafe extern "C" fn on_create(wv: Ptr, action: Ptr, data: Ptr) -> Ptr {
     let uri = cstr(webkit_uri_request_get_uri(webkit_navigation_action_get_request(action)));
     let user = webkit_navigation_action_is_user_gesture(action) != 0;
-    send(ToClient::NewWindowRequested { view: id_of(data), decision: 0, uri, user_initiated: user });
-    std::ptr::null_mut()
+    let Some(new_id) = with(|h| {
+        let id = h.next_popup_view;
+        h.next_popup_view += 1;
+        id
+    }) else {
+        return std::ptr::null_mut();
+    };
+    let nw = new_engine_view(new_id, wv, 1, 1);
+    if nw.is_null() {
+        return std::ptr::null_mut();
+    }
+    send(ToClient::NewWindowRequested { view: id_of(data), decision: new_id as u64, uri, user_initiated: user });
+    // WebKit 이 참조 하나를 가져간다 (transfer full). 우리 View 도 하나 쥔다
+    g_object_ref(nw)
 }
 
 unsafe extern "C" fn on_script_message(_ucm: Ptr, value: Ptr, data: Ptr) {

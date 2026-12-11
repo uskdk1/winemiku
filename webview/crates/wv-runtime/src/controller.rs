@@ -31,13 +31,14 @@ impl EventSource for Controller {
 }
 
 impl Controller {
-    pub fn create(env: ComPtr, parent: HWND) -> Result<ComPtr, HRESULT> {
+    /// `existing`: 호스트가 이미 만든 엔진 뷰(새 창)를 쓸 때
+    pub fn create(env: ComPtr, parent: HWND, existing: Option<wv_proto::ViewId>) -> Result<ComPtr, HRESULT> {
         let content = ui::content_window(parent);
         if content.is_null() {
             wvlog!("콘텐츠 창 생성 실패 (parent={parent:?})");
             return Err(E_FAIL);
         }
-        let wv = webview::WebView::create(env, content);
+        let wv = webview::WebView::create(env, content, existing);
         let ctl = Controller {
             webview: RefCell::new(Some(wv)),
             content,
