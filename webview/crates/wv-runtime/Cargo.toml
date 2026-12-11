@@ -1,0 +1,14 @@
+[package]
+name = "wv-runtime"
+description = "가짜 WebView2 런타임: EmbeddedBrowserWebView.dll (WebView2Loader 가 불러 쓰는 진입점)"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+# WebView2Loader 는 <런타임>\EBWebView\x64\EmbeddedBrowserWebView.dll 을 연다 (Windows 는 대소문자 무시)
+name = "embeddedbrowserwebview"
+crate-type = ["cdylib"]
+
+[dependencies]
+wv-com.workspace = true
+windows-sys.workspace = true

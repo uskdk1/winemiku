@@ -1,0 +1,11 @@
+[package]
+name = "wv-com"
+description = "WebView2 COM 정의(생성)와 COM 객체 틀. Windows PE 대상"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+windows-sys.workspace = true
+
+[build-dependencies]
+wv-idl.workspace = true

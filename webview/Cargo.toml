@@ -1,0 +1,36 @@
+# WebView2 → WebKit 번역 계층.
+#
+# 대상이 둘이라 한 번에 `cargo build` 하지 않는다 (scripts/wv.sh 참고):
+#   - Windows PE (x86_64-pc-windows-gnu): wv-com, wv-runtime(EmbeddedBrowserWebView.dll), wv-sample
+#   - 리눅스: wv-idl(생성기, 빌드 때 호스트에서 돈다), 나중에 wv-host
+[workspace]
+resolver = "2"
+members = [
+    "crates/wv-idl",
+    "crates/wv-com",
+    "crates/wv-runtime",
+    "crates/wv-sample",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+wv-idl = { path = "crates/wv-idl" }
+wv-com = { path = "crates/wv-com" }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Networking_WinSock",
+] }
+
+[profile.release]
+debug = 1

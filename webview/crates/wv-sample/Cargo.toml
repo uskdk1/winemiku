@@ -1,0 +1,13 @@
+[package]
+name = "wv-sample"
+description = "시험용 WebView2 앱: 진짜 WebView2Loader.dll 로 환경·컨트롤러를 만들고 탐색·스크립트를 해 본다"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "wv-sample"
+path = "src/main.rs"
+
+[dependencies]
+wv-com.workspace = true
+windows-sys.workspace = true

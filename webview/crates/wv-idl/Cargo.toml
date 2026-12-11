@@ -1,0 +1,7 @@
+[package]
+name = "wv-idl"
+description = "WebView2.idl 파서와 Rust COM 정의 생성기 (빌드 때 호스트에서 실행)"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
