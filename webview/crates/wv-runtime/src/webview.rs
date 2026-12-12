@@ -29,7 +29,8 @@ pub struct WebView {
     content: Cell<HWND>,
     surface: Box<Surface>,
     conn: Option<Rc<HostConn>>,
-    view: Cell<ViewId>,
+    /// 엔진 뷰 번호 (새 창에 붙으면 바뀐다. 설정 객체도 같은 것을 본다)
+    view: Rc<Cell<ViewId>>,
     source: RefCell<String>,
     title: RefCell<String>,
     can_go_back: Cell<BOOL>,
@@ -74,14 +75,15 @@ impl WebView {
         let conn = unsafe { Obj::<env::Environment>::from_this(env.as_ptr()) }.inner.conn.clone();
         let view = existing.unwrap_or_else(|| conn.as_ref().map_or(0, |c| c.new_view_id()));
         let surface = Surface::new(conn.clone(), view);
+        let view_cell = Rc::new(Cell::new(view));
         surface.attach(content);
         let wv = WebView {
             env,
-            settings: settings::Settings::create(),
+            settings: settings::Settings::create(conn.clone().map(|c| (c, view_cell.clone()))),
             content: Cell::new(content),
             surface,
             conn,
-            view: Cell::new(view),
+            view: view_cell,
             source: RefCell::new("about:blank".into()),
             title: RefCell::new(String::new()),
             can_go_back: Cell::new(0),
@@ -133,6 +135,7 @@ impl WebView {
         let (width, height) = w.size.get();
         c.send(ToHost::Resize { view: pending, width, height, scale: 1.0 });
         c.send(ToHost::SetVisible { view: pending, visible: w.visible.get() });
+        unsafe { Obj::<settings::Settings>::from_this(w.settings.as_ptr()) }.inner.push_all();
         if w.zoom.get() != 1.0 {
             c.send(ToHost::SetZoom { view: pending, zoom: w.zoom.get() });
         }

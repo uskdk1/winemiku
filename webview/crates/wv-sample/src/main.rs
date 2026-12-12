@@ -167,6 +167,19 @@ unsafe extern "system" fn ctl_done(_this: *mut c_void, hr: HRESULT, ctl: *mut c_
     com_call!(wv.as_ptr(), ICoreWebView2, add_NavigationCompleted, h, &mut tok);
     drop(ComPtr::from_owned(h));
 
+    // 시험 모드: UA 바꾸기 (교보처럼 Settings.UserAgent)
+    if let Ok(ua) = std::env::var("WV_SAMPLE_UA") {
+        let mut s = std::ptr::null_mut();
+        com_call!(wv.as_ptr(), ICoreWebView2, get_Settings, &mut s);
+        if let Some(s) = ComPtr::from_owned(s) {
+            if let Some(s2) = s.query(&ICoreWebView2Settings2::IID) {
+                let u = wide(&ua);
+                let r = com_call!(s2.as_ptr(), ICoreWebView2Settings2, put_UserAgent, u.as_ptr());
+                say!("put_UserAgent({ua}) → {r:#x}");
+            }
+        }
+    }
+
     // 시험 모드: 가상 호스트 폴더 / 리소스 가로채기
     if let Ok(folder) = std::env::var("WV_SAMPLE_VHOST") {
         if let Some(wv3) = wv.query(&ICoreWebView2_3::IID) {

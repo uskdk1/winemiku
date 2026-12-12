@@ -24,6 +24,7 @@ macro_rules! log {
 mod cookies;
 mod hostcall;
 mod resource;
+mod ua;
 
 /// `window.chrome.webview` 흉내 (문서 시작 때 모든 프레임에)
 const POLYFILL: &str = r#"(function () {
@@ -70,6 +71,10 @@ struct View {
     filters: String,
     /// 앱 응답으로 띄우는 문서 주소 (그 탐색 결정은 다시 가로채지 않는다)
     alt_uri: Option<String>,
+    /// WebKit 이 거부한 앱 UA (있으면 웹 확장·스크립트로 적용, ua.rs)
+    ua_override: Option<String>,
+    /// 그 navigator 스크립트 (WebKitUserScript)
+    ua_script: Ptr,
 }
 
 struct Host {
@@ -234,9 +239,7 @@ unsafe fn setup_web_process_extension() {
     let ctx = webkit_web_context_get_default();
     let d = c(&dir);
     webkit_web_context_set_web_process_extensions_directory(ctx, d.as_ptr());
-    let lines: String = wv_proto::identity::client_hint_headers().iter().map(|(n, v)| format!("{n}: {v}\n")).collect();
-    let s = c(&lines);
-    webkit_web_context_set_web_process_extensions_initialization_user_data(ctx, g_variant_new_string(s.as_ptr()));
+    ua::set_init_data(None);
     log!("웹 프로세스 확장 {dir}");
 }
 
@@ -378,10 +381,7 @@ fn handle(m: ToHost) {
                 }
             }
             ToHost::SetUserAgent { view, user_agent } => {
-                if let Some((wv, _)) = view_ptrs(view) {
-                    let s = c(&user_agent);
-                    webkit_settings_set_user_agent(webkit_web_view_get_settings(wv), s.as_ptr());
-                }
+                ua::set(view, &user_agent);
             }
             ToHost::SetScriptEnabled { view, enabled } => {
                 if let Some((wv, _)) = view_ptrs(view) {
@@ -575,6 +575,8 @@ unsafe fn new_engine_view(id: ViewId, related: Ptr, width: u32, height: u32) -> 
                 pending_frame: None,
                 filters: String::new(),
                 alt_uri: None,
+                ua_override: None,
+                ua_script: std::ptr::null_mut(),
             },
         );
     });
@@ -593,6 +595,9 @@ unsafe fn destroy_view(id: ViewId) {
     })
     .flatten()
     {
+        if !v.ua_script.is_null() {
+            webkit_user_script_unref(v.ua_script);
+        }
         for (_, us) in v.scripts {
             webkit_user_script_unref(us);
         }
@@ -615,10 +620,10 @@ unsafe extern "C" fn on_load_changed(wv: Ptr, event: c_int, data: Ptr) {
     let nav = with(|h| h.views.get(&id).map(|v| v.nav)).flatten().unwrap_or(0);
     match event {
         WEBKIT_LOAD_STARTED => {
-            let filters = with(|h| {
+            let (filters, ua) = with(|h| {
                 h.views.get_mut(&id).map(|v| {
                     v.failed = false;
-                    v.filters.clone()
+                    (v.filters.clone(), v.ua_override.clone())
                 })
             })
             .flatten()
@@ -626,6 +631,9 @@ unsafe extern "C" fn on_load_changed(wv: Ptr, event: c_int, data: Ptr) {
             // 새 웹 프로세스일 수 있으니 필터를 다시 보낸다 (하위 리소스 요청보다 먼저 도착)
             if !filters.is_empty() {
                 resource::push_filters(wv, &filters);
+            }
+            if let Some(ua) = ua {
+                ua::push(wv, &ua);
             }
         }
         WEBKIT_LOAD_COMMITTED => {

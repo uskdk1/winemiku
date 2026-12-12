@@ -337,6 +337,65 @@ pub fn json_string_value(json: &str) -> Option<String> {
     Some(out)
 }
 
+/// WebKit 이 받아들이는 User-Agent 형식인가 (RFC 9110: product *( 공백 ( product / comment ) )).
+/// WebKit 의 `isValidUserAgentHeaderValue` 와 같은 판단: 아니면 `webkit_settings_set_user_agent` 가 거부한다.
+/// Chromium(WebView2)은 아무 문자열이나 받으므로, 앱이 준 UA 가 여기서 걸리면 우리가 따로 적용해야 한다
+/// (예: 교보 "...Safari/537.36; Android" — 괄호 밖 `;`).
+pub fn is_valid_user_agent(ua: &str) -> bool {
+    fn tchar(c: char) -> bool {
+        c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c)
+    }
+    let s: Vec<char> = ua.chars().collect();
+    let mut i = 0;
+    let mut products = 0;
+    while i < s.len() {
+        match s[i] {
+            ' ' | '\t' => i += 1,
+            '(' => {
+                // 주석: 괄호 짝(중첩 허용), 안은 보이는 ASCII·공백·역슬래시 이스케이프
+                let mut depth = 0;
+                loop {
+                    let Some(&c) = s.get(i) else { return false };
+                    match c {
+                        '(' => depth += 1,
+                        ')' => depth -= 1,
+                        '\\' => i += 1,
+                        c if c == ' ' || c == '\t' || (c.is_ascii_graphic()) => {}
+                        _ => return false,
+                    }
+                    i += 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+            }
+            c if tchar(c) => {
+                // product = token [ "/" token ]
+                while i < s.len() && tchar(s[i]) {
+                    i += 1;
+                }
+                if s.get(i) == Some(&'/') {
+                    i += 1;
+                    let start = i;
+                    while i < s.len() && tchar(s[i]) {
+                        i += 1;
+                    }
+                    if i == start {
+                        return false;
+                    }
+                }
+                products += 1;
+                // 다음은 공백이거나 끝
+                if i < s.len() && s[i] != ' ' && s[i] != '\t' {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    products > 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -419,5 +478,19 @@ mod tests {
         assert_eq!(json_string_value(r#""😀""#).as_deref(), Some("😀"));
         assert_eq!(json_string_value("{\"a\":1}"), None);
         assert_eq!(json_string_value(r#""a" + "b""#), None);
+    }
+
+    #[test]
+    fn user_agents() {
+        assert!(is_valid_user_agent(crate::identity::USER_AGENT));
+        assert!(is_valid_user_agent("Mozilla/5.0 (Windows NT 6.2; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/74 Safari/537.36"));
+        assert!(is_valid_user_agent("MyApp"));
+        assert!(is_valid_user_agent("A/1 (x (nested) y)"));
+        // 교보: 괄호 밖 `;`
+        assert!(!is_valid_user_agent("Mozilla/5.0 (Windows NT 6.2; WOW64) AppleWebKit/537.36 Safari/537.36; Android"));
+        assert!(!is_valid_user_agent("Mozilla/5.0 시험"));
+        assert!(!is_valid_user_agent(""));
+        assert!(!is_valid_user_agent("A/"));
+        assert!(!is_valid_user_agent("A (open"));
     }
 }

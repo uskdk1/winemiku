@@ -8,6 +8,9 @@ pub const MAJOR: &str = "158";
 /// Edge WebView2 158 의 UA (Chromium 의 축약 UA 형식)
 pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0";
 
+/// 웹 확장 초기화 데이터에서 "앱이 정한 UA" 줄의 이름 (머리글로 보내지 않는다. wv-host ua.rs, wv-webext)
+pub const INIT_UA_KEY: &str = "wm-ua";
+
 /// GREASE 브랜드 (Chromium 은 버전마다 바꾼다)
 const GREASE: (&str, &str) = ("Not_A Brand", "99");
 
