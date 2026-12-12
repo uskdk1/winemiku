@@ -207,3 +207,66 @@ unsafe extern "system" fn sdo_get_deferral(this: *mut c_void, out: *mut *mut c_v
     }
     wv_com::strings::out_val(out, d.as_ref().unwrap().clone().into_raw())
 }
+
+/// ProcessFailed. 프레임 정보는 없다 (빈 모음)
+pub struct ProcessFailed {
+    pub kind: COREWEBVIEW2_PROCESS_FAILED_KIND,
+    pub reason: COREWEBVIEW2_PROCESS_FAILED_REASON,
+    pub exit_code: i32,
+    pub description: String,
+}
+
+com_class!(ProcessFailed, ICoreWebView2ProcessFailedEventArgs3, |vt| {
+    getter!(vt, ICoreWebView2ProcessFailedEventArgs3, ProcessFailed, get_ProcessFailedKind: COREWEBVIEW2_PROCESS_FAILED_KIND, |me| me.kind);
+    getter!(vt, ICoreWebView2ProcessFailedEventArgs3, ProcessFailed, get_Reason: COREWEBVIEW2_PROCESS_FAILED_REASON, |me| me.reason);
+    getter!(vt, ICoreWebView2ProcessFailedEventArgs3, ProcessFailed, get_ExitCode: i32, |me| me.exit_code);
+    str_getter!(vt, ICoreWebView2ProcessFailedEventArgs3, ProcessFailed, get_ProcessDescription, |me| me.description.clone());
+    set!(vt, ICoreWebView2ProcessFailedEventArgs3, get_FrameInfosForFailedProcess, pf_frames);
+    str_getter!(vt, ICoreWebView2ProcessFailedEventArgs3, ProcessFailed, get_FailureSourceModulePath, |_me| "");
+});
+
+unsafe extern "system" fn pf_frames(_this: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+    wv_com::strings::out_val(out, Obj::new(EmptyFrames))
+}
+
+/// 빈 프레임 정보 모음
+pub struct EmptyFrames;
+
+com_class!(EmptyFrames, ICoreWebView2FrameInfoCollection, |vt| {
+    set!(vt, ICoreWebView2FrameInfoCollection, GetIterator, frames_iter);
+});
+
+unsafe extern "system" fn frames_iter(_this: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+    wv_com::strings::out_val(out, Obj::new(EmptyFramesIter))
+}
+
+pub struct EmptyFramesIter;
+
+com_class!(EmptyFramesIter, ICoreWebView2FrameInfoCollectionIterator, |vt| {
+    getter!(vt, ICoreWebView2FrameInfoCollectionIterator, EmptyFramesIter, get_HasCurrent: BOOL, |_me| 0);
+    set!(vt, ICoreWebView2FrameInfoCollectionIterator, GetCurrent, frames_none);
+    set!(vt, ICoreWebView2FrameInfoCollectionIterator, MoveNext, frames_move);
+});
+
+unsafe extern "system" fn frames_none(_this: *mut c_void, _out: *mut *mut c_void) -> HRESULT {
+    0x8007_0585u32 as HRESULT // HRESULT_FROM_WIN32(ERROR_INVALID_INDEX)
+}
+
+unsafe extern "system" fn frames_move(_this: *mut c_void, has: *mut BOOL) -> HRESULT {
+    wv_com::strings::out_val(has, 0)
+}
+
+/// 환경의 BrowserProcessExited
+pub struct BrowserExited {
+    pub failed: bool,
+    pub pid: u32,
+}
+
+com_class!(BrowserExited, ICoreWebView2BrowserProcessExitedEventArgs, |vt| {
+    getter!(vt, ICoreWebView2BrowserProcessExitedEventArgs, BrowserExited, get_BrowserProcessExitKind: COREWEBVIEW2_BROWSER_PROCESS_EXIT_KIND, |me| if me.failed {
+        COREWEBVIEW2_BROWSER_PROCESS_EXIT_KIND_FAILED
+    } else {
+        COREWEBVIEW2_BROWSER_PROCESS_EXIT_KIND_NORMAL
+    });
+    getter!(vt, ICoreWebView2BrowserProcessExitedEventArgs, BrowserExited, get_BrowserProcessId: u32, |me| me.pid);
+});

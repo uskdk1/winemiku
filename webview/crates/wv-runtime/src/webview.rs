@@ -567,7 +567,16 @@ pub fn on_host(conn: u32, m: ToClient) {
         ToClient::ResourceRequest { req, uri, method, headers, main, body, .. } => {
             resource_requested(this, req, crate::resource::RawRequest { uri: uri_to_app(&uri), method, headers, body }, main)
         }
-        ToClient::ProcessFailed { reason, .. } => wvlog!("웹 프로세스 실패 {reason} (ProcessFailed 미구현)"),
+        ToClient::ProcessFailed { reason, .. } => {
+            // 웹 프로세스(우리의 렌더 프로세스). 호스트의 web-process-terminated 이유: 0 크래시, 1 메모리 초과, 2 API 로 끝냄
+            let (kind, why) = match reason.as_str() {
+                "unresponsive" => (COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE, COREWEBVIEW2_PROCESS_FAILED_REASON_UNRESPONSIVE),
+                "1" => (COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED, COREWEBVIEW2_PROCESS_FAILED_REASON_OUT_OF_MEMORY),
+                "2" => (COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED, COREWEBVIEW2_PROCESS_FAILED_REASON_TERMINATED),
+                _ => (COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED, COREWEBVIEW2_PROCESS_FAILED_REASON_CRASHED),
+            };
+            process_failed(this, kind, why, 0, "WPE 웹 프로세스");
+        }
         ToClient::HostCall { req, json, .. } => {
             let reply = w.host_objects.handle(&json);
             w.send(ToHost::HostReply { view, req, json: reply });
@@ -704,8 +713,47 @@ fn drop_pending(opener: *mut c_void, conn: u32, pending: ViewId) {
 }
 
 pub fn on_host_lost(conn: u32) {
-    let n = VIEWS.with(|v| v.borrow().keys().filter(|(c, _)| *c == conn).count());
-    wvlog!("호스트 연결 {conn} 끊김 (뷰 {n}개) — ProcessFailed 미구현");
+    let views: Vec<usize> = VIEWS.with(|v| v.borrow().iter().filter(|((c, _), _)| *c == conn).map(|(_, p)| *p).collect());
+    // 종료 코드·PID 는 연결이 들고 있다 (어느 WebView 의 것이든 같은 연결)
+    let info = views.first().and_then(|p| me(*p as *mut c_void).conn.clone()).map(|c| {
+        c.mark_dead();
+        (c.exit_code(), c.pid)
+    });
+    let (code, pid) = info.unwrap_or((None, 0));
+    let failed = code != Some(0);
+    wvlog!("호스트 연결 {conn} 끊김 (뷰 {}개, 종료 코드 {code:?})", views.len());
+    for p in views {
+        // 앱이 처리기 안에서 WebView 를 놓을 수 있으니 붙잡고 부른다
+        let keep = unsafe { ComPtr::from_borrowed(p as *mut c_void).unwrap() };
+        fail_pending(keep.as_ptr());
+        let why = if failed { COREWEBVIEW2_PROCESS_FAILED_REASON_CRASHED } else { COREWEBVIEW2_PROCESS_FAILED_REASON_NORMAL_EXIT };
+        process_failed(keep.as_ptr(), COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED, why, code.unwrap_or(0) as i32, "wm-webview-host");
+    }
+    crate::env::browser_exited(conn, failed, pid);
+}
+
+/// ProcessFailed 이벤트
+fn process_failed(this: *mut c_void, kind: COREWEBVIEW2_PROCESS_FAILED_KIND, reason: COREWEBVIEW2_PROCESS_FAILED_REASON, exit_code: i32, desc: &str) {
+    let w = me(this);
+    wvlog!("ProcessFailed 종류={kind} 이유={reason}");
+    let a = Obj::new(args::ProcessFailed { kind, reason, exit_code, description: desc.into() });
+    let a = unsafe { ComPtr::from_owned(a).unwrap() };
+    fire!(w.events, "ProcessFailed", ICoreWebView2ProcessFailedEventHandler, this, a.as_ptr());
+}
+
+/// 호스트가 죽음: 답을 기다리던 처리기를 실패로 끝낸다 (앱이 영원히 기다리지 않게)
+fn fail_pending(this: *mut c_void) {
+    let w = me(this);
+    const E_ABORT: HRESULT = 0x8000_4004u32 as HRESULT;
+    let scripts: Vec<ComPtr> = w.script_handlers.borrow_mut().drain().map(|(_, h)| h).collect();
+    let null = wide("null");
+    for h in scripts {
+        unsafe { com_call!(h.as_ptr(), ICoreWebView2ExecuteScriptCompletedHandler, Invoke, E_ABORT, null.as_ptr()) };
+    }
+    let cookies: Vec<ComPtr> = w.cookie_handlers.borrow_mut().drain().map(|(_, h)| h).collect();
+    for h in cookies {
+        unsafe { com_call!(h.as_ptr(), ICoreWebView2GetCookiesCompletedHandler, Invoke, E_ABORT, std::ptr::null_mut()) };
+    }
 }
 
 unsafe extern "system" fn add_script(this: *mut c_void, js: LPCWSTR, handler: *mut c_void) -> HRESULT {

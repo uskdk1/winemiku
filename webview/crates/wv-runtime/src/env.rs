@@ -66,8 +66,33 @@ impl Environment {
             conn: conn.map(std::rc::Rc::new),
             events: Default::default(),
         });
+        if let Some(c) = &unsafe { Obj::<Environment>::from_this(p) }.inner.conn {
+            ENVS.with(|e| e.borrow_mut().insert(c.id, p as usize));
+        }
         unsafe { ComPtr::from_owned(p).unwrap() }
     }
+}
+
+thread_local! {
+    /// 호스트 연결 번호 → 환경 COM 포인터 (참조 없음, 환경이 없어질 때 지운다). 호스트가 죽으면 BrowserProcessExited 를 낸다
+    static ENVS: std::cell::RefCell<std::collections::HashMap<u32, usize>> = Default::default();
+}
+
+impl Drop for Environment {
+    fn drop(&mut self) {
+        if let Some(c) = &self.conn {
+            ENVS.with(|e| e.borrow_mut().remove(&c.id));
+        }
+    }
+}
+
+/// 호스트(우리의 "브라우저 프로세스")가 끝남
+pub fn browser_exited(conn: u32, failed: bool, pid: u32) {
+    let Some(p) = ENVS.with(|e| e.borrow().get(&conn).copied()) else { return };
+    let env = unsafe { ComPtr::from_borrowed(p as *mut c_void).unwrap() };
+    let a = unsafe { ComPtr::from_owned(Obj::new(crate::args::BrowserExited { failed, pid })).unwrap() };
+    let me = unsafe { &Obj::<Environment>::from_this(env.as_ptr()).inner };
+    fire!(me.events, "BrowserProcessExited", ICoreWebView2BrowserProcessExitedEventHandler, env.as_ptr(), a.as_ptr());
 }
 
 com_class!(Environment, ICoreWebView2Environment15, |vt| {

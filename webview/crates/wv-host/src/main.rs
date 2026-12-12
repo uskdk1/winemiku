@@ -1,6 +1,6 @@
 //! wm-webview-host: WPE WebKit 으로 웹 콘텐츠를 그리고 wv-runtime(Wine 안 DLL)과 통신한다.
 //!
-//! 사용: `wm-webview-host <소켓 경로> <데이터 폴더>`
+//! 사용: `wm-webview-host <소켓 경로> <데이터 폴더> [앱의 리눅스 PID]` (앱 PID 는 보통 연결의 SO_PEERCRED 로 안다. 앱이 끝나면 같이 끝난다)
 //! 소켓을 열고 DLL 하나의 연결을 기다린다. 연결이 끊기면 끝난다. 규약은 wv-proto 참고.
 //!
 //! 스레드: 메인 스레드가 GLib 메인 루프와 WebKit 을 돌린다. 소켓 읽기 스레드는 메시지를
@@ -147,6 +147,9 @@ fn main() {
         log!("소켓 {sock} 열기 실패: {e}");
         std::process::exit(1)
     });
+    // 앱 찾기용 표시 파일: DLL 이 연결 직후 매핑한다 (find_mapper)
+    let marker = format!("{sock}.app");
+    let _ = std::fs::write(&marker, [0u8; 4096]);
     log!("연결 대기 {sock}");
     let (mut stream, _) = listener.accept().expect("accept");
     let _ = std::fs::remove_file(sock);
@@ -204,6 +207,14 @@ fn main() {
             })
         });
         send(ToClient::Ready { version: VERSION, engine: "WPE WebKit".into() });
+
+        // 앱(Wine 프로세스)이 끝나면 같이 끝난다: Wine 은 소켓을 wineserver 도 쥐고 있어서, 앱이 죽어도
+        // 같은 prefix 의 다른 프로그램이 wineserver 를 살려 두면 연결이 끊기지 않는다 (호스트가 계속 남았음)
+        // 앱의 리눅스 PID: 앱 안에서 /proc/self 를 읽거나 소켓의 SO_PEERCRED 를 보면 wineserver 가 나온다 (파일 열기·연결을
+        // wineserver 가 대신 함). 매핑은 앱 주소 공간에 생기므로, DLL 이 매핑한 표시 파일을 /proc/*/maps 에서 찾는다
+        if let Some(pid) = args.get(3).and_then(|p| p.parse::<u32>().ok()).or_else(|| find_mapper(&marker)) {
+            watch_app(pid);
+        }
 
         // 읽기 스레드 → 메인 루프
         std::thread::spawn(move || loop {
@@ -572,6 +583,7 @@ unsafe fn new_engine_view(id: ViewId, related: Ptr, width: u32, height: u32) -> 
     connect(wv, c"notify::title", on_notify_title as *const c_void, data);
     connect(wv, c"notify::uri", on_notify_uri as *const c_void, data);
     connect(wv, c"web-process-terminated", on_process_terminated as *const c_void, data);
+    connect(wv, c"notify::is-web-process-responsive", on_responsive_changed as *const c_void, data);
     connect(wv, c"close", on_close as *const c_void, data);
     connect(wv, c"create", on_create as *const c_void, data);
     connect(ucm, c"script-message-received::wmWebView", on_script_message as *const c_void, data);
@@ -784,6 +796,17 @@ unsafe extern "C" fn on_process_terminated(_wv: Ptr, reason: c_int, data: Ptr) {
     send(ToClient::ProcessFailed { view: id_of(data), reason: format!("{reason}") });
 }
 
+/// 웹 프로세스가 응답하지 않음 (WebKit 이 판단) → RENDER_PROCESS_UNRESPONSIVE
+unsafe extern "C" fn on_responsive_changed(wv: Ptr, _pspec: Ptr, data: Ptr) {
+    extern "C" {
+        fn webkit_web_view_get_is_web_process_responsive(wv: Ptr) -> gboolean;
+    }
+    if webkit_web_view_get_is_web_process_responsive(wv) == 0 {
+        log!("웹 프로세스 응답 없음");
+        send(ToClient::ProcessFailed { view: id_of(data), reason: "unresponsive".into() });
+    }
+}
+
 unsafe extern "C" fn on_close(_wv: Ptr, data: Ptr) {
     send(ToClient::WindowCloseRequested { view: id_of(data) });
 }
@@ -949,4 +972,39 @@ fn flush() {
 #[no_mangle]
 pub unsafe extern "C" fn wm_rs_clipboard_copied(text: *const c_char) {
     send(ToClient::ClipboardText { text: cstr(text) });
+}
+
+/// 앱 프로세스를 1초마다 확인하다 없어지면(또는 PID 가 다른 프로세스로 재사용되면) 메인 루프를 끝낸다
+fn watch_app(pid: u32) {
+    /// /proc/<pid>/stat 의 시작 시각 (22번째 칸. 2번째 칸 이름에 공백이 있을 수 있어 ')' 뒤부터 센다)
+    fn start_time(pid: u32) -> Option<String> {
+        let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        s.rsplit_once(')')?.1.split_whitespace().nth(19).map(str::to_string)
+    }
+    let Some(started) = start_time(pid) else {
+        log!("앱 프로세스 {pid} 를 찾을 수 없음 (감시 안 함)");
+        return;
+    };
+    log!("앱 프로세스 {pid} 감시");
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        if start_time(pid).as_deref() != Some(started.as_str()) {
+            log!("앱 프로세스 {pid} 끝남 → 호스트도 끝냄");
+            unsafe { g_main_context_invoke(std::ptr::null_mut(), on_message, Box::into_raw(Box::new(None::<ToHost>)) as Ptr) };
+            return;
+        }
+    });
+}
+
+/// 표시 파일을 매핑한 프로세스 (= DLL 이 든 앱). DLL 은 Hello 전에 매핑하므로 Hello 뒤에 부른다
+fn find_mapper(marker: &str) -> Option<u32> {
+    let me = std::process::id();
+    let found = std::fs::read_dir("/proc").ok()?.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u32>().ok()).find(|&pid| {
+        pid != me && std::fs::read_to_string(format!("/proc/{pid}/maps")).is_ok_and(|m| m.lines().any(|l| l.ends_with(marker)))
+    });
+    let _ = std::fs::remove_file(marker);
+    if found.is_none() {
+        log!("표시 파일을 매핑한 앱 프로세스를 못 찾음 (앱 감시 안 함)");
+    }
+    found
 }

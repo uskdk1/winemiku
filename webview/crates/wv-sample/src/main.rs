@@ -34,6 +34,8 @@ struct State {
     controller: Option<ComPtr>,
     webview: Option<ComPtr>,
     env: Option<ComPtr>,
+    /// 환경을 다시 만들 때 쓸 것 (만드는 함수, 런타임 폴더, 사용자 데이터 폴더)
+    create: Option<(CreateEnv, Option<Vec<u16>>, Vec<u16>)>,
 }
 
 fn state<R>(f: impl FnOnce(&mut State) -> R) -> R {
@@ -62,6 +64,51 @@ com_class!(NavCompleted, ICoreWebView2NavigationCompletedEventHandler, |vt| {
 com_class!(ScriptDone, ICoreWebView2ExecuteScriptCompletedHandler, |vt| {
     set!(vt, ICoreWebView2ExecuteScriptCompletedHandler, Invoke, script_done);
 });
+
+/// ProcessFailed: 웹 프로세스가 죽으면 새로 고침, 브라우저(호스트)가 죽으면 환경부터 다시 만든다 (실제 앱들이 하는 것)
+struct ProcFailed;
+com_class!(ProcFailed, ICoreWebView2ProcessFailedEventHandler, |vt| {
+    set!(vt, ICoreWebView2ProcessFailedEventHandler, Invoke, process_failed);
+});
+
+unsafe extern "system" fn process_failed(_this: *mut c_void, sender: *mut c_void, args: *mut c_void) -> HRESULT {
+    let mut kind = 0;
+    com_call!(args, ICoreWebView2ProcessFailedEventArgs, get_ProcessFailedKind, &mut kind);
+    let (mut reason, mut code) = (0, 0);
+    com_call!(args, ICoreWebView2ProcessFailedEventArgs2, get_Reason, &mut reason);
+    com_call!(args, ICoreWebView2ProcessFailedEventArgs2, get_ExitCode, &mut code);
+    let mut d: LPWSTR = std::ptr::null_mut();
+    com_call!(args, ICoreWebView2ProcessFailedEventArgs2, get_ProcessDescription, &mut d);
+    say!("ProcessFailed 종류={kind} 이유={reason} 종료 코드={code} ({})", from_wide(d));
+    match kind {
+        COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED | COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE => {
+            say!("새로 고침");
+            com_call!(sender, ICoreWebView2, Reload);
+        }
+        COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED => {
+            say!("환경 다시 만들기");
+            if let Some(c) = state(|s| s.controller.take()) {
+                com_call!(c.as_ptr(), ICoreWebView2Controller, Close);
+            }
+            state(|s| {
+                s.webview = None;
+                s.env = None;
+            });
+            create_env();
+        }
+        _ => {}
+    }
+    S_OK
+}
+
+/// 환경 만들기 (처음과 브라우저가 죽은 뒤)
+unsafe fn create_env() {
+    let Some((create, folder, udf)) = state(|s| s.create.clone()) else { return };
+    let h = Obj::new(EnvDone);
+    let hr = create(folder.as_ref().map_or(std::ptr::null(), |f| f.as_ptr()), udf.as_ptr(), std::ptr::null_mut(), h);
+    drop(ComPtr::from_owned(h));
+    say!("CreateCoreWebView2EnvironmentWithOptions → {hr:#x}");
+}
 
 /// WV_SAMPLE_DOWNLOAD=log | cancel | <윈도 경로>: DownloadStarting 기록, 취소, 또는 저장 위치 바꾸기
 struct DownloadHandler;
@@ -215,6 +262,9 @@ unsafe extern "system" fn ctl_done(_this: *mut c_void, hr: HRESULT, ctl: *mut c_
     drop(ComPtr::from_owned(h));
     let h = Obj::new(NavCompleted);
     com_call!(wv.as_ptr(), ICoreWebView2, add_NavigationCompleted, h, &mut tok);
+    drop(ComPtr::from_owned(h));
+    let h = Obj::new(ProcFailed);
+    com_call!(wv.as_ptr(), ICoreWebView2, add_ProcessFailed, h, &mut tok);
     drop(ComPtr::from_owned(h));
 
     // 시험 모드: 다운로드
@@ -382,16 +432,10 @@ fn main() {
             SetTimer(hwnd, 1, secs * 1000, None);
         }
 
-        let folder = wide(&args[2]);
-        let folder_p = if args[2] == "-" { std::ptr::null() } else { folder.as_ptr() };
+        let folder = (args[2] != "-").then(|| wide(&args[2]));
         let udf = wide(&format!("{}\\wv-sample-data", std::env::temp_dir().display()));
-        let h = Obj::new(EnvDone);
-        let hr = create(folder_p, udf.as_ptr(), std::ptr::null_mut(), h);
-        drop(ComPtr::from_owned(h));
-        say!("CreateCoreWebView2EnvironmentWithOptions → {hr:#x}");
-        if hr < 0 {
-            std::process::exit(1);
-        }
+        state(|s| s.create = Some((create, folder, udf)));
+        create_env();
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {

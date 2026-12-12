@@ -11,7 +11,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Networking::WinSock::*;
 use windows_sys::Win32::System::LibraryLoader::*;
-use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapFree};
+use windows_sys::Win32::Storage::FileSystem::*;
+use windows_sys::Win32::System::Memory::*;
+use std::ffi::c_void;
 use windows_sys::Win32::System::Threading::*;
 use wv_com::strings::wide;
 use wv_com::wvlog;
@@ -26,6 +28,11 @@ pub struct HostConn {
     next_view: Cell<ViewId>,
     /// 보내기가 한 번 실패하면 끊긴 것으로 본다 (기록 반복 방지)
     dead: Cell<bool>,
+    /// 호스트 프로세스 (종료 코드·PID 용)
+    process: HANDLE,
+    pub pid: u32,
+    /// 표시 파일 매핑 (MapViewOfFile 주소, 0 이면 없음)
+    marker: usize,
 }
 
 // 연결을 만드는 동안만 작업 스레드에 있다가 UI 스레드로 넘어간다
@@ -36,6 +43,20 @@ impl HostConn {
         let v = self.next_view.get();
         self.next_view.set(v + 1);
         v
+    }
+
+    /// 호스트가 죽음: 더 보내지 않는다
+    pub fn mark_dead(&self) {
+        self.dead.set(true);
+    }
+
+    /// 호스트 프로세스의 종료 코드 (끝날 때까지 최대 1초 기다림, 아직 살아 있으면 None)
+    pub fn exit_code(&self) -> Option<u32> {
+        unsafe {
+            WaitForSingleObject(self.process, 1000);
+            let mut code = 0u32;
+            (GetExitCodeProcess(self.process, &mut code) != 0 && code != 259 /* STILL_ACTIVE */).then_some(code)
+        }
     }
 
     pub fn send(&self, m: ToHost) {
@@ -51,7 +72,13 @@ impl HostConn {
 
 impl Drop for HostConn {
     fn drop(&mut self) {
-        unsafe { closesocket(self.sock) };
+        unsafe {
+            closesocket(self.sock);
+            CloseHandle(self.process);
+            if self.marker != 0 {
+                UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: self.marker as *mut c_void });
+            }
+        }
     }
 }
 
@@ -178,6 +205,7 @@ pub fn start(user_data_folder: &str, user_agent: &str, language: &str, args: &st
     let sock_path = format!("{runtime_dir}/wm-webview-{}-{id}.sock", std::process::id());
 
     // 실행
+    let (process, pid): (HANDLE, u32);
     let mut cmd = wide(&format!("\"{}\" \"{sock_path}\" \"{data}\"", z_path(&bin)));
     unsafe {
         let si = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, ..std::mem::zeroed() };
@@ -199,7 +227,8 @@ pub fn start(user_data_folder: &str, user_agent: &str, language: &str, args: &st
             return None;
         }
         CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
+        process = pi.hProcess;
+        pid = pi.dwProcessId;
     }
     wvlog!("호스트 실행 {bin} (소켓 {sock_path})");
 
@@ -234,7 +263,10 @@ pub fn start(user_data_folder: &str, user_agent: &str, language: &str, args: &st
         })?
     };
 
-    let conn = HostConn { id, sock, next_view: Cell::new(1), dead: Cell::new(false) };
+    // 호스트가 앱(이 프로세스)의 리눅스 PID 를 찾을 수 있게 표시 파일을 매핑해 둔다 (호스트는 앱이 끝나면 같이 끝난다).
+    // 파일 열기·소켓은 wineserver 가 대신 하지만 매핑은 이 프로세스 주소 공간에 생겨 /proc/<pid>/maps 에 보인다
+    let marker = map_marker(&format!("{sock_path}.app"));
+    let conn = HostConn { id, sock, next_view: Cell::new(1), dead: Cell::new(false), process, pid, marker };
     conn.send(ToHost::Hello {
         version: VERSION,
         user_agent: user_agent.into(),
@@ -265,4 +297,24 @@ pub fn start(user_data_folder: &str, user_agent: &str, language: &str, args: &st
         }
     });
     Some(conn)
+}
+
+/// 표시 파일을 읽기 전용으로 매핑하고 매핑 주소를 돌려준다 (실패하면 0: 앱 감시만 빠진다)
+fn map_marker(unix: &str) -> usize {
+    unsafe {
+        let path = wide(&z_path(unix));
+        let f = CreateFileW(path.as_ptr(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut());
+        if f == INVALID_HANDLE_VALUE {
+            wvlog!("표시 파일 열기 실패 {unix}");
+            return 0;
+        }
+        let m = CreateFileMappingW(f, std::ptr::null(), PAGE_READONLY, 0, 0, std::ptr::null());
+        CloseHandle(f);
+        if m.is_null() {
+            return 0;
+        }
+        let v = MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0);
+        CloseHandle(m);
+        v.Value as usize
+    }
 }
