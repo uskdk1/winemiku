@@ -75,8 +75,10 @@ pub fn encode_component(s: &str) -> String {
 /// (이름, 값) — 확장이 처음 불릴 때 한 번 정한다
 static HEADERS: OnceLock<Vec<(CString, CString)>> = OnceLock::new();
 
-/// 이 웹 프로세스가 뜰 때 호스트가 정해 둔 앱 UA (초기화 데이터의 `wm-ua` 줄). 페이지 메시지가 오기 전까지 쓴다
-static INIT_UA: OnceLock<Option<CString>> = OnceLock::new();
+/// 이 웹 프로세스의 기본 앱 UA: 뜰 때 초기화 데이터의 `wm-ua` 줄, 이후 어느 페이지든 "wm-ua" 메시지가 오면 그 값.
+/// 메시지를 아직 못 받은 페이지가 쓴다. 다른 사이트에 갔다 돌아오면 WebKit 이 이 프로세스를 다시 쓰며 새 페이지를
+/// 만드는데, 그 페이지의 메시지는 첫 문서 요청보다 늦게 오기 때문이다 (교보: 네이버 로그인 뒤 데스크톱 화면)
+static PROCESS_UA: Mutex<Option<CString>> = Mutex::new(None);
 
 /// "이름: 값" 줄들 → (이름, 값). 이름이나 값이 비면 버린다
 pub fn parse_headers(s: &str) -> Vec<(String, String)> {
@@ -89,8 +91,8 @@ pub fn parse_headers(s: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-fn init_ua() -> Option<CString> {
-    INIT_UA.get().cloned().flatten()
+fn process_ua() -> Option<CString> {
+    PROCESS_UA.lock().ok().and_then(|g| g.clone())
 }
 
 /// Client Hints 는 보안 출처(https)에만 보낸다
@@ -107,7 +109,9 @@ pub unsafe extern "C" fn webkit_web_process_extension_initialize_with_user_data(
     };
     let all = parse_headers(&s);
     let ua = all.iter().find(|(n, _)| n == wv_proto::identity::INIT_UA_KEY).and_then(|(_, v)| CString::new(v.as_str()).ok());
-    let _ = INIT_UA.set(ua);
+    if let Ok(mut g) = PROCESS_UA.lock() {
+        *g = ua;
+    }
     let h: Vec<_> = all
         .into_iter()
         .filter(|(n, _)| n != wv_proto::identity::INIT_UA_KEY)
@@ -140,7 +144,11 @@ unsafe extern "C" fn on_user_message(page: Ptr, msg: Ptr, _data: Ptr) -> c_int {
         if name == b"wm-filters" {
             st.filters = s.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
         } else {
-            st.ua = Some((!s.is_empty()).then(|| CString::new(s).ok()).flatten());
+            let ua = (!s.is_empty()).then(|| CString::new(s).ok()).flatten();
+            if let Ok(mut g) = PROCESS_UA.lock() {
+                *g = ua.clone();
+            }
+            st.ua = Some(ua);
         }
     }
     1
@@ -161,11 +169,14 @@ unsafe extern "C" fn on_send_request(page: Ptr, request: Ptr, redirected: Ptr, _
     let skip = is_main_doc || !redirected.is_null();
     let (new, ua) = match pages().lock() {
         Ok(m) => match m.get(&(page as usize)) {
-            Some(st) => ((!skip).then(|| rewrite(&u, &st.filters)).flatten(), st.ua.clone().unwrap_or_else(init_ua)),
-            None => (None, init_ua()),
+            Some(st) => ((!skip).then(|| rewrite(&u, &st.filters)).flatten(), st.ua.clone().unwrap_or_else(process_ua)),
+            None => (None, process_ua()),
         },
-        Err(_) => (None, init_ua()),
+        Err(_) => (None, process_ua()),
     };
+    if is_main_doc {
+        eprintln!("wm-webview-webext[{}]: 문서 요청 (앱 UA {}) {}", std::process::id(), if ua.is_some() { "적용" } else { "없음" }, u.split('?').next().unwrap_or(""));
+    }
     let h = webkit_uri_request_get_http_headers(request);
     if let (Some(ua), false) = (&ua, h.is_null()) {
         soup_message_headers_replace(h, c"User-Agent".as_ptr(), ua.as_ptr());
