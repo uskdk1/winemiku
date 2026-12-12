@@ -34,6 +34,7 @@ jobs:
     uses: uskdk1/wiku/.github/workflows/build.yml@master
     with:
       cachix: winemiku
-      packages: winemiku winemiku-unpatched wine-miku-modules
+      # wm-webview-runtime: 가짜 WebView2 런타임 (prefix.reg 가 등록. wpewebkit 은 wpewebkit.yml 이 따로 올린다)
+      packages: winemiku winemiku-unpatched wine-miku-modules wm-webview-runtime winemiku-reg
     secrets:
       CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}

@@ -52,11 +52,11 @@
           ${arimo} ${pkgs.noto-fonts-monochrome-emoji}/share/fonts/noto/NotoEmoji.ttf $out
       '';
 
-      # prefix 레지스트리 (폰트 등록·대체·FontLink, 트레이 창 끄기). scripts/gen-prefix-reg.py
+      # prefix 레지스트리 (폰트 등록·대체·FontLink, 트레이 창 끄기, 가짜 WebView2 런타임 등록). scripts/gen-prefix-reg.py
       # (Wayland 드라이버, DXVK override 는 wiku 토글이, winemenubuilder 끄기·앱 메뉴는 wiku 가 한다)
       winemiku-reg = pkgs.runCommand "winemiku-reg" { nativeBuildInputs = [ pkgs.python3 ]; } ''
         mkdir -p $out
-        python3 -I ${./scripts/gen-prefix-reg.py} $out/prefix.reg
+        python3 -I ${./scripts/gen-prefix-reg.py} $out/prefix.reg ${wm-webview-runtime.dir} ${wm-webview-runtime.version}
       '';
 
       # 드라이버/모듈별 Rust staticlib (rust/crates/*-rs -> $out/lib/lib*_rs.a)
@@ -126,6 +126,8 @@
       });
 
       wpewebkit = pkgs.callPackage ./webview/nix/wpewebkit.nix { };
+      # 가짜 WebView2 런타임 (WebView2 API → WPE WebKit). prefix.reg 가 진짜 Edge WebView2 런타임 자리에 등록한다
+      wm-webview-runtime = pkgs.callPackage ./webview/nix/runtime.nix { inherit wpewebkit; };
 
       webviewShell =
         cross: arch: extra: extraRustflags:
@@ -164,7 +166,7 @@
         # 패치가 건드리는 모듈만 빌드한 결과 (dll·so·wineserver)
         wine-miku-modules = winemiku.modules;
         # WebView2 → WebKit 번역 계층(webview/)이 쓰는 WPE WebKit
-        inherit wpewebkit;
+        inherit wpewebkit wm-webview-runtime;
       };
 
       # 개발 셸: wine 빌드 의존성 전부 + Rust 툴체인 + 실행용 vanilla wine + 헬퍼 함수

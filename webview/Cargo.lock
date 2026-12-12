@@ -139,6 +139,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "wv-stub"
+version = "0.1.0"
+dependencies = [
+ "wv-com",
+]
+
+[[package]]
 name = "wv-webext"
 version = "0.1.0"
 dependencies = [

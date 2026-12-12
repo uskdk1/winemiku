@@ -1,0 +1,12 @@
+[package]
+name = "wv-stub"
+description = "가짜 런타임 폴더의 msedgewebview2.exe 자리 채우기 (일부 설치 프로그램이 파일이 있는지 본다. 실행되면 그냥 끝난다)"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "msedgewebview2"
+path = "src/main.rs"
+
+[dependencies]
+wv-com.workspace = true

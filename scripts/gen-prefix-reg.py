@@ -9,7 +9,10 @@
 Wayland 드라이버(Graphics), DXVK DllOverrides 는 wiku 토글이 하고 (flake.nix defaults: wayland, dxvk),
 winemenubuilder 는 wiku 가 끈다 (앱 메뉴는 wiku 가 prefix 별로 만든다). wiku 는 이 파일 다음에 자기 것을 적용한다.
 
-사용법: gen-prefix-reg.py <출력.reg>
+사용법: gen-prefix-reg.py <출력.reg> [<가짜 WebView2 런타임 버전 폴더(유닉스)> <버전>]
+
+가짜 WebView2 런타임(webview/, WPE WebKit 번역 계층)을 주면 진짜 Edge WebView2 런타임과 같은 레지스트리 자리에
+등록한다 (WebView2Loader 가 찾고, 설치 프로그램들이 "런타임 있음"으로 본다). 폴더는 Nix store 그대로 (Z:).
 """
 import sys
 
@@ -69,6 +72,26 @@ def multi_sz(items) -> str:
     return "hex(7):" + ",".join(f"{b:02x}" for b in data.encode("utf-16-le"))
 
 
+# Edge WebView2 런타임의 EdgeUpdate 제품 GUID
+WEBVIEW2_GUID = "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+
+
+def webview_runtime(unix_dir: str, version: str) -> list:
+    win_dir = "Z:" + unix_dir.rstrip("/").replace("/", "\\")
+    k = r"HKEY_LOCAL_MACHINE\Software\Wow6432Node\Microsoft\EdgeUpdate"
+    return [
+        f"[{k}\\Clients\\{WEBVIEW2_GUID}]",
+        f'"pv"={q(version)}',
+        f'"location"={q(win_dir.rsplit("\\", 1)[0])}',
+        f'"name"={q("Microsoft Edge WebView2 Runtime")}',
+        "",
+        # WebView2Loader 는 이 폴더의 EBWebView\{x64,x86}\EmbeddedBrowserWebView.dll 을 연다
+        f"[{k}\\ClientState\\{WEBVIEW2_GUID}]",
+        f'"EBWebView"={q(win_dir)}',
+        "",
+    ]
+
+
 def main() -> None:
     out = [
         "Windows Registry Editor Version 5.00",
@@ -110,6 +133,8 @@ def main() -> None:
         r'"DllPath"="C:\\windows\\system32\\wpnapps.dll"',
         "",
     ]
+    if len(sys.argv) >= 4:
+        out += webview_runtime(sys.argv[2], sys.argv[3])
     with open(sys.argv[1], "w", encoding="utf-16", newline="\r\n") as f:
         f.write("\n".join(out))
 
