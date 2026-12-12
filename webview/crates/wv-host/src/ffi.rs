@@ -231,6 +231,7 @@ extern "C" {
 extern "C" {
     pub fn wm_im_set_preedit(view: Ptr, text: *const c_char, cursor: c_uint);
     pub fn wm_im_commit(view: Ptr, text: *const c_char);
+    pub fn wm_clipboard_set_text(display: Ptr, text: *const c_char);
 }
 
 // WebKitNavigationType

@@ -148,6 +148,74 @@ void wm_im_commit(WPEView *view, const char *text)
     g_signal_emit_by_name(im, "committed", text);
 }
 
+/* 클립보드: headless 디스플레이에는 클립보드가 없어 페이지 복사·붙여넣기가 안 된다. 메모리 클립보드를 주고,
+ * 페이지가 복사하면(is_local) Rust(wm_rs_clipboard_copied)에 텍스트를 넘겨 Windows 클립보드로 보낸다.
+ * 붙여넣기 전에 Rust 가 wm_clipboard_set_text 로 Windows 클립보드 내용을 넣는다 (그때는 다시 보내지 않음). */
+extern void wm_rs_clipboard_copied(const char *text);
+
+typedef struct {
+    WPEClipboard parent;
+} WmClipboard;
+
+typedef struct {
+    WPEClipboardClass parent_class;
+} WmClipboardClass;
+
+G_DEFINE_TYPE(WmClipboard, wm_clipboard, WPE_TYPE_CLIPBOARD)
+
+static gboolean clipboard_from_host = FALSE;
+
+static void wm_clipboard_changed(WPEClipboard *cb, GPtrArray *formats, gboolean is_local, WPEClipboardContent *content)
+{
+    WPEClipboardClass *parent = WPE_CLIPBOARD_CLASS(wm_clipboard_parent_class);
+    if (parent->changed)
+        parent->changed(cb, formats, is_local, content);
+    if (!is_local || clipboard_from_host || !formats)
+        return;
+    for (guint i = 0; i < formats->len; i++) {
+        const char *f = g_ptr_array_index(formats, i);
+        if (f && g_str_has_prefix(f, "text/plain")) {
+            gsize size = 0;
+            char *text = wpe_clipboard_read_text(cb, f, &size);
+            if (text) {
+                wm_rs_clipboard_copied(text);
+                g_free(text);
+            }
+            return;
+        }
+    }
+}
+
+static void wm_clipboard_init(WmClipboard *cb)
+{
+    (void)cb;
+}
+
+static void wm_clipboard_class_init(WmClipboardClass *klass)
+{
+    WPE_CLIPBOARD_CLASS(klass)->changed = wm_clipboard_changed;
+}
+
+static WPEClipboard *get_clipboard(WPEDisplay *display)
+{
+    WPEClipboard *cb = g_object_get_data(G_OBJECT(display), "wm-clipboard");
+    if (!cb) {
+        cb = g_object_new(wm_clipboard_get_type(), "display", display, NULL);
+        g_object_set_data_full(G_OBJECT(display), "wm-clipboard", cb, g_object_unref);
+    }
+    return cb;
+}
+
+void wm_clipboard_set_text(WPEDisplay *display, const char *text)
+{
+    WPEClipboardContent *content = wpe_clipboard_content_new();
+    wpe_clipboard_content_set_text(content, text);
+    clipboard_from_host = TRUE;
+    wpe_clipboard_set_content(get_clipboard(display), content);
+    clipboard_from_host = FALSE;
+    wpe_clipboard_content_unref(content);
+}
+
 void wm_glue_install(void)
 {
     WPEViewClass *klass = g_type_class_ref(WPE_TYPE_VIEW_HEADLESS);
@@ -156,4 +224,5 @@ void wm_glue_install(void)
     klass->set_cursor_from_name = set_cursor_from_name;
     WPEDisplayClass *dk = g_type_class_ref(WPE_TYPE_DISPLAY_HEADLESS);
     dk->create_input_method_context = create_input_method_context;
+    dk->get_clipboard = get_clipboard;
 }

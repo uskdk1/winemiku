@@ -453,6 +453,14 @@ pub unsafe fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESU
             let ch = if n == 1 { char::from_u32(buf[0] as u32) } else { None };
             let keyval = conv::vk_to_keysym(vk, ch);
             let keycode = conv::scancode_to_keycode(scan, ext);
+            // 붙여넣기: 엔진은 자기 클립보드에서 붙여넣으므로 Windows 클립보드를 먼저 넘긴다
+            let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
+            let shift = GetKeyState(VK_SHIFT as i32) < 0;
+            if down && ((ctrl && vk == b'V' as u32) || (shift && vk == VK_INSERT as u32)) {
+                if let Some(c) = &s.conn {
+                    crate::clipboard::sync_to_host(c);
+                }
+            }
             s.send(ToHost::Key { view, down, keyval, keycode, modifiers: key_modifiers(), time });
             if msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP {
                 None // Alt+F4 등은 기본 처리

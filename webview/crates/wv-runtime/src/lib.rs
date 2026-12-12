@@ -12,6 +12,7 @@
 mod props;
 mod args;
 mod controller;
+mod clipboard;
 mod cookies;
 mod dispatch;
 mod entry;

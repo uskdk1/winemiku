@@ -413,6 +413,12 @@ fn handle(m: ToHost) {
                     wm_im_set_preedit(wpe, s.as_ptr(), cursor);
                 }
             }
+            ToHost::ClipboardText { text } => {
+                if let Some(display) = with(|h| h.display) {
+                    let s = c(&text);
+                    wm_clipboard_set_text(display, s.as_ptr());
+                }
+            }
             ToHost::ImeCommit { view, text } => {
                 if let Some((_, wpe)) = view_ptrs(view) {
                     let s = c(&text);
@@ -914,4 +920,10 @@ fn flush() {
     with(|h| {
         let _ = h.out.flush();
     });
+}
+
+/// glue.c 클립보드: 페이지가 복사한 텍스트 → DLL (Windows 클립보드)
+#[no_mangle]
+pub unsafe extern "C" fn wm_rs_clipboard_copied(text: *const c_char) {
+    send(ToClient::ClipboardText { text: cstr(text) });
 }

@@ -410,6 +410,7 @@ fn navigation_completed(this: *mut c_void, id: u64, success: bool, http_status: 
 pub fn on_host(conn: u32, m: ToClient) {
     let view = match &m {
         ToClient::Ready { .. } => return,
+        ToClient::ClipboardText { text } => return crate::clipboard::copied(conn, &text),
         ToClient::Frame { view, .. }
         | ToClient::NavigationStarting { view, .. }
         | ToClient::SourceChanged { view, .. }
@@ -521,7 +522,7 @@ pub fn on_host(conn: u32, m: ToClient) {
                 }
             }
         }
-        ToClient::Ready { .. } => {}
+        ToClient::Ready { .. } | ToClient::ClipboardText { .. } => {}
     }
 }
 
