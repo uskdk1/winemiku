@@ -23,6 +23,7 @@ macro_rules! log {
 
 mod cookies;
 mod dialog;
+mod download;
 mod hostcall;
 mod resource;
 mod ua;
@@ -96,6 +97,7 @@ struct Host {
     decisions: HashMap<u64, (Ptr, ViewId, String, bool)>,
     res: resource::State,
     dialogs: dialog::State,
+    downloads: download::State,
     next_decision: u64,
     next_engine_nav: u64,
     main_loop: Ptr,
@@ -173,6 +175,7 @@ fn main() {
         let cache = c(&format!("{data_dir}/cache"));
         let session = webkit_network_session_new(data.as_ptr(), cache.as_ptr());
         cookies::setup(session, &format!("{data_dir}/data"));
+        download::register(session);
         let main_loop = g_main_loop_new(std::ptr::null_mut(), 0);
         let out = stream.try_clone().expect("소켓 복제");
         HOST.with(|h| {
@@ -190,6 +193,7 @@ fn main() {
                 decisions: HashMap::new(),
                 res: resource::State::default(),
                 dialogs: dialog::State::default(),
+                downloads: download::State::default(),
                 next_decision: 1,
                 next_engine_nav: 1 << 48,
                 main_loop,
@@ -418,6 +422,8 @@ fn handle(m: ToHost) {
             }
             ToHost::ScriptDialogReply { req, accept, text, .. } => dialog::reply(req, accept, &text),
             ToHost::FileChooserReply { req, files, .. } => dialog::file_chooser_reply(req, &files),
+            ToHost::DownloadDecide { id, path } => download::decide(id, &path),
+            ToHost::DownloadCancel { id } => download::cancel(id),
             ToHost::ClipboardText { text } => {
                 if let Some(display) = with(|h| h.display) {
                     let s = c(&text);

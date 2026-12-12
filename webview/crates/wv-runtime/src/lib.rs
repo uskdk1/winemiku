@@ -15,6 +15,7 @@ mod controller;
 mod clipboard;
 mod cookies;
 mod dispatch;
+mod download;
 mod entry;
 mod env;
 mod filechooser;

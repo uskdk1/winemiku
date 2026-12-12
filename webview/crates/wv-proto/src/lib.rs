@@ -89,6 +89,10 @@ pub enum ToHost {
     ScriptDialogReply { view: ViewId, req: u64, accept: bool, text: String },
     /// ToClient::FileChooser 의 답: 고른 파일의 유닉스 경로들 (줄 단위). 비면 취소
     FileChooserReply { view: ViewId, req: u64, files: String },
+    /// 다운로드 저장 위치 (유닉스 경로). 비면 취소
+    DownloadDecide { id: u64, path: String },
+    /// 진행 중인 다운로드 취소
+    DownloadCancel { id: u64 },
 }
 
 /// 쿠키 (WebView2 ICoreWebView2Cookie 와 같은 뜻)
@@ -143,6 +147,13 @@ pub enum ToClient {
     ScriptDialog { view: ViewId, req: u64, kind: u32, uri: String, message: String, default_text: String },
     /// `<input type=file>`: 파일 대화 상자를 띄워 FileChooserReply 로 답한다. accept = MIME·확장자 (줄 단위)
     FileChooser { view: ViewId, req: u64, multiple: bool, accept: String },
+    /// 다운로드 시작: DLL 이 저장 위치를 정해 DownloadDecide 로 답한다 (그때까지 받기를 기다린다).
+    /// total = Content-Length (모르면 u64::MAX)
+    DownloadStarting { view: ViewId, id: u64, uri: String, mime: String, disposition: String, suggested: String, total: u64 },
+    /// 받은 양 (자주 보내지 않는다)
+    DownloadProgress { id: u64, received: u64, total: u64 },
+    /// 끝. ok 가 아니면 reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON
+    DownloadDone { id: u64, ok: bool, reason: i32 },
 }
 
 // ---- 부호화 ----
@@ -377,6 +388,8 @@ messages!(ToHost {
     35 ClipboardText { text: str }
     36 ScriptDialogReply { view: u32, req: u64, accept: bool, text: str }
     37 FileChooserReply { view: u32, req: u64, files: str }
+    38 DownloadDecide { id: u64, path: str }
+    39 DownloadCancel { id: u64 }
 });
 
 messages!(ToClient {
@@ -402,6 +415,9 @@ messages!(ToClient {
     20 ClipboardText { text: str }
     21 ScriptDialog { view: u32, req: u64, kind: u32, uri: str, message: str, default_text: str }
     22 FileChooser { view: u32, req: u64, multiple: bool, accept: str }
+    23 DownloadStarting { view: u32, id: u64, uri: str, mime: str, disposition: str, suggested: str, total: u64 }
+    24 DownloadProgress { id: u64, received: u64, total: u64 }
+    25 DownloadDone { id: u64, ok: bool, reason: i32 }
 });
 
 #[cfg(test)]

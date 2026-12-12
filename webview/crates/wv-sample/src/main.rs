@@ -63,6 +63,38 @@ com_class!(ScriptDone, ICoreWebView2ExecuteScriptCompletedHandler, |vt| {
     set!(vt, ICoreWebView2ExecuteScriptCompletedHandler, Invoke, script_done);
 });
 
+/// WV_SAMPLE_DOWNLOAD=log | cancel | <윈도 경로>: DownloadStarting 기록, 취소, 또는 저장 위치 바꾸기
+struct DownloadHandler;
+com_class!(DownloadHandler, ICoreWebView2DownloadStartingEventHandler, |vt| {
+    set!(vt, ICoreWebView2DownloadStartingEventHandler, Invoke, download_starting);
+});
+
+unsafe extern "system" fn download_starting(_this: *mut c_void, _sender: *mut c_void, args: *mut c_void) -> HRESULT {
+    let mut op = std::ptr::null_mut();
+    com_call!(args, ICoreWebView2DownloadStartingEventArgs, get_DownloadOperation, &mut op);
+    let Some(op) = ComPtr::from_owned(op) else { return S_OK };
+    let (mut u, mut m, mut d): (LPWSTR, LPWSTR, LPWSTR) = (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+    let mut total = 0i64;
+    com_call!(op.as_ptr(), ICoreWebView2DownloadOperation, get_Uri, &mut u);
+    com_call!(op.as_ptr(), ICoreWebView2DownloadOperation, get_MimeType, &mut m);
+    com_call!(op.as_ptr(), ICoreWebView2DownloadOperation, get_ContentDisposition, &mut d);
+    com_call!(op.as_ptr(), ICoreWebView2DownloadOperation, get_TotalBytesToReceive, &mut total);
+    let mut p: LPWSTR = std::ptr::null_mut();
+    com_call!(args, ICoreWebView2DownloadStartingEventArgs, get_ResultFilePath, &mut p);
+    say!("DownloadStarting uri={} mime={} 크기={total} disposition={} 기본 경로={}", from_wide(u), from_wide(m), from_wide(d), from_wide(p));
+    match std::env::var("WV_SAMPLE_DOWNLOAD").as_deref() {
+        Ok("cancel") => {
+            com_call!(args, ICoreWebView2DownloadStartingEventArgs, put_Cancel, 1);
+        }
+        Ok("log") | Err(_) => {}
+        Ok(path) => {
+            let w = wide(path);
+            com_call!(args, ICoreWebView2DownloadStartingEventArgs, put_ResultFilePath, w.as_ptr());
+        }
+    }
+    S_OK
+}
+
 /// WV_SAMPLE_DIALOG=app: 기본 대화 상자를 끄고 앱이 답한다 (prompt 는 "앱 답", confirm 은 확인)
 struct DialogHandler;
 com_class!(DialogHandler, ICoreWebView2ScriptDialogOpeningEventHandler, |vt| {
@@ -184,6 +216,15 @@ unsafe extern "system" fn ctl_done(_this: *mut c_void, hr: HRESULT, ctl: *mut c_
     let h = Obj::new(NavCompleted);
     com_call!(wv.as_ptr(), ICoreWebView2, add_NavigationCompleted, h, &mut tok);
     drop(ComPtr::from_owned(h));
+
+    // 시험 모드: 다운로드
+    if std::env::var("WV_SAMPLE_DOWNLOAD").is_ok() {
+        if let Some(wv4) = wv.query(&ICoreWebView2_4::IID) {
+            let h = Obj::new(DownloadHandler);
+            com_call!(wv4.as_ptr(), ICoreWebView2_4, add_DownloadStarting, h, &mut tok);
+            drop(ComPtr::from_owned(h));
+        }
+    }
 
     // 시험 모드: JS 대화 상자를 앱이 처리
     if std::env::var("WV_SAMPLE_DIALOG").as_deref() == Ok("app") {

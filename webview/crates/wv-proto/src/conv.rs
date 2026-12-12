@@ -251,6 +251,26 @@ pub fn file_filters(accept: &[String]) -> Vec<(String, String)> {
     out
 }
 
+/// 다운로드 파일 이름을 Windows 에서 쓸 수 있게 (금지 문자 → `_`, 끝의 점·공백 제거, 비면 "download")
+pub fn safe_file_name(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or("");
+    let s: String = base.chars().map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '_' } else { c }).collect();
+    let s = s.trim().trim_end_matches(['.', ' ']).to_string();
+    if s.is_empty() {
+        "download".into()
+    } else {
+        s
+    }
+}
+
+/// n 번째 겹침 이름 (Edge 처럼 "이름 (n).확장자")
+pub fn numbered_file_name(name: &str, n: u32) -> String {
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => format!("{stem} ({n}).{ext}"),
+        _ => format!("{name} ({n})"),
+    }
+}
+
 /// UTF-16 단위 위치 → 글자(char) 단위 위치 (IME 커서: Windows 는 UTF-16, WPE 는 글자)
 pub fn utf16_to_char_index(s: &str, u16_off: u32) -> u32 {
     let mut n = 0u32;
@@ -565,5 +585,16 @@ mod tests {
         assert_eq!(f[1].1, "*.*");
         assert_eq!(file_filters(&[]), vec![("모든 파일 (*.*)".to_string(), "*.*".to_string())]);
         assert_eq!(file_filters(&["text/csv".into(), ".csv".into()])[0].1, "*.csv");
+    }
+
+    #[test]
+    fn download_names() {
+        assert_eq!(safe_file_name("보고서: 1/2?.pdf"), "2_.pdf");
+        assert_eq!(safe_file_name("a<b>c.txt"), "a_b_c.txt");
+        assert_eq!(safe_file_name(" .. "), "download");
+        assert_eq!(safe_file_name("x.txt. "), "x.txt");
+        assert_eq!(numbered_file_name("책.epub", 2), "책 (2).epub");
+        assert_eq!(numbered_file_name("README", 1), "README (1)");
+        assert_eq!(numbered_file_name(".bashrc", 1), ".bashrc (1)");
     }
 }

@@ -411,6 +411,8 @@ pub fn on_host(conn: u32, m: ToClient) {
     let view = match &m {
         ToClient::Ready { .. } => return,
         ToClient::ClipboardText { text } => return crate::clipboard::copied(conn, &text),
+        ToClient::DownloadProgress { id, received, total } => return crate::download::progress(conn, *id, *received, *total),
+        ToClient::DownloadDone { id, ok, reason } => return crate::download::done(conn, *id, *ok, *reason),
         ToClient::Frame { view, .. }
         | ToClient::NavigationStarting { view, .. }
         | ToClient::SourceChanged { view, .. }
@@ -430,7 +432,8 @@ pub fn on_host(conn: u32, m: ToClient) {
         | ToClient::ImeCursorArea { view, .. }
         | ToClient::ResourceRequest { view, .. }
         | ToClient::ScriptDialog { view, .. }
-        | ToClient::FileChooser { view, .. } => *view,
+        | ToClient::FileChooser { view, .. }
+        | ToClient::DownloadStarting { view, .. } => *view,
     };
     let Some(p) = VIEWS.with(|v| v.borrow().get(&(conn, view)).copied()) else {
         // 아직 WebView 에 안 붙은 새 창 뷰: 붙일 때까지 모아 둔다 (프레임은 마지막 것만)
@@ -506,6 +509,11 @@ pub fn on_host(conn: u32, m: ToClient) {
         }
         ToClient::Cursor { name, .. } => w.surface.set_cursor(&name),
         ToClient::ImeCursorArea { x, y, width, height, .. } => w.surface.set_ime_area(x, y, width, height),
+        ToClient::DownloadStarting { id, uri, mime, disposition, suggested, total, .. } => {
+            if let Some(c) = w.conn.clone() {
+                crate::download::starting(this, &w.events, c, id, uri_to_app(&uri), mime, disposition, suggested, total);
+            }
+        }
         ToClient::FileChooser { req, multiple, accept, .. } => {
             let owner = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetAncestor(w.content.get(), windows_sys::Win32::UI::WindowsAndMessaging::GA_ROOT) };
             let (conn, cur) = (w.conn.clone(), w.view.clone());
@@ -536,7 +544,7 @@ pub fn on_host(conn: u32, m: ToClient) {
                 }
             }
         }
-        ToClient::Ready { .. } | ToClient::ClipboardText { .. } => {}
+        ToClient::Ready { .. } | ToClient::ClipboardText { .. } | ToClient::DownloadProgress { .. } | ToClient::DownloadDone { .. } => {}
     }
 }
 
