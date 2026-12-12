@@ -10,8 +10,10 @@
 
 #[macro_use]
 mod props;
+mod accel;
 mod args;
 mod controller;
+mod ctxmenu;
 mod clipboard;
 mod cookies;
 mod dispatch;

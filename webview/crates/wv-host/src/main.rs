@@ -24,6 +24,7 @@ macro_rules! log {
 mod cookies;
 mod dialog;
 mod download;
+mod menu;
 mod hostcall;
 mod resource;
 mod ua;
@@ -261,7 +262,7 @@ unsafe extern "C" fn on_message(p: Ptr) -> gboolean {
     0
 }
 
-fn view_ptrs(id: ViewId) -> Option<(Ptr, Ptr)> {
+pub(crate) fn view_ptrs(id: ViewId) -> Option<(Ptr, Ptr)> {
     with(|h| h.views.get(&id).map(|v| (v.wv, v.wpe))).flatten()
 }
 
@@ -424,6 +425,7 @@ fn handle(m: ToHost) {
             ToHost::FileChooserReply { req, files, .. } => dialog::file_chooser_reply(req, &files),
             ToHost::DownloadDecide { id, path } => download::decide(id, &path),
             ToHost::DownloadCancel { id } => download::cancel(id),
+            ToHost::ContextCommand { view, cmd } => menu::command(view, &cmd),
             ToHost::ClipboardText { text } => {
                 if let Some(display) = with(|h| h.display) {
                     let s = c(&text);
@@ -560,6 +562,7 @@ unsafe fn new_engine_view(id: ViewId, related: Ptr, width: u32, height: u32) -> 
     connect(wv, c"load-failed", on_load_failed as *const c_void, data);
     connect(wv, c"script-dialog", dialog::on_script_dialog as *const c_void, data);
     connect(wv, c"run-file-chooser", dialog::on_file_chooser as *const c_void, data);
+    connect(wv, c"context-menu", menu::on_context_menu as *const c_void, data);
     connect(wv, c"decide-policy", on_decide_policy as *const c_void, data);
     connect(wv, c"notify::title", on_notify_title as *const c_void, data);
     connect(wv, c"notify::uri", on_notify_uri as *const c_void, data);

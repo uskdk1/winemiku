@@ -131,6 +131,14 @@ impl Frame {
     }
 }
 
+/// 엔진에 넘기기 전에 묻는 입력
+pub enum Input {
+    /// WM_KEYDOWN·KEYUP·SYSKEYDOWN·SYSKEYUP. is_char = 글자를 만드는 키
+    Key { msg: u32, vk: u32, lp: isize, is_char: bool },
+    /// 마우스 X 버튼 (1 뒤로, 2 앞으로)
+    XButton(u16),
+}
+
 pub struct Surface {
     hwnd: Cell<HWND>,
     pub conn: Option<Rc<HostConn>>,
@@ -138,6 +146,8 @@ pub struct Surface {
     frame: RefCell<Option<Frame>>,
     cursor: Cell<u16>,
     tracking: Cell<bool>,
+    /// 키·마우스 앞뒤 버튼을 엔진에 넘기기 전에 묻는다 (컨트롤러: AcceleratorKeyPressed, 브라우저 단축키). TRUE = 처리함
+    pub on_input: RefCell<Option<Box<dyn Fn(Input) -> bool>>>,
 }
 
 impl Surface {
@@ -149,6 +159,7 @@ impl Surface {
             frame: RefCell::new(None),
             cursor: Cell::new(32512),
             tracking: Cell::new(false),
+            on_input: RefCell::new(None),
         })
     }
 
@@ -391,7 +402,14 @@ pub unsafe fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESU
             let delta = ((wp >> 16) & 0xffff) as i16 as f64 / 120.0;
             let mut pt = POINT { x: (lp & 0xffff) as i16 as i32, y: ((lp >> 16) & 0xffff) as i16 as i32 };
             ScreenToClient(hwnd, &mut pt);
-            let (dx, dy) = if msg == WM_MOUSEWHEEL { (0.0, -delta) } else { (delta, 0.0) };
+            // WPE(WebCore)는 Windows 휠과 같은 부호: 양수 = 위로 / 왼쪽으로. 가로 휠(WM_MOUSEHWHEEL)은 양수가 오른쪽이라 뒤집는다
+            // Shift+세로 휠 = 가로 스크롤 (Chromium 의 Windows 동작. 위로 = 왼쪽으로)
+            let shift = (wp & 0x0004) != 0; // MK_SHIFT
+            let (dx, dy) = match (msg == WM_MOUSEWHEEL, shift) {
+                (true, false) => (0.0, delta),
+                (true, true) => (delta, 0.0),
+                (false, _) => (-delta, 0.0),
+            };
             s.send(ToHost::Wheel {
                 view,
                 x: pt.x as f64,
@@ -461,12 +479,27 @@ pub unsafe fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESU
                     crate::clipboard::sync_to_host(c);
                 }
             }
+            // 단축키는 앱(AcceleratorKeyPressed)·브라우저 동작이 먼저
+            let hook = s.on_input.borrow();
+            if hook.as_ref().is_some_and(|f| f(Input::Key { msg, vk, lp, is_char: ch.is_some_and(|c| !c.is_control()) })) {
+                return Some(0);
+            }
+            drop(hook);
             s.send(ToHost::Key { view, down, keyval, keycode, modifiers: key_modifiers(), time });
             if msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP {
                 None // Alt+F4 등은 기본 처리
             } else {
                 Some(0)
             }
+        }
+        // 마우스 뒤로·앞으로 버튼 (TRUE 를 돌려줘야 WM_APPCOMMAND 가 다시 오지 않는다)
+        WM_XBUTTONDOWN | WM_XBUTTONDBLCLK => Some(1),
+        WM_XBUTTONUP => {
+            let b = ((wp >> 16) & 0xffff) as u16;
+            if let Some(f) = s.on_input.borrow().as_ref() {
+                f(Input::XButton(b));
+            }
+            Some(1)
         }
         WM_SETFOCUS => {
             s.send(ToHost::Focus { view, focused: true });

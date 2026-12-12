@@ -93,6 +93,8 @@ pub enum ToHost {
     DownloadDecide { id: u64, path: String },
     /// 진행 중인 다운로드 취소
     DownloadCancel { id: u64 },
+    /// 오른쪽 클릭 메뉴에서 고른 명령: back, forward, reload, cut, copy, paste, selectall
+    ContextCommand { view: ViewId, cmd: String },
 }
 
 /// 쿠키 (WebView2 ICoreWebView2Cookie 와 같은 뜻)
@@ -154,6 +156,8 @@ pub enum ToClient {
     DownloadProgress { id: u64, received: u64, total: u64 },
     /// 끝. ok 가 아니면 reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON
     DownloadDone { id: u64, ok: bool, reason: i32 },
+    /// 오른쪽 클릭: context = WEBKIT_HIT_TEST_RESULT_CONTEXT_* 비트 (링크 4, 그림 8, 미디어 16, 입력칸 32, 선택 128)
+    ContextMenu { view: ViewId, context: u32, link: String, image: String, can_back: bool, can_forward: bool },
 }
 
 // ---- 부호화 ----
@@ -390,6 +394,7 @@ messages!(ToHost {
     37 FileChooserReply { view: u32, req: u64, files: str }
     38 DownloadDecide { id: u64, path: str }
     39 DownloadCancel { id: u64 }
+    40 ContextCommand { view: u32, cmd: str }
 });
 
 messages!(ToClient {
@@ -418,6 +423,7 @@ messages!(ToClient {
     23 DownloadStarting { view: u32, id: u64, uri: str, mime: str, disposition: str, suggested: str, total: u64 }
     24 DownloadProgress { id: u64, received: u64, total: u64 }
     25 DownloadDone { id: u64, ok: bool, reason: i32 }
+    26 ContextMenu { view: u32, context: u32, link: str, image: str, can_back: bool, can_forward: bool }
 });
 
 #[cfg(test)]

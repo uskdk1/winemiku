@@ -21,7 +21,15 @@ pub struct Controller {
     bounds_mode: Cell<COREWEBVIEW2_BOUNDS_MODE>,
     allow_drop: Cell<BOOL>,
     closed: Cell<bool>,
-    events: Events,
+    pub events: Events,
+}
+
+impl Drop for Controller {
+    fn drop(&mut self) {
+        if let Some(wv) = self.webview.borrow().as_ref() {
+            webview::WebView::set_input_hook(wv.as_ptr(), None);
+        }
+    }
 }
 
 impl EventSource for Controller {
@@ -39,6 +47,7 @@ impl Controller {
             return Err(E_FAIL);
         }
         let wv = webview::WebView::create(env, content, existing);
+        let wv_ptr = wv.as_ptr();
         let ctl = Controller {
             webview: RefCell::new(Some(wv)),
             content,
@@ -55,7 +64,11 @@ impl Controller {
             events: Default::default(),
         };
         unsafe { ShowWindow(content, SW_SHOW) };
-        Ok(unsafe { ComPtr::from_owned(Obj::new(ctl)).unwrap() })
+        let r = unsafe { ComPtr::from_owned(Obj::new(ctl)).unwrap() };
+        // 단축키: AcceleratorKeyPressed·브라우저 동작 (컨트롤러가 없어지면 뗀다: Close, Drop)
+        let ctl_ptr = r.as_ptr() as usize;
+        webview::WebView::set_input_hook(wv_ptr, Some(Box::new(move |i| unsafe { crate::accel::handle(ctl_ptr as *mut c_void, i) })));
+        Ok(r)
     }
 
     fn apply_bounds(&self) {
@@ -162,6 +175,9 @@ unsafe extern "system" fn close(this: *mut c_void) -> HRESULT {
     let c = me(this);
     if !c.closed.replace(true) {
         wvlog!("Controller::Close");
+        if let Some(wv) = c.webview.borrow().as_ref() {
+            webview::WebView::set_input_hook(wv.as_ptr(), None);
+        }
         DestroyWindow(c.content);
         if let Some(wv) = c.webview.borrow_mut().take() {
             webview::WebView::closed(wv.as_ptr());

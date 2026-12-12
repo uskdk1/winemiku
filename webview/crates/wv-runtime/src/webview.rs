@@ -174,6 +174,11 @@ impl WebView {
         w.send(ToHost::SetZoom { view: w.view.get(), zoom });
     }
 
+    /// 키·마우스 앞뒤 버튼을 엔진보다 먼저 받을 함수 (컨트롤러가 정한다, None 이면 뗀다)
+    pub fn set_input_hook(this: *mut c_void, f: Option<Box<dyn Fn(crate::surface::Input) -> bool>>) {
+        *me(this).surface.on_input.borrow_mut() = f;
+    }
+
     /// 쿠키 관리자 등 다른 객체가 이 WebView 의 연결로 보낼 때
     pub fn host_send(this: *mut c_void, f: impl FnOnce(ViewId) -> ToHost) {
         let w = me(this);
@@ -433,7 +438,8 @@ pub fn on_host(conn: u32, m: ToClient) {
         | ToClient::ResourceRequest { view, .. }
         | ToClient::ScriptDialog { view, .. }
         | ToClient::FileChooser { view, .. }
-        | ToClient::DownloadStarting { view, .. } => *view,
+        | ToClient::DownloadStarting { view, .. }
+        | ToClient::ContextMenu { view, .. } => *view,
     };
     let Some(p) = VIEWS.with(|v| v.borrow().get(&(conn, view)).copied()) else {
         // 아직 WebView 에 안 붙은 새 창 뷰: 붙일 때까지 모아 둔다 (프레임은 마지막 것만)
@@ -509,6 +515,26 @@ pub fn on_host(conn: u32, m: ToClient) {
         }
         ToClient::Cursor { name, .. } => w.surface.set_cursor(&name),
         ToClient::ImeCursorArea { x, y, width, height, .. } => w.surface.set_ime_area(x, y, width, height),
+        ToClient::ContextMenu { context, link, image, can_back, can_forward, .. } => {
+            let enabled = unsafe { Obj::<settings::Settings>::from_this(w.settings.as_ptr()) }.inner.context_menus.get() != 0;
+            if enabled {
+                use crate::ctxmenu::Choice;
+                match crate::ctxmenu::show(w.content.get(), context, &uri_to_app(&link), &uri_to_app(&image), can_back, can_forward) {
+                    Some(Choice::Engine(cmd)) => {
+                        if cmd == "paste" {
+                            if let Some(c) = &w.conn {
+                                crate::clipboard::sync_to_host(c);
+                            }
+                        }
+                        w.send(ToHost::ContextCommand { view: w.view.get(), cmd: cmd.into() });
+                    }
+                    Some(Choice::CopyText(t)) => {
+                        crate::clipboard::write_text(ui::dispatch_hwnd(), &t);
+                    }
+                    None => {}
+                }
+            }
+        }
         ToClient::DownloadStarting { id, uri, mime, disposition, suggested, total, .. } => {
             if let Some(c) = w.conn.clone() {
                 crate::download::starting(this, &w.events, c, id, uri_to_app(&uri), mime, disposition, suggested, total);
