@@ -52,11 +52,16 @@
           ${arimo} ${pkgs.noto-fonts-monochrome-emoji}/share/fonts/noto/NotoEmoji.ttf $out
       '';
 
-      # prefix 레지스트리 (폰트 등록·대체·FontLink, 트레이 창 끄기, 가짜 WebView2 런타임 등록). scripts/gen-prefix-reg.py
+      # prefix 레지스트리 (폰트 등록·대체·FontLink, 트레이 창 끄기). scripts/gen-prefix-reg.py
       # (Wayland 드라이버, DXVK override 는 wiku 토글이, winemenubuilder 끄기·앱 메뉴는 wiku 가 한다)
       winemiku-reg = pkgs.runCommand "winemiku-reg" { nativeBuildInputs = [ pkgs.python3 ]; } ''
         mkdir -p $out
-        python3 -I ${./scripts/gen-prefix-reg.py} $out/prefix.reg ${wm-webview-runtime.dir} ${wm-webview-runtime.version}
+        python3 -I ${./scripts/gen-prefix-reg.py} $out/prefix.reg
+      '';
+
+      # 가짜 WebView2 런타임 등록 켜기(on.reg)·되돌리기(off.reg). wiku 기능 webview 로 prefix 마다. scripts/gen-webview-reg.py
+      winemiku-webview-reg = pkgs.runCommand "winemiku-webview-reg" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+        python3 -I ${./scripts/gen-webview-reg.py} $out ${wm-webview-runtime.dir} ${wm-webview-runtime.version}
       '';
 
       # 드라이버/모듈별 Rust staticlib (rust/crates/*-rs -> $out/lib/lib*_rs.a)
@@ -105,6 +110,15 @@
           WIKU_LOG = "1";
         };
         defaults = { locale = "ko_KR.UTF-8"; wayland = true; dxvk = true; };
+      } // lib.optionalAttrs (lib.functionArgs wiku.lib.mkWine ? features) {
+        # prefix 마다 켜는 기능 (wiku: programs.wiku.prefixes.<이름>.features.webview = true, 또는
+        # wiku set <이름> --feature webview=on). 기본은 꺼짐: 켠 prefix 에만 가짜 WebView2 런타임을 등록한다
+        features.webview = {
+          description = "가짜 WebView2 런타임 (WebView2 API → WPE WebKit, webview/)";
+          default = false;
+          on.reg = "${winemiku-webview-reg}/on.reg";
+          off.reg = "${winemiku-webview-reg}/off.reg";
+        };
       };
 
       # 캐시의 vanilla wine + 패치된 모듈만 (Wine 전체를 다시 빌드하지 않는다)
@@ -160,7 +174,7 @@
     {
       packages.${system} = {
         default = winemiku;
-        inherit winemiku winemiku-unpatched wine-vanilla winemiku-fonts winemiku-cjk-fonts winemiku-reg winemiku-rust-libs;
+        inherit winemiku winemiku-unpatched wine-vanilla winemiku-fonts winemiku-cjk-fonts winemiku-reg winemiku-webview-reg winemiku-rust-libs;
         # 패치된 Wine 전체 (약 1시간, 확인용. 배포에는 안 씀)
         wine-miku = winemiku.wine-full;
         # 패치가 건드리는 모듈만 빌드한 결과 (dll·so·wineserver)
