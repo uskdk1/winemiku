@@ -429,7 +429,8 @@ pub fn on_host(conn: u32, m: ToClient) {
         | ToClient::HostCall { view, .. }
         | ToClient::ImeCursorArea { view, .. }
         | ToClient::ResourceRequest { view, .. }
-        | ToClient::ScriptDialog { view, .. } => *view,
+        | ToClient::ScriptDialog { view, .. }
+        | ToClient::FileChooser { view, .. } => *view,
     };
     let Some(p) = VIEWS.with(|v| v.borrow().get(&(conn, view)).copied()) else {
         // 아직 WebView 에 안 붙은 새 창 뷰: 붙일 때까지 모아 둔다 (프레임은 마지막 것만)
@@ -505,6 +506,15 @@ pub fn on_host(conn: u32, m: ToClient) {
         }
         ToClient::Cursor { name, .. } => w.surface.set_cursor(&name),
         ToClient::ImeCursorArea { x, y, width, height, .. } => w.surface.set_ime_area(x, y, width, height),
+        ToClient::FileChooser { req, multiple, accept, .. } => {
+            let owner = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetAncestor(w.content.get(), windows_sys::Win32::UI::WindowsAndMessaging::GA_ROOT) };
+            let (conn, cur) = (w.conn.clone(), w.view.clone());
+            wvlog!("파일 선택 (여러 개={multiple}, 형식 {:?})", accept.lines().collect::<Vec<_>>());
+            let files = crate::filechooser::choose(owner, multiple, &accept);
+            if let Some(c) = conn {
+                c.send(ToHost::FileChooserReply { view: cur.get(), req, files: files.join("\n") });
+            }
+        }
         ToClient::ScriptDialog { req, kind, uri, message, default_text, .. } => {
             script_dialog(this, req, kind as COREWEBVIEW2_SCRIPT_DIALOG_KIND, uri_to_app(&uri), message, default_text)
         }

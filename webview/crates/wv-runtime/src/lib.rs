@@ -17,6 +17,7 @@ mod cookies;
 mod dispatch;
 mod entry;
 mod env;
+mod filechooser;
 mod host;
 mod jsdialog;
 mod popup;

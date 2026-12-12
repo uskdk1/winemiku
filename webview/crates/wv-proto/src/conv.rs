@@ -189,6 +189,68 @@ pub fn mime_for(path: &str) -> &'static str {
     }
 }
 
+/// `<input accept>` 의 MIME 형식(·확장자) → 파일 대화 상자 필터 [(이름, "*.a;*.b")]. 끝에 늘 "모든 파일".
+/// 알 수 없는 MIME 은 빼고, 아무것도 못 고르면 "모든 파일" 만.
+pub fn file_filters(accept: &[String]) -> Vec<(String, String)> {
+    const TABLE: &[(&str, &[&str])] = &[
+        ("image/png", &["png"]),
+        ("image/jpeg", &["jpg", "jpeg", "jfif"]),
+        ("image/gif", &["gif"]),
+        ("image/webp", &["webp"]),
+        ("image/bmp", &["bmp"]),
+        ("image/svg+xml", &["svg"]),
+        ("image/heic", &["heic"]),
+        ("video/mp4", &["mp4", "m4v"]),
+        ("video/webm", &["webm"]),
+        ("video/quicktime", &["mov"]),
+        ("audio/mpeg", &["mp3"]),
+        ("audio/wav", &["wav"]),
+        ("audio/ogg", &["ogg", "oga"]),
+        ("audio/flac", &["flac"]),
+        ("text/plain", &["txt"]),
+        ("text/csv", &["csv"]),
+        ("text/html", &["html", "htm"]),
+        ("application/pdf", &["pdf"]),
+        ("application/json", &["json"]),
+        ("application/zip", &["zip"]),
+        ("application/msword", &["doc"]),
+        ("application/vnd.openxmlformats-officedocument.wordprocessingml.document", &["docx"]),
+        ("application/vnd.ms-excel", &["xls"]),
+        ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", &["xlsx"]),
+        ("application/vnd.ms-powerpoint", &["ppt"]),
+        ("application/vnd.openxmlformats-officedocument.presentationml.presentation", &["pptx"]),
+        ("application/x-hwp", &["hwp"]),
+        ("application/epub+zip", &["epub"]),
+    ];
+    let mut exts: Vec<String> = Vec::new();
+    let mut push = |e: &str| {
+        let e = e.trim_start_matches('.').to_ascii_lowercase();
+        if !e.is_empty() && !exts.contains(&e) {
+            exts.push(e);
+        }
+    };
+    for a in accept.iter().map(|a| a.trim().to_ascii_lowercase()) {
+        if let Some(e) = a.strip_prefix('.') {
+            push(e);
+        } else if let Some(group) = a.strip_suffix("/*") {
+            for (m, es) in TABLE {
+                if m.split('/').next() == Some(group) {
+                    es.iter().for_each(|e| push(e));
+                }
+            }
+        } else if let Some((_, es)) = TABLE.iter().find(|(m, _)| *m == a) {
+            es.iter().for_each(|e| push(e));
+        }
+    }
+    let mut out = Vec::new();
+    if !exts.is_empty() {
+        let pat = exts.iter().map(|e| format!("*.{e}")).collect::<Vec<_>>().join(";");
+        out.push((format!("허용된 파일 ({pat})"), pat));
+    }
+    out.push(("모든 파일 (*.*)".into(), "*.*".into()));
+    out
+}
+
 /// UTF-16 단위 위치 → 글자(char) 단위 위치 (IME 커서: Windows 는 UTF-16, WPE 는 글자)
 pub fn utf16_to_char_index(s: &str, u16_off: u32) -> u32 {
     let mut n = 0u32;
@@ -492,5 +554,16 @@ mod tests {
         assert!(!is_valid_user_agent(""));
         assert!(!is_valid_user_agent("A/"));
         assert!(!is_valid_user_agent("A (open"));
+    }
+
+    #[test]
+    fn file_filter_list() {
+        let f = file_filters(&["image/*".into(), ".PDF".into(), "application/x-unknown".into()]);
+        assert_eq!(f.len(), 2);
+        assert!(f[0].1.starts_with("*.png;*.jpg;*.jpeg;"));
+        assert!(f[0].1.ends_with(";*.pdf"));
+        assert_eq!(f[1].1, "*.*");
+        assert_eq!(file_filters(&[]), vec![("모든 파일 (*.*)".to_string(), "*.*".to_string())]);
+        assert_eq!(file_filters(&["text/csv".into(), ".csv".into()])[0].1, "*.csv");
     }
 }

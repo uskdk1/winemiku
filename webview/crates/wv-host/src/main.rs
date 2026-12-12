@@ -417,6 +417,7 @@ fn handle(m: ToHost) {
                 }
             }
             ToHost::ScriptDialogReply { req, accept, text, .. } => dialog::reply(req, accept, &text),
+            ToHost::FileChooserReply { req, files, .. } => dialog::file_chooser_reply(req, &files),
             ToHost::ClipboardText { text } => {
                 if let Some(display) = with(|h| h.display) {
                     let s = c(&text);
@@ -552,6 +553,7 @@ unsafe fn new_engine_view(id: ViewId, related: Ptr, width: u32, height: u32) -> 
     connect(wv, c"load-changed", on_load_changed as *const c_void, data);
     connect(wv, c"load-failed", on_load_failed as *const c_void, data);
     connect(wv, c"script-dialog", dialog::on_script_dialog as *const c_void, data);
+    connect(wv, c"run-file-chooser", dialog::on_file_chooser as *const c_void, data);
     connect(wv, c"decide-policy", on_decide_policy as *const c_void, data);
     connect(wv, c"notify::title", on_notify_title as *const c_void, data);
     connect(wv, c"notify::uri", on_notify_uri as *const c_void, data);

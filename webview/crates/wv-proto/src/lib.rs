@@ -87,6 +87,8 @@ pub enum ToHost {
     ClipboardText { text: String },
     /// ToClient::ScriptDialog 의 답. accept = 확인(confirm·beforeunload) / prompt 의 확인(text 가 답)
     ScriptDialogReply { view: ViewId, req: u64, accept: bool, text: String },
+    /// ToClient::FileChooser 의 답: 고른 파일의 유닉스 경로들 (줄 단위). 비면 취소
+    FileChooserReply { view: ViewId, req: u64, files: String },
 }
 
 /// 쿠키 (WebView2 ICoreWebView2Cookie 와 같은 뜻)
@@ -139,6 +141,8 @@ pub enum ToClient {
     /// alert·confirm·prompt·beforeunload. kind = COREWEBVIEW2_SCRIPT_DIALOG_KIND (0 alert, 1 confirm, 2 prompt, 3 beforeunload).
     /// 페이지 JS 는 ScriptDialogReply 가 올 때까지 멈춘다
     ScriptDialog { view: ViewId, req: u64, kind: u32, uri: String, message: String, default_text: String },
+    /// `<input type=file>`: 파일 대화 상자를 띄워 FileChooserReply 로 답한다. accept = MIME·확장자 (줄 단위)
+    FileChooser { view: ViewId, req: u64, multiple: bool, accept: String },
 }
 
 // ---- 부호화 ----
@@ -372,6 +376,7 @@ messages!(ToHost {
     34 ResourceContinue { view: u32, req: u64, uri: str, method: str, headers: str, body: bytes }
     35 ClipboardText { text: str }
     36 ScriptDialogReply { view: u32, req: u64, accept: bool, text: str }
+    37 FileChooserReply { view: u32, req: u64, files: str }
 });
 
 messages!(ToClient {
@@ -396,6 +401,7 @@ messages!(ToClient {
     19 ResourceRequest { view: u32, req: u64, uri: str, method: str, headers: str, main: bool, body: bytes }
     20 ClipboardText { text: str }
     21 ScriptDialog { view: u32, req: u64, kind: u32, uri: str, message: str, default_text: str }
+    22 FileChooser { view: u32, req: u64, multiple: bool, accept: str }
 });
 
 #[cfg(test)]
