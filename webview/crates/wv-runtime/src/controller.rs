@@ -114,6 +114,7 @@ unsafe extern "system" fn put_is_visible(this: *mut c_void, v: BOOL) -> HRESULT 
 }
 
 unsafe extern "system" fn put_bounds(this: *mut c_void, b: RECT) -> HRESULT {
+    wvlog!("Controller::put_Bounds({},{} {}x{})", b.left, b.top, b.right - b.left, b.bottom - b.top);
     let c = me(this);
     c.bounds.set(b);
     c.apply_bounds();
@@ -121,6 +122,7 @@ unsafe extern "system" fn put_bounds(this: *mut c_void, b: RECT) -> HRESULT {
 }
 
 unsafe extern "system" fn put_zoom(this: *mut c_void, z: f64) -> HRESULT {
+    wvlog!("Controller::put_ZoomFactor({z})");
     let c = me(this);
     if c.zoom.get() != z {
         c.zoom.set(z);
