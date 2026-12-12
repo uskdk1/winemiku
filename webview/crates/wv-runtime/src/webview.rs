@@ -439,7 +439,8 @@ pub fn on_host(conn: u32, m: ToClient) {
         | ToClient::ScriptDialog { view, .. }
         | ToClient::FileChooser { view, .. }
         | ToClient::DownloadStarting { view, .. }
-        | ToClient::ContextMenu { view, .. } => *view,
+        | ToClient::ContextMenu { view, .. }
+        | ToClient::PermissionRequest { view, .. } => *view,
     };
     let Some(p) = VIEWS.with(|v| v.borrow().get(&(conn, view)).copied()) else {
         // 아직 WebView 에 안 붙은 새 창 뷰: 붙일 때까지 모아 둔다 (프레임은 마지막 것만)
@@ -515,6 +516,17 @@ pub fn on_host(conn: u32, m: ToClient) {
         }
         ToClient::Cursor { name, .. } => w.surface.set_cursor(&name),
         ToClient::ImeCursorArea { x, y, width, height, .. } => w.surface.set_ime_area(x, y, width, height),
+        ToClient::PermissionRequest { req, kinds, uri, .. } => {
+            let Some(conn) = w.conn.clone() else { return };
+            let keep = unsafe { ComPtr::from_borrowed(this).unwrap() };
+            let fire = Box::new(move |args: *mut c_void| {
+                let w = me(keep.as_ptr());
+                fire!(w.events, "PermissionRequested", ICoreWebView2PermissionRequestedEventHandler, keep.as_ptr(), args);
+            });
+            let owner = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetAncestor(w.content.get(), windows_sys::Win32::UI::WindowsAndMessaging::GA_ROOT) };
+            let kinds = kinds.split(',').filter_map(|k| k.parse().ok()).collect();
+            crate::perm::ask(Rc::new(crate::perm::Request { fire, owner, conn, req, uri: uri_to_app(&uri), kinds }), 0);
+        }
         ToClient::ContextMenu { context, link, image, can_back, can_forward, .. } => {
             let enabled = unsafe { Obj::<settings::Settings>::from_this(w.settings.as_ptr()) }.inner.context_menus.get() != 0;
             if enabled {

@@ -25,6 +25,7 @@ mod cookies;
 mod dialog;
 mod download;
 mod menu;
+mod perm;
 mod hostcall;
 mod resource;
 mod ua;
@@ -99,6 +100,7 @@ struct Host {
     res: resource::State,
     dialogs: dialog::State,
     downloads: download::State,
+    perms: perm::State,
     next_decision: u64,
     next_engine_nav: u64,
     main_loop: Ptr,
@@ -195,6 +197,7 @@ fn main() {
                 res: resource::State::default(),
                 dialogs: dialog::State::default(),
                 downloads: download::State::default(),
+                perms: perm::State::default(),
                 next_decision: 1,
                 next_engine_nav: 1 << 48,
                 main_loop,
@@ -426,6 +429,7 @@ fn handle(m: ToHost) {
             ToHost::DownloadDecide { id, path } => download::decide(id, &path),
             ToHost::DownloadCancel { id } => download::cancel(id),
             ToHost::ContextCommand { view, cmd } => menu::command(view, &cmd),
+            ToHost::PermissionReply { req, allow } => perm::reply(req, allow),
             ToHost::ClipboardText { text } => {
                 if let Some(display) = with(|h| h.display) {
                     let s = c(&text);
@@ -563,6 +567,7 @@ unsafe fn new_engine_view(id: ViewId, related: Ptr, width: u32, height: u32) -> 
     connect(wv, c"script-dialog", dialog::on_script_dialog as *const c_void, data);
     connect(wv, c"run-file-chooser", dialog::on_file_chooser as *const c_void, data);
     connect(wv, c"context-menu", menu::on_context_menu as *const c_void, data);
+    connect(wv, c"permission-request", perm::on_permission as *const c_void, data);
     connect(wv, c"decide-policy", on_decide_policy as *const c_void, data);
     connect(wv, c"notify::title", on_notify_title as *const c_void, data);
     connect(wv, c"notify::uri", on_notify_uri as *const c_void, data);
@@ -630,6 +635,7 @@ unsafe fn destroy_view(id: ViewId) {
         }
         resource::drop_view(id);
         dialog::drop_view(id);
+        perm::drop_view(id);
         log!("뷰 {id} 닫음");
     }
 }

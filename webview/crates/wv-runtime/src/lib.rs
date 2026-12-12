@@ -23,6 +23,7 @@ mod env;
 mod filechooser;
 mod host;
 mod jsdialog;
+mod perm;
 mod popup;
 mod profile;
 mod resource;

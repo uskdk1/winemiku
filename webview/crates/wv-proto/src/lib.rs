@@ -95,6 +95,8 @@ pub enum ToHost {
     DownloadCancel { id: u64 },
     /// 오른쪽 클릭 메뉴에서 고른 명령: back, forward, reload, cut, copy, paste, selectall
     ContextCommand { view: ViewId, cmd: String },
+    /// ToClient::PermissionRequest 의 답
+    PermissionReply { req: u64, allow: bool },
 }
 
 /// 쿠키 (WebView2 ICoreWebView2Cookie 와 같은 뜻)
@@ -158,6 +160,8 @@ pub enum ToClient {
     DownloadDone { id: u64, ok: bool, reason: i32 },
     /// 오른쪽 클릭: context = WEBKIT_HIT_TEST_RESULT_CONTEXT_* 비트 (링크 4, 그림 8, 미디어 16, 입력칸 32, 선택 128)
     ContextMenu { view: ViewId, context: u32, link: String, image: String, can_back: bool, can_forward: bool },
+    /// 권한 요청. kinds = COREWEBVIEW2_PERMISSION_KIND 들 (쉼표, 카메라+마이크면 둘), uri = 요청한 페이지
+    PermissionRequest { view: ViewId, req: u64, kinds: String, uri: String },
 }
 
 // ---- 부호화 ----
@@ -395,6 +399,7 @@ messages!(ToHost {
     38 DownloadDecide { id: u64, path: str }
     39 DownloadCancel { id: u64 }
     40 ContextCommand { view: u32, cmd: str }
+    41 PermissionReply { req: u64, allow: bool }
 });
 
 messages!(ToClient {
@@ -424,6 +429,7 @@ messages!(ToClient {
     24 DownloadProgress { id: u64, received: u64, total: u64 }
     25 DownloadDone { id: u64, ok: bool, reason: i32 }
     26 ContextMenu { view: u32, context: u32, link: str, image: str, can_back: bool, can_forward: bool }
+    27 PermissionRequest { view: u32, req: u64, kinds: str, uri: str }
 });
 
 #[cfg(test)]
