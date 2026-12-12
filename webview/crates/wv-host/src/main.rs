@@ -22,6 +22,7 @@ macro_rules! log {
 }
 
 mod cookies;
+mod dialog;
 mod hostcall;
 mod resource;
 mod ua;
@@ -94,6 +95,7 @@ struct Host {
     /// 앱의 결정을 기다리는 탐색: 결정 번호 → (WebKitPolicyDecision, 뷰, 주소, 메인 프레임으로 볼지)
     decisions: HashMap<u64, (Ptr, ViewId, String, bool)>,
     res: resource::State,
+    dialogs: dialog::State,
     next_decision: u64,
     next_engine_nav: u64,
     main_loop: Ptr,
@@ -187,6 +189,7 @@ fn main() {
                 next_popup_view: POPUP_VIEW_BASE,
                 decisions: HashMap::new(),
                 res: resource::State::default(),
+                dialogs: dialog::State::default(),
                 next_decision: 1,
                 next_engine_nav: 1 << 48,
                 main_loop,
@@ -413,6 +416,7 @@ fn handle(m: ToHost) {
                     wm_im_set_preedit(wpe, s.as_ptr(), cursor);
                 }
             }
+            ToHost::ScriptDialogReply { req, accept, text, .. } => dialog::reply(req, accept, &text),
             ToHost::ClipboardText { text } => {
                 if let Some(display) = with(|h| h.display) {
                     let s = c(&text);
@@ -547,6 +551,7 @@ unsafe fn new_engine_view(id: ViewId, related: Ptr, width: u32, height: u32) -> 
     let data = id as usize as Ptr;
     connect(wv, c"load-changed", on_load_changed as *const c_void, data);
     connect(wv, c"load-failed", on_load_failed as *const c_void, data);
+    connect(wv, c"script-dialog", dialog::on_script_dialog as *const c_void, data);
     connect(wv, c"decide-policy", on_decide_policy as *const c_void, data);
     connect(wv, c"notify::title", on_notify_title as *const c_void, data);
     connect(wv, c"notify::uri", on_notify_uri as *const c_void, data);
@@ -613,6 +618,7 @@ unsafe fn destroy_view(id: ViewId) {
             let _ = std::fs::remove_file(s.path);
         }
         resource::drop_view(id);
+        dialog::drop_view(id);
         log!("뷰 {id} 닫음");
     }
 }

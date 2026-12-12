@@ -172,3 +172,38 @@ pub fn with<T: Class>(v: T, f: impl FnOnce(*mut c_void)) {
     f(p);
     drop(unsafe { ComPtr::from_owned(p) });
 }
+
+/// alert·confirm·prompt·beforeunload (AreDefaultScriptDialogsEnabled 가 꺼졌을 때 앱이 처리)
+pub struct ScriptDialogOpening {
+    pub uri: String,
+    pub kind: COREWEBVIEW2_SCRIPT_DIALOG_KIND,
+    pub message: String,
+    pub default_text: String,
+    pub accepted: Cell<bool>,
+    pub result_text: std::cell::RefCell<String>,
+    pub deferral: std::cell::RefCell<Option<ComPtr>>,
+}
+
+com_class!(ScriptDialogOpening, ICoreWebView2ScriptDialogOpeningEventArgs, |vt| {
+    str_getter!(vt, ICoreWebView2ScriptDialogOpeningEventArgs, ScriptDialogOpening, get_Uri, |me| me.uri.clone());
+    getter!(vt, ICoreWebView2ScriptDialogOpeningEventArgs, ScriptDialogOpening, get_Kind: COREWEBVIEW2_SCRIPT_DIALOG_KIND, |me| me.kind);
+    str_getter!(vt, ICoreWebView2ScriptDialogOpeningEventArgs, ScriptDialogOpening, get_Message, |me| me.message.clone());
+    set!(vt, ICoreWebView2ScriptDialogOpeningEventArgs, Accept, sdo_accept);
+    str_getter!(vt, ICoreWebView2ScriptDialogOpeningEventArgs, ScriptDialogOpening, get_DefaultText, |me| me.default_text.clone());
+    str_prop!(vt, ICoreWebView2ScriptDialogOpeningEventArgs, ScriptDialogOpening, get_ResultText, put_ResultText, result_text);
+    set!(vt, ICoreWebView2ScriptDialogOpeningEventArgs, GetDeferral, sdo_get_deferral);
+});
+
+unsafe extern "system" fn sdo_accept(this: *mut c_void) -> HRESULT {
+    Obj::<ScriptDialogOpening>::from_this(this).inner.accepted.set(true);
+    S_OK
+}
+
+unsafe extern "system" fn sdo_get_deferral(this: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+    let me = &Obj::<ScriptDialogOpening>::from_this(this).inner;
+    let mut d = me.deferral.borrow_mut();
+    if d.is_none() {
+        *d = ComPtr::from_owned(Obj::new(Deferral { on_complete: Default::default() }));
+    }
+    wv_com::strings::out_val(out, d.as_ref().unwrap().clone().into_raw())
+}

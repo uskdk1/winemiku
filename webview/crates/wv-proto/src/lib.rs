@@ -85,6 +85,8 @@ pub enum ToHost {
     ResourceContinue { view: ViewId, req: u64, uri: String, method: String, headers: String, body: Vec<u8> },
     /// Windows 클립보드의 텍스트 (붙여넣기 직전에, 바뀌었을 때만). 엔진 클립보드를 이것으로 바꾼다
     ClipboardText { text: String },
+    /// ToClient::ScriptDialog 의 답. accept = 확인(confirm·beforeunload) / prompt 의 확인(text 가 답)
+    ScriptDialogReply { view: ViewId, req: u64, accept: bool, text: String },
 }
 
 /// 쿠키 (WebView2 ICoreWebView2Cookie 와 같은 뜻)
@@ -134,6 +136,9 @@ pub enum ToClient {
     ResourceRequest { view: ViewId, req: u64, uri: String, method: String, headers: String, main: bool, body: Vec<u8> },
     /// 페이지가 복사한 텍스트 → Windows 클립보드에 넣어라
     ClipboardText { text: String },
+    /// alert·confirm·prompt·beforeunload. kind = COREWEBVIEW2_SCRIPT_DIALOG_KIND (0 alert, 1 confirm, 2 prompt, 3 beforeunload).
+    /// 페이지 JS 는 ScriptDialogReply 가 올 때까지 멈춘다
+    ScriptDialog { view: ViewId, req: u64, kind: u32, uri: String, message: String, default_text: String },
 }
 
 // ---- 부호화 ----
@@ -366,6 +371,7 @@ messages!(ToHost {
     33 ResourceResponse { view: u32, req: u64, status: i32, reason: str, headers: str, body: bytes }
     34 ResourceContinue { view: u32, req: u64, uri: str, method: str, headers: str, body: bytes }
     35 ClipboardText { text: str }
+    36 ScriptDialogReply { view: u32, req: u64, accept: bool, text: str }
 });
 
 messages!(ToClient {
@@ -389,6 +395,7 @@ messages!(ToClient {
     18 ImeCursorArea { view: u32, x: i32, y: i32, width: i32, height: i32 }
     19 ResourceRequest { view: u32, req: u64, uri: str, method: str, headers: str, main: bool, body: bytes }
     20 ClipboardText { text: str }
+    21 ScriptDialog { view: u32, req: u64, kind: u32, uri: str, message: str, default_text: str }
 });
 
 #[cfg(test)]

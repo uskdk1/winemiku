@@ -18,6 +18,7 @@ mod dispatch;
 mod entry;
 mod env;
 mod host;
+mod jsdialog;
 mod popup;
 mod profile;
 mod resource;

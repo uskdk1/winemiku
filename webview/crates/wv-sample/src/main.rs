@@ -63,6 +63,24 @@ com_class!(ScriptDone, ICoreWebView2ExecuteScriptCompletedHandler, |vt| {
     set!(vt, ICoreWebView2ExecuteScriptCompletedHandler, Invoke, script_done);
 });
 
+/// WV_SAMPLE_DIALOG=app: 기본 대화 상자를 끄고 앱이 답한다 (prompt 는 "앱 답", confirm 은 확인)
+struct DialogHandler;
+com_class!(DialogHandler, ICoreWebView2ScriptDialogOpeningEventHandler, |vt| {
+    set!(vt, ICoreWebView2ScriptDialogOpeningEventHandler, Invoke, dialog_opening);
+});
+
+unsafe extern "system" fn dialog_opening(_this: *mut c_void, _sender: *mut c_void, args: *mut c_void) -> HRESULT {
+    let mut kind = 0;
+    com_call!(args, ICoreWebView2ScriptDialogOpeningEventArgs, get_Kind, &mut kind);
+    let mut m: LPWSTR = std::ptr::null_mut();
+    com_call!(args, ICoreWebView2ScriptDialogOpeningEventArgs, get_Message, &mut m);
+    say!("ScriptDialogOpening 종류={kind} 메시지={}", from_wide(m));
+    let t = wide("앱 답");
+    com_call!(args, ICoreWebView2ScriptDialogOpeningEventArgs, put_ResultText, t.as_ptr());
+    com_call!(args, ICoreWebView2ScriptDialogOpeningEventArgs, Accept);
+    S_OK
+}
+
 /// WV_SAMPLE_FILTER: *://res.local/* 요청에 직접 만든 내용으로 응답
 struct ResHandler;
 com_class!(ResHandler, ICoreWebView2WebResourceRequestedEventHandler, |vt| {
@@ -166,6 +184,18 @@ unsafe extern "system" fn ctl_done(_this: *mut c_void, hr: HRESULT, ctl: *mut c_
     let h = Obj::new(NavCompleted);
     com_call!(wv.as_ptr(), ICoreWebView2, add_NavigationCompleted, h, &mut tok);
     drop(ComPtr::from_owned(h));
+
+    // 시험 모드: JS 대화 상자를 앱이 처리
+    if std::env::var("WV_SAMPLE_DIALOG").as_deref() == Ok("app") {
+        let mut s = std::ptr::null_mut();
+        com_call!(wv.as_ptr(), ICoreWebView2, get_Settings, &mut s);
+        if let Some(s) = ComPtr::from_owned(s) {
+            com_call!(s.as_ptr(), ICoreWebView2Settings, put_AreDefaultScriptDialogsEnabled, 0);
+        }
+        let h = Obj::new(DialogHandler);
+        com_call!(wv.as_ptr(), ICoreWebView2, add_ScriptDialogOpening, h, &mut tok);
+        drop(ComPtr::from_owned(h));
+    }
 
     // 시험 모드: UA 바꾸기 (교보처럼 Settings.UserAgent)
     if let Ok(ua) = std::env::var("WV_SAMPLE_UA") {

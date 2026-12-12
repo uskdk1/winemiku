@@ -428,7 +428,8 @@ pub fn on_host(conn: u32, m: ToClient) {
         | ToClient::Cookies { view, .. }
         | ToClient::HostCall { view, .. }
         | ToClient::ImeCursorArea { view, .. }
-        | ToClient::ResourceRequest { view, .. } => *view,
+        | ToClient::ResourceRequest { view, .. }
+        | ToClient::ScriptDialog { view, .. } => *view,
     };
     let Some(p) = VIEWS.with(|v| v.borrow().get(&(conn, view)).copied()) else {
         // 아직 WebView 에 안 붙은 새 창 뷰: 붙일 때까지 모아 둔다 (프레임은 마지막 것만)
@@ -504,6 +505,9 @@ pub fn on_host(conn: u32, m: ToClient) {
         }
         ToClient::Cursor { name, .. } => w.surface.set_cursor(&name),
         ToClient::ImeCursorArea { x, y, width, height, .. } => w.surface.set_ime_area(x, y, width, height),
+        ToClient::ScriptDialog { req, kind, uri, message, default_text, .. } => {
+            script_dialog(this, req, kind as COREWEBVIEW2_SCRIPT_DIALOG_KIND, uri_to_app(&uri), message, default_text)
+        }
         ToClient::ResourceRequest { req, uri, method, headers, main, body, .. } => {
             resource_requested(this, req, crate::resource::RawRequest { uri: uri_to_app(&uri), method, headers, body }, main)
         }
@@ -760,4 +764,45 @@ unsafe extern "system" fn clear_virtual_host(this: *mut c_void, host: LPCWSTR) -
     me(this).virtual_hosts.borrow_mut().retain(|(h, _, _)| *h != host);
     me(this).push_filters();
     S_OK
+}
+
+/// JS 대화 상자: 기본 대화 상자가 켜져 있으면(기본값) 우리가 띄우고, 꺼져 있으면 ScriptDialogOpening 으로 앱에 넘긴다.
+/// 답은 연결·뷰 번호로 보낸다 (대화 상자가 떠 있는 동안 WebView 가 없어질 수 있다)
+fn script_dialog(this: *mut c_void, req: u64, kind: COREWEBVIEW2_SCRIPT_DIALOG_KIND, uri: String, message: String, default_text: String) {
+    let w = me(this);
+    let Some(conn) = w.conn.clone() else { return };
+    let view = w.view.clone();
+    let reply = move |accept: bool, text: String| conn.send(ToHost::ScriptDialogReply { view: view.get(), req, accept, text });
+    let defaults = unsafe { Obj::<settings::Settings>::from_this(w.settings.as_ptr()) }.inner.script_dialogs.get() != 0;
+    wvlog!("JS 대화 상자 {kind} (기본={defaults}) {uri}");
+    if defaults {
+        let owner = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetAncestor(w.content.get(), windows_sys::Win32::UI::WindowsAndMessaging::GA_ROOT) };
+        let (accept, text) = crate::jsdialog::show(owner, kind, &uri, &message, &default_text);
+        reply(accept, text);
+        return;
+    }
+    let a = Obj::new(args::ScriptDialogOpening {
+        uri,
+        kind,
+        message,
+        default_text: default_text.clone(),
+        accepted: Cell::new(false),
+        result_text: RefCell::new(default_text),
+        deferral: RefCell::new(None),
+    });
+    let args = unsafe { ComPtr::from_owned(a).unwrap() };
+    fire!(w.events, "ScriptDialogOpening", ICoreWebView2ScriptDialogOpeningEventHandler, this, args.as_ptr());
+    let finish = move |args: &ComPtr| {
+        let a = unsafe { &Obj::<args::ScriptDialogOpening>::from_this(args.as_ptr()).inner };
+        reply(a.accepted.get(), a.result_text.borrow().clone());
+    };
+    let deferral = unsafe { Obj::<args::ScriptDialogOpening>::from_this(args.as_ptr()) }.inner.deferral.borrow().clone();
+    match deferral {
+        Some(d) => {
+            let a2 = args.clone();
+            let slot = &unsafe { Obj::<args::Deferral>::from_this(d.as_ptr()) }.inner.on_complete;
+            *slot.borrow_mut() = Some(Box::new(move || finish(&a2)));
+        }
+        None => finish(&args),
+    }
 }
