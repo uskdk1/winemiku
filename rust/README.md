@@ -22,7 +22,7 @@ Wine 드라이버·DLL의 **판단 로직과 Linux 측 프로토콜(D-Bus, Wayla
   - 새 판단은 C 분기에 끼워 넣지 않는다. 고칠 곳에 C 판단이 남아 있으면 먼저 Rust로 옮긴다.
   - 같은 규칙의 C 복사본(사전 검사 포함)을 두지 않는다.
   - Rust를 링크하지 않는 곳(`win32u`, `server`, PE 쪽 DLL 등)의 로직은 C에 둔다.
-- **상태 원본은 한 곳에만 둔다.** Rust가 가진 상태를 C 필드로 복사해 두지 않는다. 창 configure 상태(`WinState`)는 아직 일부가 C `wayland_surface` 필드와 겹쳐 있어 정리 대상이다.
+- **상태 원본은 한 곳에만 둔다.** Rust가 가진 상태를 C 필드로 복사해 두지 않는다. 예: surface 의 configure 상태(pending → requested → processing → current)는 `WinState` 에만 있고, C 는 읽을 때 getter 로 받고 `xdg_surface_ack_configure` 같은 Wayland 호출만 한다.
 - **Wine 내부 구조체를 Rust에 넘기지 않는다.**
   - `struct wayland_win_data`, `struct wayland_surface`, `NOTIFYICONDATAW`, `RECT` 같은 Wine 헤더 의존 타입은 C 어댑터에서만 다룬다.
   - Rust는 `u64`, `i32`, `*const c_char`(UTF-8), `*const u8` + 길이 같은 평면 C 값과, 그런 값으로만 된 `repr(C)` 구조체를 받는다.

@@ -15,9 +15,9 @@
 | [0005](#0005-wpnapps-freedesktop-notifications) | wpnapps | WinRT Toast 알림(`XmlDocument`·`ToastNotification`) + `wpnapps-rs` D-Bus(`zbus`) 어댑터 |
 | [0006](#0006-winewayland-display) | winewayland.drv (`display.c`) | 최대화 크기에서 작업 영역(`rcWork`) 학습, 단일 모드 출력 `DM_POSITION` 보존 |
 | [0007](#0007-winewayland-systray-sni) | winewayland.drv (`wayland_systray.c` 등) | 트레이 아이콘 SNI(`winewayland-rs` `zbus`) 어댑터 및 `wlr-layer-shell` 등록 |
-| [0008](#0008-winewayland-surface) | winewayland.drv (`wayland_surface.c`) | layer-shell 트레이 메뉴/캐처, 알림 팝업 오버레이 레이어, subsurface 재부착·커서 상속, 미매핑 커밋 방지, geometry, size-limits·호환성 판정은 `winewayland-rs` 호출 |
+| [0008](#0008-winewayland-surface) | winewayland.drv (`wayland_surface.c`) | layer-shell 트레이 메뉴/캐처, 알림 팝업 오버레이 레이어, subsurface 재부착·커서 상속, 미매핑 커밋 방지, geometry, configure 상태·ack 판정·size-limits 는 `winewayland-rs` |
 | [0009](#0009-winewayland-pointer) | winewayland.drv (`wayland_pointer.c`) | 전체 화면 `ClipCursor` 완화, 컴포지터 그랩 버튼 해제, 트레이 메뉴 캐처 포인터 처리 |
-| [0010](#0010-winewayland-window) | winewayland.drv (`window.c`, `waylanddrv.h`) | `winewayland-rs` 창 정책·configure 상태 머신·크기 제한 어댑터(역할 해제 동기화 `role_generation`), 그랩 헬퍼, 빈 창·팝업 owner, 알림 팝업 오버레이·최소화 창 미매핑 |
+| [0010](#0010-winewayland-window) | winewayland.drv (`window.c`, `waylanddrv.h`) | `winewayland-rs` 창 정책·configure 상태 머신·크기 제한 어댑터, 그랩 헬퍼, 빈 창·팝업 owner, 알림 팝업 오버레이·최소화 창 미매핑 |
 | [0011](#0011-win32u-window-from-point-iconic-client) | win32u (`window.c`) | `WindowFromPoint` 데스크톱 폴백 NULL 반환, 최소화(`WS_MINIMIZE`) 창 client rect 비움 |
 | [0012](#0012-win32u-vulkan-present) | win32u (`vulkan.c`, `window.c`) | 빈/숨긴 창 Vulkan present 생략(fence 시그널), 숨기기 전 진행 중 present 대기 (DXVK FIFO 멈춤 방지) |
 | [0013](#0013-uiautomationcore-pattern-properties) | uiautomationcore (`uia_client.c`, `uia_com_client.c`, `uia_ids.c`) | `ValuePattern`·`LegacyIAccessible` 문자열 프로퍼티 및 `GetCurrentPropertyValue` 지원 |
@@ -111,10 +111,10 @@ Windows의 UAC는 일반 실행 토큰에서 Administrators를 deny-only로 바�
 **수정** (`dlls/winewayland.drv/wayland_surface.c`)
 - 트레이 메뉴용 `wlr-layer-shell` 오버레이 및 전 출력 클릭 캐처(wayle 등 좌표 `0,0` 바 프로브 포함) 구현.
 - owner 재생성 시 subsurface 재부착 및 부모 커서 상속, 역할 없는 surface 커밋 방지·역할 해제 전 버퍼 분리.
-- 최대화 창 geometry를 `rcWork`로 클리핑한다. `xdg_toplevel_set_min/max_size`에 보낼 값과 "바뀔 때만 전송"(niri configure 루프 방지) 판단은 `winewayland-rs`(`winewayland_win_state_size_limits`)가 하고, C는 결과만 보낸다. `wayland_surface_config_is_compatible`도 상태 머신과 같은 규칙을 쓰도록 `winewayland_config_is_compatible`를 부른다.
+- 최대화 창 geometry를 `rcWork`로 클리핑한다. `xdg_toplevel_set_min/max_size`에 보낼 값과 "바뀔 때만 전송"(niri configure 루프 방지) 판단은 `winewayland-rs`(`winewayland_win_state_size_limits`)가 하고, C는 결과만 보낸다. configure 상태(pending/requested/processing/current)와 어느 configure 를 ack 할지(`winewayland_win_state_ack_for_commit`)도 `winewayland-rs` 가 갖는다.
 - owner 없는 최상위 도구 팝업(카카오톡 알림 등)용 포커스를 뺏지 않는 `wlr-layer-shell` 오버레이 역할(`wayland_surface_make_overlay_layer`). 앵커·마진은 `winewayland-rs` `compute_overlay_layer_layout`.
 - 의도적으로 미매핑된 창의 `set_window_surface_contents`는 최신 버퍼만 보관하고 `committed = TRUE`(flush 스핀 방지), `wayland_client_surface_attach`는 `wl_subsurface` 파괴 전 `wl_surface_attach(NULL)`+`commit`으로 마지막 Vulkan 버퍼 해제를 보장한다.
-- `wayland_surface_clear_role`이 `role_generation`을 올린다: `winewayland-rs`가 C와 같이 상태(컴포지터 전체화면, 크기 제한 캐시, 최소 추적 크기)를 초기화하는 신호다.
+- `wayland_surface` 가 `WinState` 를 소유한다(`rs_state`, surface 와 함께 만들고 해제). `wayland_surface_clear_role` 이 `winewayland_win_state_role_cleared` 로 configure 상태·컴포지터 전체화면·크기 제한 캐시·최소 추적 크기를 모두 초기화한다.
 - `wayland_surface_reconfigure` 끝에서 `wayland_frames_update`(0015)를 불러, 다른 프로세스가 그리는 자식 창의 위치가 최상위 창의 commit 과 함께 적용되게 한다 (크기 조절 중 어긋나지 않음).
 
 **확인**: `WINEDEBUG=+waylanddrv`에서 `using overlay layer`, `skipping map for minimized window` 로그.
@@ -140,15 +140,14 @@ Windows의 UAC는 일반 실행 토큰에서 Administrators를 deny-only로 바�
 **수정** (`dlls/winewayland.drv/window.c`, `waylanddrv.h`, `winewayland_rs.h`, `rust/crates/winewayland-rs/src/{geom,policy,window_state,toplevel,owner}.rs` — 상세는 [rust/PATCHES.md](rust/PATCHES.md#winewayland-rs) 참고)
 - `winewayland-rs` 의 C 선언(함수·구조체·상수)은 `winewayland_rs.h` 한 곳에 둔다. 다른 패치가 쓰는 SNI·frames 선언도 여기 있다. 사각형은 `struct wayland_rs_rect` 하나다.
 - `managed`/`resizeable`, 팝업 부착(`can_attach_popup_to_toplevel`: 관리 창에만), 독립 오버레이 팝업 판정, 최소화 창 미매핑(`should_skip_minimized_map`)은 `winewayland-rs` 정책 함수를 부른다.
-- `wayland_configure_window`는 입력을 모아 `WinState` 상태 머신(`winewayland_win_state_on_configure`)의 결정을 적용한다. 컴포지터 전체화면·최소 추적 크기·크기 제한 캐시의 원본은 `WinState`(`wayland_win_data` 소유, `wayland_surface`는 `rs_state`를 빌려 씀)이고 C에는 복사본을 두지 않는다. 결정 실패 시에도 configure 크기로 리사이즈 후 ack, 배리어 이후 크기 불변 ack는 C의 현재 `processing.serial`이 같을 때만.
-- `ConfigureInput`/각 FFI에 `role_generation`을 넘겨 역할 해제(창 숨김·재매핑) 시 Rust 상태도 초기화된다.
+- `wayland_configure_window`는 입력을 모아 `WinState` 상태 머신(`winewayland_win_state_on_configure`)의 결정을 적용한다. configure 상태·컴포지터 전체화면·최소 추적 크기·크기 제한 캐시의 원본은 `WinState`(`wayland_surface` 소유)이고 C에는 복사본을 두지 않는다. 결정 실패 시에도 configure 크기로 리사이즈 후 ack, 배리어 이후 크기 불변 ack는 `processing` 의 serial 이 배리어를 낸 configure 와 같을 때만.
 - `SC_MOVE`/`SC_SIZE`/앱 드래그 이동을 `wayland_start_compositor_grab()` 헬퍼로 통합한다.
 - 0×0 빈 창 매핑 방지, owner 없는 팝업의 활성/근접 toplevel 부착, 트레이 메뉴 클릭 직후 layer-shell 전환을 수행한다.
 - 그림자 창(owner 를 사방 64px 이내로 감싸는 테두리 없는 layered 창, `is_owner_shadow`)은 toplevel 이 아니라 owner 의 subsurface 로 붙이고 입력을 받지 않는다. owner 가 화면에 없으면 띄우지 않는다.
 - 크기 고정 판정(`decide_window_resizeable`): 테두리 없는 창의 `WS_MAXIMIZEBOX` 는 owner 가 없을 때만(FL Studio 메인 창) 크기 조절 가능으로 본다. owner 가 있는 테두리 없는 창은 대화상자라 min=max 로 크기를 고정한다. WinForms `FormBorderStyle.None` 폼은 `MaximizeBox` 기본값 때문에 이 비트가 남아, 교보eBook 로그인 창(둥근 창 영역)이 niri 타일로 늘어나 영역 밖이 드러나고 웹뷰가 잘렸다.
 - `WM_WAYLAND_FRAMES_WAKE`·`wayland_window_config.client_rect`(0015 가 씀), 창 이동·숨김·파괴 때 `wayland_frames_window_changed`/`_destroyed` 호출.
 
-**확인**: `wm-rust-test` (`scenario_*`, `role_cleared_by_c_resets_state_on_next_configure`, `size_limits_ffi_resets_cache_for_new_toplevel` 등).
+**확인**: `wm-rust-test` (`scenario_*`, `role_cleared_resets_everything`, `ack_for_commit_picks_processed_then_initial_then_current` 등).
 
 ---
 

@@ -103,18 +103,6 @@ pub extern "C" fn winewayland_toplevel_window_state(
 }
 
 #[no_mangle]
-pub extern "C" fn winewayland_toplevel_plan_state_sync(
-    processing_config: u32,
-    window_state: u32,
-    current_state: u32,
-    minimized: u32,
-) -> StateSync {
-    ffi_guard("winewayland_toplevel_plan_state_sync", StateSync::default(), || {
-        plan_state_sync(processing_config != 0, window_state, current_state, minimized != 0)
-    })
-}
-
-#[no_mangle]
 pub extern "C" fn winewayland_toplevel_should_toggle_maximize(config_state: u32, style: u32) -> i32 {
     ffi_guard("winewayland_toplevel_should_toggle_maximize", 0, || {
         i32::from(should_toggle_maximize_style(config_state, style))
