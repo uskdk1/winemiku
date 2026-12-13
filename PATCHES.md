@@ -111,6 +111,7 @@ Windows의 UAC는 일반 실행 토큰에서 Administrators를 deny-only로 바�
 **수정** (`dlls/winewayland.drv/wayland_surface.c`)
 - 트레이 메뉴용 `wlr-layer-shell` 오버레이 및 전 출력 클릭 캐처(wayle 등 좌표 `0,0` 바 프로브 포함) 구현.
 - owner 재생성 시 subsurface 재부착 및 부모 커서 상속, 역할 없는 surface 커밋 방지·역할 해제 전 버퍼 분리.
+- subsurface 창은 `WindowPosChanged` 에서 바로 다시 배치한다(0010). 위치만 바뀌면 다시 그릴 일이 없어 flush 를 기다리면 안 옮겨진다. niri 는 하위 표면도 commit 해야 새 위치를 보이므로 부모에 이어 자신도 commit 한다. 주인 창만 옮겨진 경우는 아직 따라가지 않는다.
 - 최대화 창 geometry를 `rcWork`로 클리핑한다. `xdg_toplevel_set_min/max_size`에 보낼 값과 "바뀔 때만 전송"(niri configure 루프 방지) 판단은 `winewayland-rs`(`winewayland_win_state_size_limits`)가 하고, C는 결과만 보낸다. configure 상태(pending/requested/processing/current)와 어느 configure 를 ack 할지(`winewayland_win_state_ack_for_commit`)도 `winewayland-rs` 가 갖는다.
 - owner 없는 최상위 도구 팝업(카카오톡 알림 등)용 포커스를 뺏지 않는 `wlr-layer-shell` 오버레이 역할(`wayland_surface_make_overlay_layer`). 앵커·마진은 `winewayland-rs` `compute_overlay_layer_layout`.
 - 의도적으로 미매핑된 창의 `set_window_surface_contents`는 최신 버퍼만 보관하고 `committed = TRUE`(flush 스핀 방지), `wayland_client_surface_attach`는 `wl_subsurface` 파괴 전 `wl_surface_attach(NULL)`+`commit`으로 마지막 Vulkan 버퍼 해제를 보장한다.

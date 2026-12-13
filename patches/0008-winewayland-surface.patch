@@ -1,5 +1,5 @@
 diff --git a/dlls/winewayland.drv/wayland_surface.c b/dlls/winewayland.drv/wayland_surface.c
-index 9b6bcb5..e92e3b1 100644
+index 9b6bcb5..0992886 100644
 --- a/dlls/winewayland.drv/wayland_surface.c
 +++ b/dlls/winewayland.drv/wayland_surface.c
 @@ -127,7 +127,7 @@ static void xdg_surface_handle_configure(void *private, struct xdg_surface *xdg_
@@ -648,15 +648,15 @@ index 9b6bcb5..e92e3b1 100644
          return;
      }
 +    NtUserSetThreadDpiAwarenessContext(context);
-+
+ 
+-    intersect_rect(rect, &mi.rcMonitor, &surface->window.rect);
 +    /* A maximized window extends its frame outside the work area, not just the
 +     * monitor: intersect with rcWork so top/left borders below a panel are
 +     * clipped out of the xdg window geometry too. */
 +    bounds = ((config_state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED) &&
 +              !(config_state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN)) ?
 +             &mi.rcWork : &mi.rcMonitor;
- 
--    intersect_rect(rect, &mi.rcMonitor, &surface->window.rect);
++
 +    intersect_rect(rect, bounds, &surface->window.rect);
      OffsetRect(rect, -surface->window.rect.left, -surface->window.rect.top);
  }
@@ -811,9 +811,13 @@ index 9b6bcb5..e92e3b1 100644
          OffsetRect(&rect, -owner_surface->window.rect.left, -owner_surface->window.rect.top);
          rect = map_rect_to_surface(surface, rect);
  
-@@ -871,12 +1277,110 @@ static void wayland_surface_reconfigure_subsurface(struct wayland_surface *surfa
+@@ -870,13 +1276,114 @@ static void wayland_surface_reconfigure_subsurface(struct wayland_surface *surfa
+         else
              wl_subsurface_place_above(surface->wl_subsurface, owner_surface->wl_surface);
          wl_surface_commit(owner_surface->wl_surface);
++        /* niri shows the new position only once the subsurface commits too,
++         * and after a move alone there is nothing else to commit it */
++        wl_surface_commit(surface->wl_surface);
  
 -        memset(&surface->processing, 0, sizeof(surface->processing));
 +        winewayland_win_state_consume_update(surface->rs_state);
@@ -923,7 +927,7 @@ index 9b6bcb5..e92e3b1 100644
  /**********************************************************************
   *          wayland_surface_reconfigure
   *
-@@ -888,26 +1392,30 @@ BOOL wayland_surface_reconfigure(struct wayland_surface *surface)
+@@ -888,26 +1395,30 @@ BOOL wayland_surface_reconfigure(struct wayland_surface *surface)
      struct wayland_window_config *window = &surface->window;
      RECT rect = map_rect_to_surface(surface, surface->window.rect);
  
@@ -961,7 +965,7 @@ index 9b6bcb5..e92e3b1 100644
  
      return TRUE;
  }
-@@ -1299,8 +1807,7 @@ static void wayland_client_surface_present(struct client_surface *client, HDC hd
+@@ -1299,8 +1810,7 @@ static void wayland_client_surface_present(struct client_surface *client, HDC hd
  
          /* Handle any processed configure request, to ensure the related
           * surface state is applied by the compositor. */
@@ -971,7 +975,7 @@ index 9b6bcb5..e92e3b1 100644
              wayland_surface_reconfigure(wayland_surface))
          {
              wl_surface_commit(wayland_surface->wl_surface);
-@@ -1418,6 +1925,11 @@ void wayland_client_surface_attach(struct wayland_client_surface *client, HWND t
+@@ -1418,6 +1928,11 @@ void wayland_client_surface_attach(struct wayland_client_surface *client, HWND t
      {
          if (client->wl_subsurface)
          {
