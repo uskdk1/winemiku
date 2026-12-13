@@ -1,0 +1,62 @@
+# 다음에 할 것
+
+2026-12-13 기준. 끝난 항목은 지운다. `.cache/handoff/` 는 커밋하지 않는 로컬 인수인계 자료다.
+
+## 창·Wayland
+
+- [ ] **주인 창만 옮기면 팝업(subsurface)이 따라가지 않음.** 주인 창을 최대화·이동해도 팝업 위치를 다시 계산하지 않는다. 팝업이 다음에 움직일 때 맞춰진다. 주인 창의 `WindowPosChanged` 에서 딸린 팝업을 찾아 다시 배치해야 한다.
+- [ ] **niri 에서 창 전체 투명도가 안 됨.** niri 26.04 에 `wp_alpha_modifier_v1` 이 없어 `SetLayeredWindowAttributes(LWA_ALPHA)` 가 무시된다.
+- [ ] **다른 프로세스의 OpenGL 자식 창이 안 보임.** 시험 프로그램에서만 봤고 원인은 보지 않았다 (시험 프로그램 문제일 수도 있다).
+- [ ] 개발 런타임의 FL Studio(`daw` prefix)가 체험판 안내를 띄움. 원래 등록해 둔 상태였는지 확인.
+
+## Rust 로 옮길 것 (판단은 Rust, C 는 입력 수집과 호출만)
+
+권하는 순서대로.
+
+- [ ] `display.c`: 작업 영역 표, 패널 위치 추정
+- [ ] `wpnapps/toast_notification.c`: 알림 XML 파싱 (PE 쪽이라 파싱을 `wpnapps-rs` 로 넘기는 구조 변경 필요)
+- [ ] `wayland_surface.c`: 트레이 메뉴 배치 (오버레이 배치는 이미 Rust)
+- [ ] `window.c` `wayland_learn_work_area`: 크기 비교와 이동량 계산
+- [ ] `wayland_systray.c`: 클릭을 창 메시지로 바꾸는 규칙
+- [ ] `hwnd_frames.c`: 빈 픽셀·알파 검사, 크기 올림, C 와 Rust 에 나뉜 producer 상태
+- [ ] `wayland_pointer.c`: 커서 가두기, 메뉴 피하기, 바깥 클릭 닫기 판정
+
+`win32u`, `server`, `ntdll`, `gdiplus`, `wintrust`, UI Automation, COM 인터페이스, 웹뷰 `glue.c` 는 C 로 둔다.
+
+## 중복 정리
+
+- [ ] C·Rust 양쪽의 좌표 변환과 "최대화 창은 작업 영역과 교차" 규칙
+- [ ] C·Rust 상수(`ROLE_*`, `STATE_*`, `ACTION_*`, `RING_SIZE`, `MAX_*`)를 컴파일러가 검사하지 않음
+- [ ] 아이콘 픽셀 변환: 트레이 `pixels_from_icon` 과 `wayland_shm_buffer_from_color_bitmaps`
+- [ ] `make_layer` 와 `make_overlay_layer` 의 출력 고르는 루프
+- [ ] DPI 모드를 바꿔 모니터 정보를 읽는 코드 (`window.c` 3곳, `wayland_surface.c` 1곳)
+- [ ] `win32u/vulkan.c` 의 같은 `OUT_OF_DATE` 조건 3곳
+- [ ] 웹뷰: `wv-install-runtime.sh` 와 `gen-webview-reg.py`, `wv-runtime` 과 `wv-webext` 의 `parse_headers` (웹뷰 Rust 는 일부만 검토했음)
+
+## 입력
+
+- [ ] **한 줄 입력칸 한글이 됐다 안 됐다 함.** Wine 메모장 찾기(Ctrl+F), 웹뷰 prompt 대화 상자. 여러 줄 입력칸은 정상. `user32` `edit.c` 또는 `winewayland` text-input 쪽으로 추정.
+
+## 웹뷰
+
+자세한 내용은 `.cache/handoff/webview-webkit.md`.
+
+- [ ] 웹 알림 표시 (권한은 되지만 `show-notification` 미처리)
+- [ ] 다운로드 진행·완료 표시
+- [ ] `ContextMenuRequested` (지금은 기본 메뉴만)
+- [ ] 앱 종료 뒤 `wm-webview-host` 가 남은 사례: 재현 조건과 앱 감시가 그때 동작하는지 확인
+- 범위 밖: 위치(GeoClue 없음), 카메라·마이크(WPE 캡처 미빌드)
+
+## 앱 호환성
+
+- [ ] Google Drive: Dokan 가상 드라이브 → 리눅스 FUSE 로 옮기는 계층 (큰 작업)
+- [ ] CurseForge 설치기: `nsis7z` 플러그인이 압축을 풀었다고 하지만 파일이 안 생김
+- [ ] EA 앱 설치기: MSI 서비스 등록에서 1923 (원인 미확인)
+- [ ] 스토브: Qt 플러그인 로드 중 로더 잠금 60초 이상
+
+## 화면 없이 시험하는 법
+
+- headless sway: `WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=gles2`, 캡처는 `grim`.
+- 최대화처럼 sway 에 없는 동작은 그 sway 안에 niri 를 띄운다 (`WAYLAND_DISPLAY=<sway> niri -c <설정>`).
+- 포인터는 `zwlr_virtual_pointer_v1` 도우미, 트레이는 `dbus-run-session` 안에서.
+- 수정 전후 `winewayland.so` 를 같은 시나리오로 돌려 `WAYLAND_DEBUG=1` 기록과 캡처를 비교한다. 위치·표시 문제는 요청 기록만 보지 말고 캡처로 확인한다.
