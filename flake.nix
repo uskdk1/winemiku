@@ -140,7 +140,7 @@
       });
 
       wpewebkit = pkgs.callPackage ./webview/nix/wpewebkit.nix { };
-      # 가짜 WebView2 런타임 (WebView2 API → WPE WebKit). prefix.reg 가 진짜 Edge WebView2 런타임 자리에 등록한다
+      # 가짜 WebView2 런타임 (WebView2 API → WPE WebKit). wiku 기능 webview 가 진짜 Edge WebView2 런타임 자리에 등록한다
       wm-webview-runtime = pkgs.callPackage ./webview/nix/runtime.nix { inherit wpewebkit; };
 
       webviewShell =

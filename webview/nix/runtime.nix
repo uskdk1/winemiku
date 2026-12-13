@@ -6,7 +6,7 @@
 #                Application/<버전>/EBWebView/{x64,x86}/EmbeddedBrowserWebView.dll
 #                Application/<버전>/EBWebView/{x64,x86}/wm-webview-host.path   (호스트의 store 경로)
 #                Application/<버전>/msedgewebview2.exe
-#              prefix 레지스트리(scripts/gen-prefix-reg.py)가 이 폴더를 그대로 (Z:) 런타임으로 등록한다.
+#              wiku 기능 webview(scripts/gen-webview-reg.py)가 이 폴더를 그대로 (Z:) 런타임으로 등록한다.
 { lib, pkgs, wpewebkit }:
 let
   src = lib.cleanSourceWith {

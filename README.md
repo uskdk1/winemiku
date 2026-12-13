@@ -3,6 +3,7 @@
 nixpkgs의 wine-staging(`wineWow64Packages.stagingFull`)에 패치를 얹은 Wine. 카카오톡·LINE 같은 한국 앱을 Wayland에서 쓰기 위한 것이다.
 
 - Wayland 전용, 한국어 로캘·폰트, DXVK, 트레이 아이콘(SNI)·데스크톱 알림
+- WebView2 앱용 [가짜 런타임](#webview2-실험) (WPE WebKit, 실험, 기본 꺼짐)
 - 패치 내용은 [PATCHES.md](PATCHES.md), Rust 모듈 규약·이식 현황은 [rust/README.md](rust/README.md) · [rust/PATCHES.md](rust/PATCHES.md)
 
 **Nix 전용이고, 단독으로 배포하지 않는다.** [wiku](https://github.com/uskdk1/wiku)(여러 Wine 변형과 prefix 관리)의 변형 `miku`로 쓴다.
@@ -38,9 +39,32 @@ wiku kakao --kill                 # 이 prefix 의 Wine 프로세스 종료
 - Wayland·DXVK·로캘은 wiku 토글이라 prefix마다 바꿀 수 있다 (기본값: `flake.nix`의 `defaults`).
 - `winemiku-unpatched`는 nixpkgs 캐시의 Wine을 그대로 쓴다. 빌드 없이 바로 받지만 Wine 패치가 빠진다 (DXVK·폰트·레지스트리는 같다).
 
+### WebView2 (실험)
+
+Wine에서는 Edge WebView2(Chromium) 런타임이 GPU·창 문제로 제대로 그려지지 않는다. 그래서 그 런타임을 돌리는 대신
+WebView2 API를 리눅스의 WPE WebKit으로 옮기는 가짜 런타임(`webview/`)을 둔다. 앱과 `WebView2Loader.dll`은 그대로이고,
+64·32비트 앱 모두 쓸 수 있다. 아직 `master`에는 없으니 `winemiku.url = "github:uskdk1/winemiku/rustwaylanddrv";`로 받는다.
+
+기본은 꺼짐이고 prefix마다 켠다:
+
+```nix
+programs.wiku.prefixes.<이름>.features.webview = true;
+```
+
+```bash
+wiku set <이름> --feature webview=on     # 끄기: webview=off
+```
+
+- 켜면 그 prefix의 레지스트리에 진짜 Edge WebView2 런타임과 같은 자리로 등록한다. 설치 프로그램은 "런타임 있음"으로 본다.
+- **진짜 Edge WebView2를 깔아 둔 prefix는 켤 때 그 등록이 덮어써진다.** 끈 뒤에 진짜 런타임을 다시 설치해야 한다.
+- 되는 것: 화면·입력·한글 IME, 쿠키 저장, 새 창, 요청 가로채기, 가상 호스트, 호스트 객체, UserAgent, 클립보드,
+  JS 대화 상자, 파일 선택, 다운로드, 오른쪽 클릭 메뉴, 단축키, 권한 요청, 프로세스 종료 이벤트.
+- 안 되는 것: GPU 그리기, HiDPI(배율 1.0 고정), 웹 알림 표시, 다운로드 진행 화면, 인쇄·PDF·캡처, DevTools, 위치·카메라.
+
 ### 바이너리 캐시
 
 패치된 Wine 모듈과 DXVK는 `https://winemiku.cachix.org`에 있다. 캐시를 쓰지 못하면 직접 빌드한다 (모듈 약 4분 + DXVK 약 10분).
+WebView2 기능이 쓰는 WPE WebKit도 여기 올린다. 직접 빌드하면 몇 시간이 걸린다.
 Wine 본체는 cache.nixos.org에서 받는다.
 
 home-manager에서 input으로 받을 때는 이 flake의 `nixConfig`가 쓰이지 않으니 시스템 설정에 넣고 `sudo nixos-rebuild switch`:
@@ -67,6 +91,9 @@ NixOS가 아니면 `/etc/nix/nix.conf`에 같은 내용을(`extra-substituters`,
 | `winemiku-rust-libs` | `rust/crates/*-rs` 정적 라이브러리 (`lib*_rs.a`, Wine 모듈에 링크) |
 | `wine-miku` | 패치된 Wine 전체 (약 1시간, 확인용) |
 | `winemiku-reg`, `winemiku-fonts`, `winemiku-cjk-fonts` | prefix 레지스트리와 폰트 ([PATCHES.md](PATCHES.md#prefix-레지스트리폰트)) |
+| `wm-webview-runtime` | 가짜 WebView2 런타임 (64·32비트 DLL과 리눅스 호스트) |
+| `winemiku-webview-reg` | 그 런타임을 등록·해제하는 `.reg` (wiku 기능 `webview`) |
+| `wpewebkit` | 런타임이 쓰는 WPE WebKit (CI: `.github/workflows/wpewebkit.yml`) |
 
 ## 개발
 
@@ -126,6 +153,28 @@ WINEDEBUG=+loaddll wm-run app.exe                         # 어떤 DLL 이 로�
 - wiku를 고쳤으면: 로컬에서 바로 `nix develop --override-input wiku path:/경로/wiku`, 푸시 후 `nix flake update wiku`.
 - `rust/`의 크레이트(`wpnapps-rs`, `winewayland-rs` 등)는 `lib*_rs.a` 정적 라이브러리로 빌드되어 Wine 모듈(`.so`)에 링크된다 (`libdbus` 동적 의존성 없음). 새 크레이트나 의존성을 바꾼 뒤에는 `rust/Cargo.lock`도 함께 커밋한다.
 - 소스를 처음부터: `rm -rf src && wm-prepare`.
+
+### WebView2 번역 계층 (`webview/`)
+
+별도 cargo 워크스페이스다. 64비트 DLL과 리눅스 쪽은 `.#webview`, 32비트 DLL은 `.#webview32` 셸에서 빌드한다.
+
+```bash
+nix develop .#webview   -c bash -c 'cd webview && cargo build -p wv-runtime -p wv-sample --target $WV_TARGET'
+nix develop .#webview   -c bash -c 'cd webview && cargo build -p wv-host -p wv-webext'
+nix develop .#webview32 -c bash -c 'cd webview && cargo build -p wv-runtime -p wv-sample --target $WV_TARGET'
+```
+
+| 크레이트 | 역할 |
+|---|---|
+| `wv-runtime` | 앱 안에 올라가는 `EmbeddedBrowserWebView.dll` |
+| `wv-host` | WPE WebKit을 돌리는 리눅스 프로세스 `wm-webview-host` |
+| `wv-proto` | 둘 사이 통신 규약 (AF_UNIX, 화면은 `/dev/shm` 픽셀) |
+| `wv-idl`, `wv-com` | WebView2 IDL에서 COM 인터페이스 생성 |
+| `wv-webext` | WebKit 웹 프로세스 확장 (Client Hints, 요청 가로채기, UserAgent) |
+| `wv-stub` | 자리만 채우는 `msedgewebview2.exe` |
+| `wv-sample` | 시험 앱 |
+
+`webview/scripts/wv-install-runtime.sh <wine> [호스트]`는 빌드한 런타임을 `WINEPREFIX`에 설치한다 (개발·시험용).
 
 ## 라이선스
 

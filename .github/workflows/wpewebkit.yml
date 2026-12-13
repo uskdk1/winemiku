@@ -7,7 +7,7 @@ name: wpewebkit
 
 on:
   push:
-    branches: [webview-webkit]
+    branches: [rustwaylanddrv]
     paths:
       - flake.lock
       - webview/nix/**
