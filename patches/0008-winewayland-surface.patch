@@ -1,36 +1,8 @@
 diff --git a/dlls/winewayland.drv/wayland_surface.c b/dlls/winewayland.drv/wayland_surface.c
-index 9b6bcb5..4e8d88c 100644
+index 9b6bcb5..fb33aff 100644
 --- a/dlls/winewayland.drv/wayland_surface.c
 +++ b/dlls/winewayland.drv/wayland_surface.c
-@@ -34,6 +34,27 @@
- 
- WINE_DEFAULT_DEBUG_CHANNEL(waylanddrv);
- 
-+struct wayland_rs_raw_rect
-+{
-+    int32_t left;
-+    int32_t top;
-+    int32_t right;
-+    int32_t bottom;
-+};
-+
-+struct wayland_rs_overlay_layout
-+{
-+    uint32_t anchor;
-+    int32_t margin_top;
-+    int32_t margin_right;
-+    int32_t margin_bottom;
-+    int32_t margin_left;
-+};
-+
-+extern int32_t winewayland_geom_overlay_layer_layout(struct wayland_rs_raw_rect win_rect,
-+                                                     struct wayland_rs_raw_rect output_rect,
-+                                                     struct wayland_rs_overlay_layout *out_layout);
-+
- static struct wp_image_description_v1 *scrgb_desc;
- static struct wp_image_description_v1 *bt2100_desc;
- static BOOL color_manager_initialized;
-@@ -167,6 +188,198 @@ static const struct xdg_surface_listener xdg_surface_listener =
+@@ -167,6 +167,198 @@ static const struct xdg_surface_listener xdg_surface_listener =
      xdg_surface_handle_configure
  };
  
@@ -229,7 +201,7 @@ index 9b6bcb5..4e8d88c 100644
  static void xdg_toplevel_handle_configure(void *private,
                                            struct xdg_toplevel *xdg_toplevel,
                                            int32_t width, int32_t height,
-@@ -266,6 +479,8 @@ static const struct wp_fractional_scale_v1_listener wp_fractional_scale_listener
+@@ -266,6 +458,8 @@ static const struct wp_fractional_scale_v1_listener wp_fractional_scale_listener
      wp_fractional_scale_handle_scale
  };
  
@@ -238,7 +210,7 @@ index 9b6bcb5..4e8d88c 100644
  /**********************************************************************
   *          wayland_surface_create
   *
-@@ -285,6 +500,7 @@ struct wayland_surface *wayland_surface_create(HWND hwnd)
+@@ -285,6 +479,7 @@ struct wayland_surface *wayland_surface_create(HWND hwnd)
      TRACE("surface=%p\n", surface);
  
      surface->hwnd = hwnd;
@@ -246,7 +218,7 @@ index 9b6bcb5..4e8d88c 100644
      surface->wl_surface = wl_compositor_create_surface(process_wayland.wl_compositor);
      if (!surface->wl_surface)
      {
-@@ -431,6 +647,8 @@ void wayland_surface_make_toplevel(struct wayland_surface *surface)
+@@ -431,6 +626,8 @@ void wayland_surface_make_toplevel(struct wayland_surface *surface)
      if (!surface->xdg_surface) goto err;
      xdg_surface_add_listener(surface->xdg_surface, &xdg_surface_listener, surface->hwnd);
  
@@ -255,7 +227,7 @@ index 9b6bcb5..4e8d88c 100644
      surface->xdg_toplevel = xdg_surface_get_toplevel(surface->xdg_surface);
      if (!surface->xdg_toplevel) goto err;
      xdg_toplevel_add_listener(surface->xdg_toplevel, &xdg_toplevel_listener, surface->hwnd);
-@@ -465,7 +683,7 @@ void wayland_surface_make_subsurface(struct wayland_surface *surface,
+@@ -465,7 +662,7 @@ void wayland_surface_make_subsurface(struct wayland_surface *surface,
                                       struct wayland_surface *owner)
  {
      assert(!surface->role || surface->role == WAYLAND_SURFACE_ROLE_SUBSURFACE);
@@ -264,7 +236,7 @@ index 9b6bcb5..4e8d88c 100644
  
      wayland_surface_clear_role(surface);
      surface->role = WAYLAND_SURFACE_ROLE_SUBSURFACE;
-@@ -486,6 +704,8 @@ void wayland_surface_make_subsurface(struct wayland_surface *surface,
+@@ -486,6 +683,8 @@ void wayland_surface_make_subsurface(struct wayland_surface *surface,
  
      surface->role = WAYLAND_SURFACE_ROLE_SUBSURFACE;
      surface->owner_hwnd = owner->hwnd;
@@ -273,7 +245,7 @@ index 9b6bcb5..4e8d88c 100644
  
      /* Present contents independently of the owner surface. */
      wl_subsurface_set_desync(surface->wl_subsurface);
-@@ -499,6 +719,221 @@ err:
+@@ -499,6 +698,221 @@ err:
      ERR("Failed to assign subsurface role to wayland surface\n");
  }
  
@@ -495,7 +467,7 @@ index 9b6bcb5..4e8d88c 100644
  /**********************************************************************
   *          wayland_surface_clear_role
   *
-@@ -510,6 +945,18 @@ void wayland_surface_clear_role(struct wayland_surface *surface)
+@@ -510,6 +924,18 @@ void wayland_surface_clear_role(struct wayland_surface *surface)
  {
      TRACE("surface=%p\n", surface);
  
@@ -514,7 +486,7 @@ index 9b6bcb5..4e8d88c 100644
      /* some objects are shared between several roles */
  
      if (surface->wp_fractional_scale_v1)
-@@ -554,6 +1001,18 @@ void wayland_surface_clear_role(struct wayland_surface *surface)
+@@ -554,6 +980,18 @@ void wayland_surface_clear_role(struct wayland_surface *surface)
          }
  
          surface->owner_hwnd = NULL;
@@ -533,7 +505,7 @@ index 9b6bcb5..4e8d88c 100644
          break;
      }
  
-@@ -561,6 +1020,8 @@ void wayland_surface_clear_role(struct wayland_surface *surface)
+@@ -561,6 +999,8 @@ void wayland_surface_clear_role(struct wayland_surface *surface)
      memset(&surface->requested, 0, sizeof(surface->requested));
      memset(&surface->processing, 0, sizeof(surface->processing));
      memset(&surface->current, 0, sizeof(surface->current));
@@ -542,7 +514,7 @@ index 9b6bcb5..4e8d88c 100644
  
      /* Ensure no buffer is attached, otherwise future role assignments may fail. */
      wl_surface_attach(surface->wl_surface, NULL, 0, 0);
-@@ -641,31 +1102,14 @@ void wayland_surface_attach_shm(struct wayland_surface *surface,
+@@ -641,31 +1081,14 @@ void wayland_surface_attach_shm(struct wayland_surface *surface,
  BOOL wayland_surface_config_is_compatible(struct wayland_surface_config *conf, RECT rect,
                                            enum wayland_surface_config_state state)
  {
@@ -582,7 +554,7 @@ index 9b6bcb5..4e8d88c 100644
  }
  
  /**********************************************************************
-@@ -677,18 +1121,29 @@ BOOL wayland_surface_config_is_compatible(struct wayland_surface_config *conf, R
+@@ -677,18 +1100,29 @@ BOOL wayland_surface_config_is_compatible(struct wayland_surface_config *conf, R
  static void wayland_surface_get_rect_in_monitor(struct wayland_surface *surface,
                                                  RECT *rect)
  {
@@ -613,7 +585,7 @@ index 9b6bcb5..4e8d88c 100644
      OffsetRect(rect, -surface->window.rect.left, -surface->window.rect.top);
  }
  
-@@ -737,19 +1192,20 @@ static void wayland_surface_reconfigure_geometry(struct wayland_surface *surface
+@@ -737,19 +1171,20 @@ static void wayland_surface_reconfigure_geometry(struct wayland_surface *surface
      if (!IsRectEmpty(&rect))
      {
          int width = rect.right - rect.left, height = rect.bottom - rect.top;
@@ -644,7 +616,7 @@ index 9b6bcb5..4e8d88c 100644
      }
  }
  
-@@ -859,6 +1315,20 @@ static void wayland_surface_reconfigure_subsurface(struct wayland_surface *surfa
+@@ -859,6 +1294,20 @@ static void wayland_surface_reconfigure_subsurface(struct wayland_surface *surfa
      {
          RECT rect = surface->window.rect;
  
@@ -665,7 +637,7 @@ index 9b6bcb5..4e8d88c 100644
          OffsetRect(&rect, -owner_surface->window.rect.left, -owner_surface->window.rect.top);
          rect = map_rect_to_surface(surface, rect);
  
-@@ -877,6 +1347,96 @@ static void wayland_surface_reconfigure_subsurface(struct wayland_surface *surfa
+@@ -877,6 +1326,96 @@ static void wayland_surface_reconfigure_subsurface(struct wayland_surface *surfa
      wayland_win_data_release(owner_data);
  }
  
@@ -686,8 +658,8 @@ index 9b6bcb5..4e8d88c 100644
 +
 +    if (surface->layer_overlay)
 +    {
-+        struct wayland_rs_raw_rect wr = { rect.left, rect.top, rect.right, rect.bottom };
-+        struct wayland_rs_raw_rect or = {
++        struct wayland_rs_rect wr = { rect.left, rect.top, rect.right, rect.bottom };
++        struct wayland_rs_rect or = {
 +            surface->layer_output.left, surface->layer_output.top,
 +            surface->layer_output.right, surface->layer_output.bottom
 +        };
@@ -762,7 +734,7 @@ index 9b6bcb5..4e8d88c 100644
  /**********************************************************************
   *          wayland_surface_reconfigure
   *
-@@ -896,18 +1456,25 @@ BOOL wayland_surface_reconfigure(struct wayland_surface *surface)
+@@ -896,18 +1435,25 @@ BOOL wayland_surface_reconfigure(struct wayland_surface *surface)
      switch (surface->role)
      {
      case WAYLAND_SURFACE_ROLE_NONE:
@@ -791,7 +763,7 @@ index 9b6bcb5..4e8d88c 100644
  
      return TRUE;
  }
-@@ -1418,6 +1985,11 @@ void wayland_client_surface_attach(struct wayland_client_surface *client, HWND t
+@@ -1418,6 +1964,11 @@ void wayland_client_surface_attach(struct wayland_client_surface *client, HWND t
      {
          if (client->wl_subsurface)
          {

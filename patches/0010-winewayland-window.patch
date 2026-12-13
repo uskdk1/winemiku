@@ -1,5 +1,5 @@
 diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
-index 1cb525b..5596b48 100644
+index 1cb525b..ffcdb37 100644
 --- a/dlls/winewayland.drv/waylanddrv.h
 +++ b/dlls/winewayland.drv/waylanddrv.h
 @@ -37,6 +37,7 @@
@@ -10,7 +10,15 @@ index 1cb525b..5596b48 100644
  #include "xdg-toplevel-icon-v1-client-protocol.h"
  #include "pointer-warp-v1-client-protocol.h"
  #include "alpha-modifier-v1-client-protocol.h"
-@@ -71,6 +72,10 @@ enum wayland_window_message
+@@ -51,6 +52,7 @@
+ #include "wine/rbtree.h"
+ 
+ #include "unixlib.h"
++#include "winewayland_rs.h"
+ 
+ /* We only use 4 byte formats. */
+ #define WINEWAYLAND_BYTES_PER_PIXEL 4
+@@ -71,6 +73,10 @@ enum wayland_window_message
      WM_WAYLAND_INIT_DISPLAY_DEVICES = WM_WINE_FIRST_DRIVER_MSG,
      WM_WAYLAND_CONFIGURE,
      WM_WAYLAND_SET_FOREGROUND,
@@ -21,7 +29,7 @@ index 1cb525b..5596b48 100644
  };
  
  enum wayland_surface_config_state
-@@ -86,6 +91,7 @@ enum wayland_surface_role
+@@ -86,6 +92,7 @@ enum wayland_surface_role
      WAYLAND_SURFACE_ROLE_NONE,
      WAYLAND_SURFACE_ROLE_TOPLEVEL,
      WAYLAND_SURFACE_ROLE_SUBSURFACE,
@@ -29,7 +37,7 @@ index 1cb525b..5596b48 100644
  };
  
  struct wayland_keyboard
-@@ -113,6 +119,7 @@ struct wayland_pointer
+@@ -113,6 +120,7 @@ struct wayland_pointer
      struct zwp_relative_pointer_v1 *zwp_relative_pointer_v1;
      struct wp_cursor_shape_device_v1 *wp_cursor_shape_device_v1;
      HWND focused_hwnd;
@@ -37,7 +45,7 @@ index 1cb525b..5596b48 100644
      HWND constraint_hwnd;
      BOOL relative_mode;
      BOOL pending_warp;
-@@ -181,6 +188,7 @@ struct wayland
+@@ -181,6 +189,7 @@ struct wayland
      struct zwp_relative_pointer_manager_v1 *zwp_relative_pointer_manager_v1;
      struct zwp_text_input_manager_v3 *zwp_text_input_manager_v3;
      struct zwlr_data_control_manager_v1 *zwlr_data_control_manager_v1;
@@ -45,7 +53,7 @@ index 1cb525b..5596b48 100644
      struct wl_data_device_manager *wl_data_device_manager;
      struct xdg_toplevel_icon_manager_v1 *xdg_toplevel_icon_manager_v1;
      struct wp_cursor_shape_manager_v1 *wp_cursor_shape_manager_v1;
-@@ -241,6 +249,7 @@ struct wayland_surface_config
+@@ -241,6 +250,7 @@ struct wayland_surface_config
  struct wayland_window_config
  {
      RECT rect;
@@ -53,7 +61,7 @@ index 1cb525b..5596b48 100644
      enum wayland_surface_config_state state;
      /* The scale (i.e., normalized dpi) the window is rendering at. */
      double scale;
-@@ -279,12 +288,15 @@ struct wayland_shm_buffer
+@@ -279,12 +289,15 @@ struct wayland_shm_buffer
  struct wayland_surface
  {
      HWND hwnd;
@@ -69,7 +77,7 @@ index 1cb525b..5596b48 100644
  
      enum wayland_surface_role role;
      union
-@@ -299,6 +311,21 @@ struct wayland_surface
+@@ -299,6 +312,21 @@ struct wayland_surface
          {
              struct wl_subsurface *wl_subsurface;
              HWND owner_hwnd;
@@ -91,7 +99,7 @@ index 1cb525b..5596b48 100644
          };
      };
      struct wp_alpha_modifier_surface_v1 *wp_alpha_modifier_surface_v1;
-@@ -315,6 +342,9 @@ struct wayland_surface
+@@ -315,6 +343,9 @@ struct wayland_surface
   */
  
  BOOL wayland_process_init(void);
@@ -101,7 +109,7 @@ index 1cb525b..5596b48 100644
  
  /**********************************************************************
   *          Wayland output
-@@ -323,6 +353,8 @@ BOOL wayland_process_init(void);
+@@ -323,6 +354,8 @@ BOOL wayland_process_init(void);
  BOOL wayland_output_create(uint32_t id, uint32_t version);
  void wayland_output_destroy(struct wayland_output *output);
  void wayland_output_use_xdg_extension(struct wayland_output *output);
@@ -110,7 +118,7 @@ index 1cb525b..5596b48 100644
  
  /**********************************************************************
   *          Wayland surface
-@@ -334,6 +366,10 @@ void color_management_init(void);
+@@ -334,6 +367,10 @@ void color_management_init(void);
  struct wayland_surface *wayland_surface_create(HWND hwnd);
  void wayland_surface_destroy(struct wayland_surface *surface);
  void wayland_surface_make_toplevel(struct wayland_surface *surface);
@@ -121,36 +129,10 @@ index 1cb525b..5596b48 100644
  void wayland_surface_make_subsurface(struct wayland_surface *surface,
                                       struct wayland_surface *parent);
  void wayland_surface_clear_role(struct wayland_surface *surface);
-@@ -346,6 +382,41 @@ BOOL wayland_surface_config_is_compatible(struct wayland_surface_config *conf, R
+@@ -346,6 +383,15 @@ BOOL wayland_surface_config_is_compatible(struct wayland_surface_config *conf, R
  RECT map_rect_to_surface(struct wayland_surface *surface, RECT rect);
  POINT map_point_to_surface(struct wayland_surface *surface, POINT point);
  RECT map_rect_from_surface(struct wayland_surface *surface, RECT rect);
-+
-+/* winewayland-rs xdg_toplevel min/max size cache (only changed values are sent) */
-+struct wayland_rs_size_limits
-+{
-+    uint32_t set_min;
-+    int32_t min_width;
-+    int32_t min_height;
-+    uint32_t set_max;
-+    int32_t max_width;
-+    int32_t max_height;
-+};
-+
-+extern void winewayland_win_state_set_min_track(void *ptr, uint32_t role_generation,
-+                                                int32_t width, int32_t height);
-+extern int32_t winewayland_win_state_size_limits(void *ptr, uint32_t role_generation,
-+                                                 int32_t geom_w, int32_t geom_h, uint32_t resizeable,
-+                                                 struct wayland_rs_size_limits *out);
-+extern int32_t winewayland_win_state_lift_size_limits(void *ptr, uint32_t role_generation,
-+                                                      struct wayland_rs_size_limits *out);
-+/* compositor-initiated fullscreen lives only in winewayland-rs (WinState) */
-+extern uint32_t winewayland_win_state_compositor_fullscreen(void *ptr, uint32_t role_generation);
-+extern void winewayland_win_state_set_win32_fullscreen(void *ptr, uint32_t role_generation,
-+                                                       uint32_t is_fullscreen);
-+extern int32_t winewayland_config_is_compatible(uint32_t cfg_state, int32_t cfg_width, int32_t cfg_height,
-+                                                int32_t surface_width, int32_t surface_height,
-+                                                uint32_t window_state);
 +
 +static inline void wayland_surface_send_size_limits(struct wayland_surface *surface,
 +                                                    const struct wayland_rs_size_limits *limits)
@@ -163,7 +145,7 @@ index 1cb525b..5596b48 100644
  POINT map_point_from_surface(struct wayland_surface *surface, POINT point);
  void wayland_client_surface_attach(struct wayland_client_surface *client, HWND toplevel, const RECT *rect);
  void wayland_surface_ensure_contents(struct wayland_surface *surface);
-@@ -392,6 +463,9 @@ struct wayland_win_data
+@@ -392,6 +438,9 @@ struct wayland_win_data
      BOOL resizeable;
      BOOL managed;
      BOOL layered_attribs_set;
@@ -173,7 +155,7 @@ index 1cb525b..5596b48 100644
  };
  
  struct wayland_win_data *wayland_win_data_get(HWND hwnd);
-@@ -399,6 +473,7 @@ void wayland_win_data_release(struct wayland_win_data *data);
+@@ -399,6 +448,7 @@ void wayland_win_data_release(struct wayland_win_data *data);
  
  struct wayland_client_surface *get_client_surface(HWND hwnd);
  void set_client_surface(HWND hwnd, struct wayland_client_surface *client);
@@ -181,7 +163,7 @@ index 1cb525b..5596b48 100644
  BOOL set_window_surface_contents(HWND hwnd, struct wayland_shm_buffer *shm_buffer, HRGN damage_region);
  struct wayland_shm_buffer *get_window_surface_contents(HWND hwnd);
  void wayland_window_init(void);
-@@ -420,6 +495,7 @@ void activate_keyboard_hkl(HWND hwnd, BOOL ime);
+@@ -420,6 +470,7 @@ void activate_keyboard_hkl(HWND hwnd, BOOL ime);
  void wayland_pointer_init(struct wl_pointer *wl_pointer);
  void wayland_pointer_deinit(void);
  void wayland_pointer_clear_constraint(void);
@@ -189,7 +171,7 @@ index 1cb525b..5596b48 100644
  
  /**********************************************************************
   *          Wayland text input
-@@ -459,11 +535,27 @@ RGNDATA *get_region_data(HRGN region);
+@@ -459,11 +510,27 @@ RGNDATA *get_region_data(HRGN region);
   */
  
  LRESULT WAYLAND_ClipboardWindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
@@ -218,174 +200,13 @@ index 1cb525b..5596b48 100644
  void WAYLAND_SetLayeredWindowAttributes(HWND hwnd, COLORREF key, BYTE alpha, DWORD flags);
  void WAYLAND_SetWindowIcons(HWND hwnd, HICON icon, const ICONINFO *ii, HICON icon_small, const ICONINFO *ii_small);
 diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
-index 270fdfb..3083786 100644
+index 270fdfb..027300c 100644
 --- a/dlls/winewayland.drv/window.c
 +++ b/dlls/winewayland.drv/window.c
-@@ -35,6 +35,190 @@
+@@ -35,6 +35,29 @@
  
  WINE_DEFAULT_DEBUG_CHANNEL(waylanddrv);
  
-+/* winewayland-rs (Phase 1 shadow mode) FFI declarations */
-+struct wayland_rs_rect
-+{
-+    int32_t left;
-+    int32_t top;
-+    int32_t right;
-+    int32_t bottom;
-+};
-+
-+struct wayland_rs_managed_input
-+{
-+    uint32_t style;
-+    uint32_t ex_style;
-+    uint32_t swp_flags;
-+    uint32_t is_fullscreen;
-+    uint32_t is_active;
-+    uint32_t has_owned_popups;
-+    uint32_t was_managed;
-+    uint32_t is_owner_shadow;
-+};
-+
-+extern int32_t winewayland_policy_is_managed(struct wayland_rs_managed_input input);
-+extern int32_t winewayland_policy_is_resizeable(uint32_t style, int32_t has_owner);
-+extern int32_t winewayland_policy_can_attach_popup(int32_t owner_managed,
-+                                                   int32_t owner_is_toplevel,
-+                                                   struct wayland_rs_rect owner_rect,
-+                                                   struct wayland_rs_rect popup_rect);
-+extern int32_t winewayland_policy_is_owner_shadow(uint32_t style, uint32_t ex_style,
-+                                                  struct wayland_rs_rect rect,
-+                                                  struct wayland_rs_rect owner_rect);
-+
-+struct wayland_rs_surface_input
-+{
-+    uint32_t style;
-+    uint32_t ex_style;
-+    struct wayland_rs_rect window_rect;
-+    uint32_t layered_attribs_set;
-+    uint32_t managed;
-+    uint32_t is_owner_shadow;
-+    uint32_t has_owner_surface;
-+    uint32_t has_layer_shell;
-+    uint32_t has_active_role;
-+    uint32_t has_active_layer;
-+    uint32_t active_layer_is_overlay;
-+    uint32_t has_tray_menu_pos;
-+};
-+
-+struct wayland_rs_surface_decision
-+{
-+    uint32_t role; /* enum wayland_surface_role */
-+    uint32_t overlay_layer;
-+    uint32_t click_through;
-+};
-+
-+extern int32_t winewayland_policy_wants_tray_menu_pos(struct wayland_rs_surface_input input);
-+extern struct wayland_rs_surface_decision winewayland_policy_decide_surface(struct wayland_rs_surface_input input);
-+
-+/* winewayland-rs toplevel state (toplevel.rs) */
-+struct wayland_rs_window_state
-+{
-+    uint32_t state;
-+    uint32_t minimized;
-+    uint32_t visible;
-+};
-+
-+struct wayland_rs_state_sync
-+{
-+    uint32_t mark_processed;
-+    uint32_t lift_size_limits;
-+    uint32_t unset_maximized;
-+    uint32_t unset_fullscreen;
-+    uint32_t set_maximized;
-+    uint32_t set_fullscreen;
-+    uint32_t set_minimized;
-+};
-+
-+extern struct wayland_rs_window_state winewayland_toplevel_window_state(uint32_t style,
-+                                                                        uint32_t compositor_fullscreen,
-+                                                                        uint32_t is_fullscreen);
-+extern struct wayland_rs_state_sync winewayland_toplevel_plan_state_sync(uint32_t processing_config,
-+                                                                         uint32_t window_state,
-+                                                                         uint32_t current_state,
-+                                                                         uint32_t minimized);
-+extern int32_t winewayland_toplevel_should_toggle_maximize(uint32_t config_state, uint32_t style);
-+
-+/* winewayland-rs owner selection (owner.rs) */
-+enum wayland_rs_popup_target
-+{
-+    WAYLAND_RS_POPUP_KEEP_OWNER,
-+    WAYLAND_RS_POPUP_ATTACH_ACTIVE,
-+    WAYLAND_RS_POPUP_FIND_BELOW,
-+};
-+
-+struct wayland_rs_popup_input
-+{
-+    uintptr_t hwnd;
-+    uintptr_t owner;
-+    uintptr_t active;
-+    uint32_t style;
-+    uint32_t managed;
-+    uint32_t has_window_surface;
-+    uint32_t active_is_near;
-+    uint32_t has_owner_surface;
-+};
-+
-+extern uintptr_t winewayland_owner_choose(uintptr_t root, uintptr_t hint, uintptr_t shadow_owner,
-+                                          uint32_t managed, uint32_t has_window_surface);
-+extern uint32_t winewayland_owner_popup_target(struct wayland_rs_popup_input input);
-+extern int32_t winewayland_owner_is_app_drag(uint32_t is_toplevel, uint32_t style,
-+                                             struct wayland_rs_rect old_rect,
-+                                             struct wayland_rs_rect new_rect);
-+
-+/* winewayland-rs window state machine FFI declarations */
-+struct wayland_rs_configure_input
-+{
-+    uint32_t serial;
-+    uint32_t state;
-+    int32_t  width;
-+    int32_t  height;
-+    uint32_t cur_style;
-+    struct wayland_rs_rect cur_window_rect;
-+    struct wayland_rs_rect cur_client_rect;
-+    struct wayland_rs_rect cur_visible_rect;
-+    uint32_t has_monitor;
-+    struct wayland_rs_rect monitor_rect;
-+    struct wayland_rs_rect work_rect;
-+    uint32_t work_changed;
-+    struct wayland_rs_rect work_moved;
-+    uint32_t current_serial;
-+    uint32_t current_state;
-+    struct wayland_rs_rect window_rect;
-+    uint32_t window_state;
-+    double   window_scale;
-+    uint32_t window_resizeable;
-+    uint32_t window_minimized;
-+    uint32_t role_generation;
-+};
-+
-+struct wayland_rs_configure_decision
-+{
-+    uint32_t is_restore;
-+    uint32_t query_min_track;
-+    uint32_t enter_size_move;
-+    uint32_t exit_size_move;
-+    uint32_t has_set_pos;
-+    struct wayland_rs_rect set_pos_rect;
-+    uint32_t set_pos_flags;
-+};
-+
-+extern void *winewayland_win_state_new(void);
-+extern void winewayland_win_state_free(void *ptr);
-+extern void winewayland_win_state_role_cleared(void *ptr);
-+extern int32_t winewayland_win_state_on_configure(void *ptr,
-+                                                  const struct wayland_rs_configure_input *input,
-+                                                  struct wayland_rs_configure_decision *out);
-+extern int32_t winewayland_win_state_on_after_set_pos(void *ptr, uint32_t expected_serial,
-+                                                      uint32_t live_serial,
-+                                                      int32_t visible_w, int32_t visible_h,
-+                                                      int32_t content_w, int32_t content_h,
-+                                                      uint32_t processing_processed);
-+
 +/* Hand an interactive move or resize grab to the Wayland compositor.
 + * Callers must call wayland_pointer_release_left_button(hwnd, button_serial)
 + * after releasing win_data lock whenever this returns TRUE. */
@@ -412,7 +233,7 @@ index 270fdfb..3083786 100644
  
  static int wayland_win_data_cmp_rb(const void *key,
                                     const struct rb_entry *entry)
-@@ -81,6 +265,7 @@ static struct wayland_win_data *wayland_win_data_create(HWND hwnd, const struct
+@@ -81,6 +104,7 @@ static struct wayland_win_data *wayland_win_data_create(HWND hwnd, const struct
          return RB_ENTRY_VALUE(rb_entry, struct wayland_win_data, entry);
      }
  
@@ -420,7 +241,7 @@ index 270fdfb..3083786 100644
      rb_put(&win_data_rb, hwnd, &data->entry);
  
      TRACE("hwnd=%p\n", data->hwnd);
-@@ -101,6 +286,7 @@ static void wayland_win_data_destroy(struct wayland_win_data *data)
+@@ -101,6 +125,7 @@ static void wayland_win_data_destroy(struct wayland_win_data *data)
  
      if (data->wayland_surface) wayland_surface_destroy(data->wayland_surface);
      if (data->window_contents) wayland_shm_buffer_unref(data->window_contents);
@@ -428,7 +249,7 @@ index 270fdfb..3083786 100644
      free(data);
  }
  
-@@ -132,35 +318,34 @@ void wayland_win_data_release(struct wayland_win_data *data)
+@@ -132,35 +157,34 @@ void wayland_win_data_release(struct wayland_win_data *data)
      pthread_mutex_unlock(&win_data_mutex);
  }
  
@@ -480,7 +301,7 @@ index 270fdfb..3083786 100644
      conf->managed = data->managed;
  }
  
-@@ -174,20 +359,41 @@ static void reapply_cursor_clipping(void)
+@@ -174,20 +198,41 @@ static void reapply_cursor_clipping(void)
  
  static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *data, struct wayland_surface *owner_surface)
  {
@@ -530,7 +351,7 @@ index 270fdfb..3083786 100644
  
      /* we can temporarily clear the role of a surface but cannot assign a different one after it's set */
      if ((surface = data->wayland_surface) && role && surface->role && surface->role != role)
-@@ -201,12 +407,12 @@ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *dat
+@@ -201,12 +246,12 @@ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *dat
      }
  
      if (!(surface = data->wayland_surface) && !(surface = wayland_surface_create(data->hwnd))) return FALSE;
@@ -548,7 +369,7 @@ index 270fdfb..3083786 100644
      wl_surface_set_input_region(surface->wl_surface, input_region);
      if (input_region) wl_region_destroy(input_region);
  
-@@ -224,6 +430,12 @@ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *dat
+@@ -224,6 +269,12 @@ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *dat
      case WAYLAND_SURFACE_ROLE_SUBSURFACE:
          wayland_surface_make_subsurface(surface, owner_surface);
          break;
@@ -561,7 +382,7 @@ index 270fdfb..3083786 100644
      }
  
      wayland_win_data_get_config(data, &surface->window);
-@@ -241,53 +453,30 @@ static void wayland_surface_update_state_toplevel(struct wayland_surface *surfac
+@@ -241,53 +292,30 @@ static void wayland_surface_update_state_toplevel(struct wayland_surface *surfac
  {
      BOOL processing_config = surface->processing.serial &&
                               !surface->processing.processed;
@@ -578,7 +399,9 @@ index 270fdfb..3083786 100644
 -    {
 -        xdg_toplevel_set_min_size(surface->xdg_toplevel, 0, 0);
 -        xdg_toplevel_set_max_size(surface->xdg_toplevel, 0, 0);
--
++    sync = winewayland_toplevel_plan_state_sync(processing_config, surface->window.state,
++                                                surface->current.state, !!surface->window.minimized);
+ 
 -         /* First do all state unsettings, before setting new state. Some
 -          * Wayland compositors misbehave if the order is reversed. */
 -        if (!(surface->window.state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED) &&
@@ -593,9 +416,7 @@ index 270fdfb..3083786 100644
 -        {
 -            xdg_toplevel_unset_fullscreen(surface->xdg_toplevel);
 -        }
-+    sync = winewayland_toplevel_plan_state_sync(processing_config, surface->window.state,
-+                                                surface->current.state, !!surface->window.minimized);
- 
+-
 -        if ((surface->window.state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED) &&
 -           !(surface->current.state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED))
 -        {
@@ -630,7 +451,7 @@ index 270fdfb..3083786 100644
  }
  
  static void wayland_win_data_update_wayland_state(struct wayland_win_data *data)
-@@ -309,6 +498,10 @@ static void wayland_win_data_update_wayland_state(struct wayland_win_data *data)
+@@ -309,6 +337,10 @@ static void wayland_win_data_update_wayland_state(struct wayland_win_data *data)
          surface->processing.serial = 1;
          surface->processing.processed = TRUE;
          break;
@@ -641,7 +462,7 @@ index 270fdfb..3083786 100644
      }
  
      wl_display_flush(process_wayland.wl_display);
-@@ -357,46 +550,74 @@ static BOOL has_owned_popups(HWND hwnd)
+@@ -357,46 +389,74 @@ static BOOL has_owned_popups(HWND hwnd)
      return ret;
  }
  
@@ -751,7 +572,7 @@ index 270fdfb..3083786 100644
  }
  
  /***********************************************************************
-@@ -408,7 +629,10 @@ void WAYLAND_DestroyWindow(HWND hwnd)
+@@ -408,7 +468,10 @@ void WAYLAND_DestroyWindow(HWND hwnd)
  
      TRACE("%p\n", hwnd);
  
@@ -762,7 +583,7 @@ index 270fdfb..3083786 100644
      wayland_win_data_destroy(data);
  }
  
-@@ -434,26 +658,119 @@ BOOL WAYLAND_WindowPosChanging(HWND hwnd, UINT swp_flags, BOOL shaped, const str
+@@ -434,26 +497,119 @@ BOOL WAYLAND_WindowPosChanging(HWND hwnd, UINT swp_flags, BOOL shaped, const str
  void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT swp_flags,
                                const struct window_rects *new_rects, struct window_surface *surface)
  {
@@ -887,7 +708,7 @@ index 270fdfb..3083786 100644
  
      if (!surface)
      {
-@@ -462,28 +779,105 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+@@ -462,28 +618,105 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
              wayland_surface_destroy(data->wayland_surface);
              data->wayland_surface = NULL;
          }
@@ -1000,7 +821,7 @@ index 270fdfb..3083786 100644
  
      if (!(data = wayland_win_data_get(hwnd))) return;
      if (!(surface = data->wayland_surface))
-@@ -510,104 +904,151 @@ static void wayland_configure_window(HWND hwnd)
+@@ -510,104 +743,151 @@ static void wayland_configure_window(HWND hwnd)
      memset(&surface->requested, 0, sizeof(surface->requested));
  
      state = surface->processing.state;
@@ -1017,6 +838,12 @@ index 270fdfb..3083786 100644
 -    }
 -
 -    if ((state & WAYLAND_SURFACE_CONFIG_STATE_RESIZING) && !surface->resizing)
+-    {
+-        surface->resizing = TRUE;
+-        needs_enter_size_move = TRUE;
+-    }
+-
+-    if (!(state & WAYLAND_SURFACE_CONFIG_STATE_RESIZING) && surface->resizing)
 +    cur_style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
 +
 +    rs_inp.serial = surface->processing.serial;
@@ -1065,12 +892,6 @@ index 270fdfb..3083786 100644
 +    rs_err = data->rs_state ? winewayland_win_state_on_configure(data->rs_state, &rs_inp, &rs_dec) : -1;
 +    if (rs_err != 0)
      {
--        surface->resizing = TRUE;
--        needs_enter_size_move = TRUE;
--    }
--
--    if (!(state & WAYLAND_SURFACE_CONFIG_STATE_RESIZING) && surface->resizing)
--    {
 -        surface->resizing = FALSE;
 -        needs_exit_size_move = TRUE;
 -    }
@@ -1226,7 +1047,7 @@ index 270fdfb..3083786 100644
  }
  
  /**********************************************************************
-@@ -623,9 +1064,23 @@ LRESULT WAYLAND_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+@@ -623,9 +903,23 @@ LRESULT WAYLAND_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
      case WM_WAYLAND_CONFIGURE:
          wayland_configure_window(hwnd);
          return 0;
@@ -1250,7 +1071,7 @@ index 270fdfb..3083786 100644
      default:
          FIXME("got window msg %x hwnd %p wp %lx lp %lx\n", msg, hwnd, (long)wp, lp);
          return 0;
-@@ -748,8 +1203,6 @@ LRESULT WAYLAND_SysCommand(HWND hwnd, WPARAM wparam, LPARAM lparam, const POINT
+@@ -748,8 +1042,6 @@ LRESULT WAYLAND_SysCommand(HWND hwnd, WPARAM wparam, LPARAM lparam, const POINT
      LRESULT ret = -1;
      WPARAM command = wparam & 0xfff0;
      uint32_t button_serial;
@@ -1259,7 +1080,7 @@ index 270fdfb..3083786 100644
      struct wayland_win_data *data;
  
      TRACE("cmd=%lx hwnd=%p, %lx, %lx\n",
-@@ -764,25 +1217,14 @@ LRESULT WAYLAND_SysCommand(HWND hwnd, WPARAM wparam, LPARAM lparam, const POINT
+@@ -764,25 +1056,14 @@ LRESULT WAYLAND_SysCommand(HWND hwnd, WPARAM wparam, LPARAM lparam, const POINT
  
      if (command == SC_MOVE || command == SC_SIZE)
      {
@@ -1290,7 +1111,7 @@ index 270fdfb..3083786 100644
              ret = 0;
          }
      }
-@@ -837,6 +1279,47 @@ void set_client_surface(HWND hwnd, struct wayland_client_surface *new_client)
+@@ -837,6 +1118,47 @@ void set_client_surface(HWND hwnd, struct wayland_client_surface *new_client)
      wayland_win_data_release(data);
  }
  
@@ -1338,7 +1159,7 @@ index 270fdfb..3083786 100644
  BOOL set_window_surface_contents(HWND hwnd, struct wayland_shm_buffer *shm_buffer, HRGN damage_region)
  {
      struct wayland_surface *wayland_surface;
-@@ -847,7 +1330,18 @@ BOOL set_window_surface_contents(HWND hwnd, struct wayland_shm_buffer *shm_buffe
+@@ -847,7 +1169,18 @@ BOOL set_window_surface_contents(HWND hwnd, struct wayland_shm_buffer *shm_buffe
  
      if ((wayland_surface = data->wayland_surface))
      {
@@ -1358,3 +1179,415 @@ index 270fdfb..3083786 100644
          {
              wayland_surface_attach_shm(wayland_surface, shm_buffer, damage_region);
              wl_surface_commit(wayland_surface->wl_surface);
+diff --git a/dlls/winewayland.drv/winewayland_rs.h b/dlls/winewayland.drv/winewayland_rs.h
+new file mode 100644
+index 0000000..d37bf9c
+--- /dev/null
++++ b/dlls/winewayland.drv/winewayland_rs.h
+@@ -0,0 +1,406 @@
++/*
++ * C declarations of winewayland-rs (rust/crates/winewayland-rs)
++ *
++ * The constants, structures and functions here must match the Rust side; the
++ * compiler cannot check them across the two languages.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __WINE_WINEWAYLAND_RS_H
++#define __WINE_WINEWAYLAND_RS_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++#include "wine/hwnd_dmabuf.h"
++
++/* RawRect (geom.rs) */
++struct wayland_rs_rect
++{
++    int32_t left;
++    int32_t top;
++    int32_t right;
++    int32_t bottom;
++};
++
++/* logging (wine-ffi) */
++typedef void (*winemiku_rs_log_cb)(int level, const char *msg);
++extern void winemiku_rs_set_logger(winemiku_rs_log_cb cb);
++
++/* ---- window policy (policy.rs), toplevel state (toplevel.rs), owner (owner.rs),
++ * window state machine (window_state.rs) ---- */
++
++/* policy.rs */
++
++struct wayland_rs_managed_input
++{
++    uint32_t style;
++    uint32_t ex_style;
++    uint32_t swp_flags;
++    uint32_t is_fullscreen;
++    uint32_t is_active;
++    uint32_t has_owned_popups;
++    uint32_t was_managed;
++    uint32_t is_owner_shadow;
++};
++
++extern int32_t winewayland_policy_is_managed(struct wayland_rs_managed_input input);
++extern int32_t winewayland_policy_is_resizeable(uint32_t style, int32_t has_owner);
++extern int32_t winewayland_policy_can_attach_popup(int32_t owner_managed,
++                                                   int32_t owner_is_toplevel,
++                                                   struct wayland_rs_rect owner_rect,
++                                                   struct wayland_rs_rect popup_rect);
++extern int32_t winewayland_policy_is_owner_shadow(uint32_t style, uint32_t ex_style,
++                                                  struct wayland_rs_rect rect,
++                                                  struct wayland_rs_rect owner_rect);
++
++struct wayland_rs_surface_input
++{
++    uint32_t style;
++    uint32_t ex_style;
++    struct wayland_rs_rect window_rect;
++    uint32_t layered_attribs_set;
++    uint32_t managed;
++    uint32_t is_owner_shadow;
++    uint32_t has_owner_surface;
++    uint32_t has_layer_shell;
++    uint32_t has_active_role;
++    uint32_t has_active_layer;
++    uint32_t active_layer_is_overlay;
++    uint32_t has_tray_menu_pos;
++};
++
++struct wayland_rs_surface_decision
++{
++    uint32_t role; /* enum wayland_surface_role */
++    uint32_t overlay_layer;
++    uint32_t click_through;
++};
++
++extern int32_t winewayland_policy_wants_tray_menu_pos(struct wayland_rs_surface_input input);
++extern struct wayland_rs_surface_decision winewayland_policy_decide_surface(struct wayland_rs_surface_input input);
++
++/* toplevel.rs */
++struct wayland_rs_window_state
++{
++    uint32_t state;
++    uint32_t minimized;
++    uint32_t visible;
++};
++
++struct wayland_rs_state_sync
++{
++    uint32_t mark_processed;
++    uint32_t lift_size_limits;
++    uint32_t unset_maximized;
++    uint32_t unset_fullscreen;
++    uint32_t set_maximized;
++    uint32_t set_fullscreen;
++    uint32_t set_minimized;
++};
++
++extern struct wayland_rs_window_state winewayland_toplevel_window_state(uint32_t style,
++                                                                        uint32_t compositor_fullscreen,
++                                                                        uint32_t is_fullscreen);
++extern struct wayland_rs_state_sync winewayland_toplevel_plan_state_sync(uint32_t processing_config,
++                                                                         uint32_t window_state,
++                                                                         uint32_t current_state,
++                                                                         uint32_t minimized);
++extern int32_t winewayland_toplevel_should_toggle_maximize(uint32_t config_state, uint32_t style);
++
++/* owner.rs */
++enum wayland_rs_popup_target
++{
++    WAYLAND_RS_POPUP_KEEP_OWNER,
++    WAYLAND_RS_POPUP_ATTACH_ACTIVE,
++    WAYLAND_RS_POPUP_FIND_BELOW,
++};
++
++struct wayland_rs_popup_input
++{
++    uintptr_t hwnd;
++    uintptr_t owner;
++    uintptr_t active;
++    uint32_t style;
++    uint32_t managed;
++    uint32_t has_window_surface;
++    uint32_t active_is_near;
++    uint32_t has_owner_surface;
++};
++
++extern uintptr_t winewayland_owner_choose(uintptr_t root, uintptr_t hint, uintptr_t shadow_owner,
++                                          uint32_t managed, uint32_t has_window_surface);
++extern uint32_t winewayland_owner_popup_target(struct wayland_rs_popup_input input);
++extern int32_t winewayland_owner_is_app_drag(uint32_t is_toplevel, uint32_t style,
++                                             struct wayland_rs_rect old_rect,
++                                             struct wayland_rs_rect new_rect);
++
++/* window_state.rs */
++struct wayland_rs_configure_input
++{
++    uint32_t serial;
++    uint32_t state;
++    int32_t  width;
++    int32_t  height;
++    uint32_t cur_style;
++    struct wayland_rs_rect cur_window_rect;
++    struct wayland_rs_rect cur_client_rect;
++    struct wayland_rs_rect cur_visible_rect;
++    uint32_t has_monitor;
++    struct wayland_rs_rect monitor_rect;
++    struct wayland_rs_rect work_rect;
++    uint32_t work_changed;
++    struct wayland_rs_rect work_moved;
++    uint32_t current_serial;
++    uint32_t current_state;
++    struct wayland_rs_rect window_rect;
++    uint32_t window_state;
++    double   window_scale;
++    uint32_t window_resizeable;
++    uint32_t window_minimized;
++    uint32_t role_generation;
++};
++
++struct wayland_rs_configure_decision
++{
++    uint32_t is_restore;
++    uint32_t query_min_track;
++    uint32_t enter_size_move;
++    uint32_t exit_size_move;
++    uint32_t has_set_pos;
++    struct wayland_rs_rect set_pos_rect;
++    uint32_t set_pos_flags;
++};
++
++extern void *winewayland_win_state_new(void);
++extern void winewayland_win_state_free(void *ptr);
++extern void winewayland_win_state_role_cleared(void *ptr);
++extern int32_t winewayland_win_state_on_configure(void *ptr,
++                                                  const struct wayland_rs_configure_input *input,
++                                                  struct wayland_rs_configure_decision *out);
++extern int32_t winewayland_win_state_on_after_set_pos(void *ptr, uint32_t expected_serial,
++                                                      uint32_t live_serial,
++                                                      int32_t visible_w, int32_t visible_h,
++                                                      int32_t content_w, int32_t content_h,
++                                                      uint32_t processing_processed);
++
++/* xdg_toplevel min/max size cache (only changed values are sent) */
++struct wayland_rs_size_limits
++{
++    uint32_t set_min;
++    int32_t min_width;
++    int32_t min_height;
++    uint32_t set_max;
++    int32_t max_width;
++    int32_t max_height;
++};
++
++extern void winewayland_win_state_set_min_track(void *ptr, uint32_t role_generation,
++                                                int32_t width, int32_t height);
++extern int32_t winewayland_win_state_size_limits(void *ptr, uint32_t role_generation,
++                                                 int32_t geom_w, int32_t geom_h, uint32_t resizeable,
++                                                 struct wayland_rs_size_limits *out);
++extern int32_t winewayland_win_state_lift_size_limits(void *ptr, uint32_t role_generation,
++                                                      struct wayland_rs_size_limits *out);
++/* compositor-initiated fullscreen lives only in winewayland-rs (WinState) */
++extern uint32_t winewayland_win_state_compositor_fullscreen(void *ptr, uint32_t role_generation);
++extern void winewayland_win_state_set_win32_fullscreen(void *ptr, uint32_t role_generation,
++                                                       uint32_t is_fullscreen);
++extern int32_t winewayland_config_is_compatible(uint32_t cfg_state, int32_t cfg_width, int32_t cfg_height,
++                                                int32_t surface_width, int32_t surface_height,
++                                                uint32_t window_state);
++
++/* ---- layer surface layout (geom.rs) ---- */
++
++struct wayland_rs_overlay_layout
++{
++    uint32_t anchor;
++    int32_t margin_top;
++    int32_t margin_right;
++    int32_t margin_bottom;
++    int32_t margin_left;
++};
++
++extern int32_t winewayland_geom_overlay_layer_layout(struct wayland_rs_rect win_rect,
++                                                     struct wayland_rs_rect output_rect,
++                                                     struct wayland_rs_overlay_layout *out_layout);
++
++/* ---- frames of windows drawn by other processes (frames.rs) ---- */
++
++#define RING_SIZE 3
++#define MAX_PIECES 16
++#define MAX_HOLES 256
++
++struct wayland_rs_producer_layout
++{
++    int32_t width, height, stride, slots;
++    size_t size;
++};
++
++struct wayland_rs_frames_lookup
++{
++    uintptr_t current, stale;
++};
++
++#define ACTION_IGNORE 0
++#define ACTION_IMPORT 1
++#define ACTION_REUSE  2
++
++struct wayland_rs_frame_action
++{
++    uint32_t kind;
++    uintptr_t buffer;
++};
++
++struct wayland_rs_release_item
++{
++    uintptr_t view;
++    hwnd_dmabuf_release_t release;
++};
++
++struct wayland_rs_host_geometry
++{
++    int32_t client_x, client_y, client_width, client_height;
++};
++
++struct wayland_rs_frame_geometry
++{
++    int32_t visible;
++    int32_t full_source;
++    struct wayland_rs_rect dst;
++    /* wl_fixed_t, inside the buffer (x, y >= 0, width, height > 0) unless full_source */
++    int32_t src_x, src_y, src_width, src_height;
++};
++
++struct wayland_rs_view_lookup
++{
++    uintptr_t view;    /* 0: create one */
++    uintptr_t stale;   /* moved to another toplevel: destroy */
++    int32_t duplicate; /* already in this update: skip */
++};
++
++struct wayland_rs_restack
++{
++    uintptr_t view;
++    uintptr_t sibling; /* place view right below it, 0: the parent */
++};
++
++C_ASSERT(sizeof(hwnd_dmabuf_frame_desc_t) == 184);
++C_ASSERT(sizeof(hwnd_dmabuf_release_t) == 64);
++C_ASSERT(sizeof(hwnd_dmabuf_frame_info_t) == 88);
++
++struct wayland_rs_frames_producer;
++extern struct wayland_rs_frames_producer *winewayland_frames_producer_new(int32_t width, int32_t height);
++extern void winewayland_frames_producer_free(struct wayland_rs_frames_producer *p);
++extern struct wayland_rs_producer_layout winewayland_frames_producer_layout(struct wayland_rs_frames_producer *p);
++extern int32_t winewayland_frames_producer_is_lost(struct wayland_rs_frames_producer *p);
++extern void winewayland_frames_producer_set_lost(struct wayland_rs_frames_producer *p);
++extern void winewayland_frames_producer_set_argb(struct wayland_rs_frames_producer *p);
++extern uint64_t winewayland_frames_producer_channel_opened(struct wayland_rs_frames_producer *p);
++extern void winewayland_frames_producer_add_damage(struct wayland_rs_frames_producer *p,
++                                                   struct wayland_rs_rect dirty);
++extern int32_t winewayland_frames_producer_release(struct wayland_rs_frames_producer *p,
++                                                   const hwnd_dmabuf_release_t *rel);
++extern int32_t winewayland_frames_producer_begin(struct wayland_rs_frames_producer *p,
++                                                 struct wayland_rs_rect *copy);
++extern int32_t winewayland_frames_producer_commit(struct wayland_rs_frames_producer *p, int32_t index,
++                                                  struct wayland_rs_rect dirty,
++                                                  hwnd_dmabuf_frame_desc_t *desc);
++extern void winewayland_frames_producer_publish_failed(struct wayland_rs_frames_producer *p, int32_t index);
++extern struct wayland_rs_frames_lookup winewayland_frames_producer_lookup(uintptr_t hwnd, int32_t width,
++                                                                          int32_t height);
++extern void winewayland_frames_producer_store(uintptr_t hwnd, int32_t width, int32_t height, uintptr_t surface);
++extern uintptr_t winewayland_frames_producer_take(uintptr_t hwnd);
++
++extern int32_t winewayland_frames_begin(uintptr_t toplevel);
++extern int32_t winewayland_frames_has_views(uintptr_t toplevel);
++extern struct wayland_rs_view_lookup winewayland_frames_view(uintptr_t toplevel, uintptr_t hwnd);
++extern void winewayland_frames_add_view(uintptr_t toplevel, uintptr_t hwnd, uintptr_t handle);
++extern int32_t winewayland_frames_needs_attach(uintptr_t hwnd, uint32_t parent_id);
++extern void winewayland_frames_set_parent(uintptr_t hwnd, uint32_t parent_id);
++extern struct wayland_rs_frame_action winewayland_frames_frame(uintptr_t hwnd, const hwnd_dmabuf_frame_desc_t *desc,
++                                                               int64_t fd_size);
++extern void winewayland_frames_import_done(uintptr_t hwnd, const hwnd_dmabuf_frame_desc_t *desc, uintptr_t buffer);
++extern void winewayland_frames_detach(uintptr_t hwnd);
++extern uintptr_t winewayland_frames_present(uintptr_t hwnd);
++extern size_t winewayland_frames_pieces(uintptr_t hwnd, const hwnd_dmabuf_frame_info_t *info,
++                                        const struct rectangle *rects, size_t count,
++                                        const struct wayland_rs_host_geometry *host,
++                                        struct wayland_rs_frame_geometry *out, size_t max, int32_t *changed);
++extern void winewayland_frames_buffer_released(uintptr_t buffer);
++extern size_t winewayland_frames_restack_popups(uintptr_t toplevel, uint32_t parent_id, const uintptr_t *order, size_t count,
++                                                int32_t force, struct wayland_rs_restack *out, size_t max);
++extern int32_t winewayland_policy_is_hosted_popup(uint32_t style, uint32_t ex_style, int32_t owner_in_other_process);
++extern size_t winewayland_frames_restack(uintptr_t toplevel, uint32_t parent_id, const uintptr_t *order, size_t count,
++                                         int32_t force, struct wayland_rs_restack *out, size_t max);
++extern size_t winewayland_frames_end(uintptr_t toplevel, uintptr_t *out, size_t max);
++extern size_t winewayland_frames_remove_toplevel(uintptr_t toplevel, uintptr_t *out, size_t max);
++extern size_t winewayland_frames_take_dead(uintptr_t *out, size_t max);
++extern size_t winewayland_frames_take_releases(struct wayland_rs_release_item *out, size_t max);
++extern void winewayland_frames_set_view_holes(uintptr_t hwnd, const struct rectangle *rects, size_t count,
++                                              const hwnd_dmabuf_frame_info_t *info,
++                                              const struct wayland_rs_host_geometry *host);
++extern int32_t winewayland_frames_commit_holes(uintptr_t toplevel);
++extern int32_t winewayland_frames_holes_pending(uintptr_t toplevel);
++extern size_t winewayland_frames_holes(uintptr_t toplevel, struct wayland_rs_rect *out, size_t max,
++                                       uint64_t *version);
++extern void winewayland_frames_holes_applied(uintptr_t toplevel, uint64_t version);
++
++/* ---- StatusNotifierItem tray (systray.rs) ---- */
++
++#define SNI_BUTTON_LEFT   1
++#define SNI_BUTTON_MIDDLE 2
++#define SNI_BUTTON_RIGHT  3
++
++#define SNI_MOD_STATE     0x1
++#define SNI_MOD_ICON      0x2
++#define SNI_MOD_MESSAGE   0x4
++#define SNI_MOD_TIP       0x8
++
++struct sni_click_event
++{
++    uint32_t has_event;
++    uint64_t owner;
++    uint32_t id;
++    uint32_t callback_message;
++    uint32_t version;
++    uint32_t button;
++    uint32_t is_dblclk;
++    int32_t  x;
++    int32_t  y;
++};
++
++typedef int32_t (*sni_owner_alive_cb)(uint64_t owner, void *user_data);
++
++extern int32_t winewayland_sni_start(void);
++extern int32_t winewayland_sni_is_running(void);
++extern int32_t winewayland_sni_add(uint64_t owner, uint32_t id, uint32_t mod_mask,
++                                   uint32_t hidden, uint32_t callback_message,
++                                   const char *tip, const uint8_t *pixels,
++                                   int32_t width, int32_t height);
++extern int32_t winewayland_sni_modify(uint64_t owner, uint32_t id, uint32_t mod_mask,
++                                      uint32_t hidden, uint32_t callback_message,
++                                      const char *tip, const uint8_t *pixels,
++                                      int32_t width, int32_t height);
++extern int32_t winewayland_sni_delete(uint64_t owner, uint32_t id);
++extern int32_t winewayland_sni_set_version(uint64_t owner, uint32_t id, uint32_t version);
++extern int32_t winewayland_sni_has_icon(uint64_t owner, uint32_t id);
++extern void winewayland_sni_cleanup_owner(uint64_t owner);
++extern void winewayland_sni_prune_dead_owners(sni_owner_alive_cb is_alive, void *user_data);
++extern int32_t winewayland_sni_poll_click(uint32_t timeout_ms, uint32_t dblclk_ms,
++                                          struct sni_click_event *out);
++
++#endif /* __WINE_WINEWAYLAND_RS_H */

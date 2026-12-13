@@ -1,6 +1,6 @@
 # winemiku Rust 모듈 규약
 
-Wine 드라이버·DLL 중 **Linux 측 프로토콜(D-Bus, Wayland 등)과 통신하는 부분**을 Rust `staticlib`(`lib<모듈>_rs.a`)으로 분리해 관리하는 워크스페이스다.
+Wine 드라이버·DLL의 **판단 로직과 Linux 측 프로토콜(D-Bus, Wayland 등) 처리**를 Rust `staticlib`(`lib<모듈>_rs.a`)으로 분리해 관리하는 워크스페이스다.
 
 ## 1. 책임 경계 (C 어댑터 vs Rust)
 
@@ -8,22 +8,35 @@ Wine 드라이버·DLL 중 **Linux 측 프로토콜(D-Bus, Wayland 등)과 통�
 [Windows 앱 / win32u / Wine 내부 구조체]
         │  (Wine 버전마다 바뀔 수 있음)
         ▼
-[얇은 C 어댑터 (dlls/<모듈>/*.c)]   ← Wine 구조체 해석·판단(Policy)
-        │  고정된 평면 C ABI (원시 값, 불투명 핸들, 양방향 콜백)
+[얇은 C 어댑터 (dlls/<모듈>/*.c)]   ← Win32 값 수집, Win32·Wayland 호출
+        │  고정된 평면 C ABI (원시 값, repr(C) 구조체, 불투명 핸들, 양방향 콜백)
         ▼
-[Rust (rust/crates/<모듈>-rs)]      ← Linux 프로토콜 실행·독립 상태(Mechanism)
+[Rust (rust/crates/<모듈>-rs)]      ← 판단, 상태, Linux 프로토콜 처리
         │
         ▼
 [Linux (D-Bus, Wayland, Portal 등)]
 ```
 
+- **판단은 Rust, C는 입력 수집과 호출만 한다.**
+  - 창이 `managed`인지 `popup`인지, 어느 `owner`에 붙을지처럼 Win32 창 속성에 의존하는 판단도 Rust에 둔다. C는 필요한 값을 뽑아 넘기고 결과대로 호출한다.
+  - 새 판단은 C 분기에 끼워 넣지 않는다. 고칠 곳에 C 판단이 남아 있으면 먼저 Rust로 옮긴다.
+  - 같은 규칙의 C 복사본(사전 검사 포함)을 두지 않는다.
+  - Rust를 링크하지 않는 곳(`win32u`, `server`, PE 쪽 DLL 등)의 로직은 C에 둔다.
+- **상태 원본은 한 곳에만 둔다.** Rust가 가진 상태를 C 필드로 복사해 두지 않는다. 창 configure 상태(`WinState`)는 아직 일부가 C `wayland_surface` 필드와 겹쳐 있어 정리 대상이다.
 - **Wine 내부 구조체를 Rust에 넘기지 않는다.**
   - `struct wayland_win_data`, `struct wayland_surface`, `NOTIFYICONDATAW`, `RECT` 같은 Wine 헤더 의존 타입은 C 어댑터에서만 다룬다.
-  - Rust는 `u64`, `i32`, `*const c_char`(UTF-8), `*const u8` + 길이 같은 평면 C 값만 받는다.
+  - Rust는 `u64`, `i32`, `*const c_char`(UTF-8), `*const u8` + 길이 같은 평면 C 값과, 그런 값으로만 된 `repr(C)` 구조체를 받는다.
   - 덕분에 Wine 버전이 올라가도 `winemiku-rust-libs`는 Wine 소스와 독립적으로 빌드·캐시된다.
-- **판단(Policy)은 C, 실행·독립 상태(Mechanism)는 Rust.**
-  - 창이 `managed`인지 `popup`인지, 어느 `owner`에 붙을지처럼 Win32 창 속성에 의존하는 판단은 C 어댑터에 둔다. Wine 창 상태를 Rust에 복제하지 않는다.
-  - D-Bus 세션·재등록·디바운스, Freedesktop 알림, 트레이 메뉴 캐처(`wlr-layer-shell`)처럼 Wine 창 트리와 독립적인 Linux 측 상태와 프로토콜 실행은 Rust가 담당한다.
+
+### 판단을 Rust에 두는 이유
+
+처음에는 "판단은 C, 실행은 Rust"로 정했지만, 이식을 진행하며 판단도 Rust로 옮기는 것으로 바꿨다.
+
+- **Wine 없이 시험할 수 있다.** 판단이 값만 받는 함수라 `wm-rust-test`(단위 테스트)로 확인한다. C 분기 안에 있으면 Wine을 빌드해 앱을 띄워야 한다.
+- **규칙이 한 곳에 모인다.** C와 Rust에 나눠 두면 한쪽만 고쳐 어긋난다.
+- **패치가 작아진다.** `rust/`의 코드는 `patches/` 밖에 있어, Wine 버전을 올릴 때 충돌할 수 있는 줄이 줄어든다.
+
+대가도 있다. 구조체와 상수를 C와 Rust 양쪽에서 맞춰야 하고, 옮기면서 동작이 달라질 수 있다(좌표 반올림, 전체화면 크기 판정에서 실제로 어긋난 적이 있다). 옮길 때는 이전 C 분기와 대조하는 테스트를 먼저 쓴다.
 
 ## 2. FFI 및 콜백 규약
 

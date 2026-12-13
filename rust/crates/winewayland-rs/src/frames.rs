@@ -1292,16 +1292,6 @@ impl Consumer {
         self.queue_release(view_handle, &b, b.token, RELEASE_PRESENTED);
     }
 
-    /// 새 배치를 기록하고 바뀌었는지 돌려준다.
-    pub fn set_geometry(&mut self, hwnd: usize, geometry: Geometry) -> bool {
-        let Some(view) = self.view_mut(hwnd) else { return false };
-        if view.geometry == Some(geometry) {
-            return false;
-        }
-        view.geometry = Some(geometry);
-        true
-    }
-
     /// 새 배치(전체 경계 상자 `whole` 와 조각들)를 기록하고 바뀌었는지 돌려준다.
     pub fn set_pieces(&mut self, hwnd: usize, whole: Geometry, pieces: &[Geometry]) -> bool {
         let Some(view) = self.view_mut(hwnd) else { return false };

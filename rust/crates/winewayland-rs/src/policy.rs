@@ -1,8 +1,7 @@
-//! `winewayland.drv` 창 관리 순수 정책 (Phase 1).
+//! `winewayland.drv` 창 정책: 창을 compositor 가 관리할지, 크기를 바꿀 수 있는지, 어떤 표면 역할로
+//! 보일지 정한다.
 //!
-//! Win32 스타일·플래그를 원시 정수로 받아 managed / resizeable 여부를 결정한다.
-//! C의 `is_window_managed` 및 `data->resizeable` 계산과 1:1 동일 동작을 유지하며,
-//! 그림자 실행(shadow mode)으로 불일치 여부를 먼저 검증한다.
+//! Win32 스타일·플래그를 원시 정수로 받는다. 값 수집과 Wayland 객체 생성은 C 가 한다.
 
 use crate::geom::RawRect;
 use wine_ffi::ffi_guard;

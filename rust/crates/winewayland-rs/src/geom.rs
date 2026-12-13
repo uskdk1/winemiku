@@ -1,7 +1,6 @@
 //! `winewayland.drv` 좌표·기하 유틸리티.
 //!
-//! `Win32Rect`(Win32 물리 픽셀)와 `SurfaceRect`(Wayland 논리 좌표)를
-//! 별도 Newtype으로 구분해 좌표계 혼동을 컴파일 타임에 방지한다.
+//! `Win32Rect` 는 Win32 가상 화면 좌표의 사각형이다. FFI 로 오가는 값은 `RawRect` 를 쓴다.
 
 use wine_ffi::ffi_guard;
 
@@ -16,9 +15,6 @@ pub struct RawRect {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Win32Rect(pub RawRect);
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct SurfaceRect(pub RawRect);
 
 impl Win32Rect {
     pub fn new(left: i32, top: i32, right: i32, bottom: i32) -> Self {

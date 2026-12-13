@@ -1,8 +1,6 @@
-//! `winewayland.drv` 크기·전체화면·최대화 상태 머신 (Phase 2).
+//! `winewayland.drv` 크기·전체화면·최대화 상태 머신.
 //!
-//! `wayland_configure_window()`와 `wayland_surface_reconfigure_geometry()`에 흩어진
-//! 상태(config 4벌, `compositor_fullscreen`, `unfullscreen_rect`, `resizing`,
-//! `min_track_size`, `sent_min`/`sent_max` 캐시)를 `WinState` 하나로 모은다.
+//! 창의 configure 상태, 컴포지터 주도 전체화면, 최소 추적 크기, 보낸 min/max 크기를 `WinState` 가 갖는다.
 //!
 //! 규약:
 //! - `WinState`는 `wayland_win_data`가 소유하며 `win_data_mutex` 아래에서만 호출된다.
@@ -73,7 +71,6 @@ pub struct MonitorBounds {
 /// `wayland_win_data`가 소유하는 창별 크기·전체화면 상태.
 #[derive(Debug, Clone)]
 pub struct WinState {
-    pub requested: SurfaceConfig,
     pub processing: SurfaceConfig,
     pub current: SurfaceConfig,
     pub window: WindowConfig,
@@ -103,7 +100,6 @@ pub struct WinState {
 impl Default for WinState {
     fn default() -> Self {
         Self {
-            requested: SurfaceConfig::default(),
             processing: SurfaceConfig::default(),
             current: SurfaceConfig::default(),
             window: WindowConfig {
@@ -238,13 +234,12 @@ fn intersect_rect(a: Win32Rect, b: Win32Rect) -> Option<Win32Rect> {
     }
 }
 
-/// 상태 전이 함수: 현재 `window.c` 동작을 1:1 동일하게 모델링한다.
+/// 상태 전이 함수: 이벤트를 받아 상태를 바꾸고, C 가 실행할 명령을 돌려준다.
 pub fn step(state: &mut WinState, ev: Event) -> Result<Vec<Command>, StepError> {
     let mut cmds = Vec::new();
 
     match ev {
         Event::RoleCleared => {
-            state.requested = SurfaceConfig::default();
             state.processing = SurfaceConfig::default();
             state.current = SurfaceConfig::default();
             state.compositor_fullscreen = false;
@@ -292,7 +287,6 @@ pub fn step(state: &mut WinState, ev: Event) -> Result<Vec<Command>, StepError> 
                 height: raw_h,
                 processed: false,
             };
-            state.requested = SurfaceConfig::default();
 
             // 1. 컴포지터 주도 전체화면 진입 감지
             if (cfg_state & STATE_FULLSCREEN) != 0

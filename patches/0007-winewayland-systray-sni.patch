@@ -92,10 +92,10 @@ index 118ee2d..f88c640 100644
          process_wayland.wl_data_device_manager =
 diff --git a/dlls/winewayland.drv/wayland_systray.c b/dlls/winewayland.drv/wayland_systray.c
 new file mode 100644
-index 0000000..cec3a44
+index 0000000..e5cd6cd
 --- /dev/null
 +++ b/dlls/winewayland.drv/wayland_systray.c
-@@ -0,0 +1,466 @@
+@@ -0,0 +1,421 @@
 +/*
 + * Wayland driver system tray: thin C adapter over winewayland-rs::systray
 + * (org.kde.StatusNotifierItem via zbus).
@@ -140,51 +140,6 @@ index 0000000..cec3a44
 +#include "wine/debug.h"
 +
 +WINE_DEFAULT_DEBUG_CHANNEL(systray);
-+
-+/* Rust staticlib (libwinewayland_rs.a) FFI declarations */
-+#define SNI_BUTTON_LEFT   1
-+#define SNI_BUTTON_MIDDLE 2
-+#define SNI_BUTTON_RIGHT  3
-+
-+#define SNI_MOD_STATE     0x1
-+#define SNI_MOD_ICON      0x2
-+#define SNI_MOD_MESSAGE   0x4
-+#define SNI_MOD_TIP       0x8
-+
-+struct sni_click_event
-+{
-+    uint32_t has_event;
-+    uint64_t owner;
-+    uint32_t id;
-+    uint32_t callback_message;
-+    uint32_t version;
-+    uint32_t button;
-+    uint32_t is_dblclk;
-+    int32_t  x;
-+    int32_t  y;
-+};
-+
-+typedef void (*winemiku_rs_log_cb)(int level, const char *msg);
-+typedef int32_t (*sni_owner_alive_cb)(uint64_t owner, void *user_data);
-+
-+extern void winemiku_rs_set_logger(winemiku_rs_log_cb cb);
-+extern int32_t winewayland_sni_start(void);
-+extern int32_t winewayland_sni_is_running(void);
-+extern int32_t winewayland_sni_add(uint64_t owner, uint32_t id, uint32_t mod_mask,
-+                                   uint32_t hidden, uint32_t callback_message,
-+                                   const char *tip, const uint8_t *pixels,
-+                                   int32_t width, int32_t height);
-+extern int32_t winewayland_sni_modify(uint64_t owner, uint32_t id, uint32_t mod_mask,
-+                                      uint32_t hidden, uint32_t callback_message,
-+                                      const char *tip, const uint8_t *pixels,
-+                                      int32_t width, int32_t height);
-+extern int32_t winewayland_sni_delete(uint64_t owner, uint32_t id);
-+extern int32_t winewayland_sni_set_version(uint64_t owner, uint32_t id, uint32_t version);
-+extern int32_t winewayland_sni_has_icon(uint64_t owner, uint32_t id);
-+extern void winewayland_sni_cleanup_owner(uint64_t owner);
-+extern void winewayland_sni_prune_dead_owners(sni_owner_alive_cb is_alive, void *user_data);
-+extern int32_t winewayland_sni_poll_click(uint32_t timeout_ms, uint32_t dblclk_ms,
-+                                          struct sni_click_event *out);
 +
 +static void rust_log_cb(int level, const char *msg)
 +{

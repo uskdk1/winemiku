@@ -431,8 +431,8 @@ fn geometry_change_and_order_tracking() {
         dst: rect(0, 0, 1, 1),
         ..Default::default()
     };
-    assert!(c.set_geometry(HWND, g));
-    assert!(!c.set_geometry(HWND, g));
+    assert!(c.set_pieces(HWND, g, &[]));
+    assert!(!c.set_pieces(HWND, g, &[]));
     c.set_parent(HWND, 5);
     assert_eq!(c.restack(TOP, 5, &[VIEW], false), vec![Restack { view: VIEW, sibling: 0 }]);
     assert!(c.restack(TOP, 5, &[VIEW], false).is_empty(), "그대로면 요청 없음");
@@ -529,7 +529,7 @@ fn holes_only_for_presented_visible_views() {
         dst: rect(0, 0, 10, 10),
         ..Default::default()
     };
-    c.set_geometry(HWND, shown);
+    c.set_pieces(HWND, shown, &[]);
     c.set_view_holes(HWND, vec![rect(0, 0, 10, 10)]);
     // 아직 붙이지 않았다: 구멍 없음 (호스트 내용이 보여야 한다)
     assert!(!c.commit_holes(TOP));
@@ -542,7 +542,7 @@ fn holes_only_for_presented_visible_views() {
     assert!(!c.holes_pending(TOP));
     assert!(!c.commit_holes(TOP), "그대로면 버전 그대로");
     // 가려지면 구멍이 사라진다
-    c.set_geometry(HWND, Geometry::default());
+    c.set_pieces(HWND, Geometry::default(), &[]);
     c.detach(HWND);
     assert!(c.commit_holes(TOP));
     assert_eq!(c.holes(TOP).0, vec![]);
@@ -552,13 +552,14 @@ fn holes_only_for_presented_visible_views() {
 #[test]
 fn holes_applied_ignores_future_versions_and_removal_clears() {
     let mut c = consumer_showing_frame();
-    c.set_geometry(
+    c.set_pieces(
         HWND,
         Geometry {
             visible: 1,
             dst: rect(0, 0, 10, 10),
             ..Default::default()
         },
+        &[],
     );
     c.present(HWND);
     c.set_view_holes(HWND, vec![rect(0, 0, 10, 10)]);
