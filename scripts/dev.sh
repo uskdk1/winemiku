@@ -77,6 +77,13 @@ wm-appx-install() {
     wm-appx install --reg "$reg" "$@" && wm-run regedit /S "$reg"
 }
 
+# 패키지 앱 실행 (의존 패키지 폴더·패키지 정체성을 붙여서). 예: wm-appx-run Microsoft.WindowsCalculator
+wm-appx-run() {
+    _wm_runtime || return 1
+    local env; env=$("$WM_DEV" miku --env) || return 1
+    ( eval "$env"; wm-appx run "$@" )
+}
+
 wm-appx-remove() {
     local reg="$WINEPREFIX/wm-appx.reg"
     wm-appx remove --reg "$reg" "$@" && wm-run regedit /S "$reg"
@@ -248,4 +255,4 @@ wm-patch() {
 
 echo "winemiku 개발 셸 (wine $("$WM_WIKU_RUNTIME/bin/wine" --version 2>/dev/null) + patches/)"
 echo "  wm-prepare | wm-build <dll> | wm-run <exe> | wm-patch <이름> | wm-clean | wm-kill | wm-reset | wm-prefix"
-echo "  wm-appx info|list <파일> | wm-appx-install <msix...> | wm-appx-remove <FullName>  (스토어 앱)"
+echo "  wm-appx info|list <파일> | wm-appx-install <msix...> | wm-appx-run <앱> | wm-appx-remove <FullName>  (스토어 앱)"

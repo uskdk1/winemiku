@@ -5,6 +5,9 @@
 //! wm-appx install [옵션] <파일>...           풀고 .reg 를 만든다 (regedit /S 로 가져올 것)
 //! wm-appx list [--prefix P]                 설치된 패키지와 빠진 의존 패키지
 //! wm-appx remove [옵션] <FullName>...        지우고 삭제용 .reg 를 만든다
+//! wm-appx run [--prefix P] <앱> [인자...]   패키지 그래프를 붙여 $WIKU_WINE(없으면 wine)으로 실행
+//! wm-appx env [--prefix P] <앱>             run 이 넘길 환경 변수만 출력
+//!   <앱>: 이름, family, full name, 또는 <family>!<AppId>
 //! wm-appx publisher-id <Publisher>          게시자 ID 계산
 //!
 //! 옵션: --prefix P (기본 $WINEPREFIX)  --reg 파일 (기본 <prefix>/wm-appx.reg)
@@ -17,7 +20,7 @@ use std::process::ExitCode;
 use wm_appx::install::{self, Options};
 use wm_appx::manifest::{ClassServer, Manifest};
 use wm_appx::registry::RegFile;
-use wm_appx::{archive, bundle, identity, manifest};
+use wm_appx::{archive, bundle, graph, identity, manifest};
 
 type Result<T> = install::Result<T>;
 
@@ -39,6 +42,11 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args> {
             "--reg" => a.reg = Some(value("--reg")?.into()),
             "--lang" => a.langs = value("--lang")?.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
             "--force" => a.force = true,
+            // 이 뒤는 앱에 그대로 넘긴다 (wm-appx run <앱> -- --옵션)
+            "--" => {
+                a.rest.extend(it.by_ref());
+                break;
+            }
             s if s.starts_with("--") => return Err(format!("모르는 옵션: {s}").into()),
             _ => a.rest.push(arg),
         }
@@ -189,12 +197,38 @@ fn run() -> Result<()> {
             }
             write_reg(&a, &prefix, &reg)?;
         }
+        "run" | "env" => {
+            let target = a.rest.first().ok_or("실행할 앱을 주어야 함 (이름, family, full name, 또는 <family>!<AppId>)")?;
+            let prefix = prefix_of(&a)?;
+            let all = install::installed(&prefix)?;
+            let launch = graph::resolve(&all, target)?;
+            let exe = launch.executable()?;
+            let env = launch.env(std::env::var("WINEPATH").ok().as_deref());
+            if cmd == "env" {
+                for (k, v) in &env {
+                    println!("export {k}='{v}'");
+                }
+                println!("# {exe}");
+                return Ok(());
+            }
+            let wine = std::env::var("WIKU_WINE").unwrap_or_else(|_| "wine".into());
+            let dir = install::windows_apps(&prefix).join(launch.main.id.full_name());
+            use std::os::unix::process::CommandExt;
+            let err = std::process::Command::new(&wine)
+                .arg(&exe)
+                .args(&a.rest[1..])
+                .current_dir(&dir)
+                .env("WINEPREFIX", &prefix)
+                .envs(env)
+                .exec();
+            return Err(format!("{wine} 실행 실패: {err}").into());
+        }
         "publisher-id" => {
             let publisher = a.rest.first().ok_or("Publisher 문자열을 주어야 함")?;
             println!("{}", identity::publisher_id(publisher));
         }
         _ => {
-            eprintln!("사용법: wm-appx info|install|list|remove|publisher-id ... (자세한 것은 src/bin/wm-appx.rs 첫 주석)");
+            eprintln!("사용법: wm-appx info|install|list|remove|run|env|publisher-id ... (자세한 것은 src/bin/wm-appx.rs 첫 주석)");
             return Err(format!("모르는 명령: {cmd}").into());
         }
     }

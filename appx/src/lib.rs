@@ -5,6 +5,7 @@
 
 pub mod archive;
 pub mod bundle;
+pub mod graph;
 pub mod identity;
 pub mod install;
 pub mod manifest;
