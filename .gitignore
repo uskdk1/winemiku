@@ -12,3 +12,9 @@ result-*
 /rust/target/
 /webview/target/
 /appx/target/
+# 스토어 앱 패키지 (Windows 라이선스, 커밋 금지)
+/store/
+*.msix
+*.msixbundle
+*.appx
+*.appxbundle
