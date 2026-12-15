@@ -1,0 +1,22 @@
+# MSIX/AppX 패키지를 Wine prefix 에 설치하는 호스트 쪽 도구 (스토어 앱 지원 1단계).
+#
+# Wine 안에서 돌지 않는다 (PE DLL 에는 Rust 를 링크하지 않으므로 설치는 Wine 밖에서 한다).
+# 설치 결과(파일 배치 + .reg)를 Wine 쪽 패키지 API 패치가 읽는다.
+# rust/ 작업 공간에 두지 않는 이유: 거기는 Wine 모듈에 링크되는 라이브러리라, 바꾸면 Wine 모듈이 다시 빌드된다.
+[package]
+name = "wm-appx"
+version = "0.1.0"
+edition = "2021"
+license = "LGPL-2.1-or-later"
+
+[lib]
+crate-type = ["rlib"]
+
+[[bin]]
+name = "wm-appx"
+path = "src/bin/wm-appx.rs"
+
+[dependencies]
+roxmltree = "0.20"
+sha2 = "0.10"
+zip = { version = "2", default-features = false, features = ["deflate"] }

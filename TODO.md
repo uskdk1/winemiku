@@ -54,6 +54,21 @@
 - [ ] EA 앱 설치기: MSI 서비스 등록에서 1923 (원인 미확인)
 - [ ] 스토브: Qt 플러그인 로드 중 로더 잠금 60초 이상
 
+## 마이크로소프트 스토어 앱 (브랜치 `msstore`)
+
+목표: Windows 11 기본 앱(메모장, 계산기) → 최종적으로 Apple Music. 세 앱 모두 OS 의 `Windows.UI.Xaml` 에 기대므로 화면이 가장 큰 벽이다.
+기본 앱은 Windows 라이선스에 묶여 있어 저장소에 넣지 않는다 (사용자 소유 파일로만 시험).
+
+설치기는 `appx/` (`wm-appx`): 번들 고르기, 풀기, full name·게시자 ID, `.reg` 등록·삭제. 개발 셸에서 `wm-appx-install`.
+
+- [ ] 0단계: 메모장·계산기·Apple Music 패키지를 구해 `wm-appx info` 로 종류(Win32/UWP/WinUI 3)와 의존 패키지 확인
+- [ ] 1단계 남은 것: 실행 별칭(`ExecutionAliases`), 시작 메뉴 항목(wiku 연결), `ms-resource:` 표시 이름(resources.pri)
+- [ ] 2단계 패키지 정체성: 실행한 프로세스에 패키지를 붙이고 `kernelbase` `GetCurrentPackage*`, `Package.Current`,
+      `ApplicationData.Current`, `ms-appx:///`, combase 가 `ActivatableClasses\Package\<FullName>` 에서 패키지 안 클래스 찾기
+- [ ] 3단계 XAML 시험: 사용자 Windows 의 `Windows.UI.Xaml.dll` 등을 native 로 두고 메모장이 어디서 막히는지 기록 → composition 구현 계획
+- [ ] 4단계 UWP 활성화: `CoreApplication.Run`, `CoreWindow`, `CoreDispatcher` (계산기·Apple Music)
+- [ ] 5단계 Apple Music: `MediaPlayer`·Media Foundation, FairPlay, 로그인, SMTC → MPRIS
+
 ## 화면 없이 시험하는 법
 
 - headless sway: `WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=gles2`, 캡처는 `grim`.

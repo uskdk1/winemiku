@@ -65,6 +65,23 @@ wm-rust-test() {
     cargo test --manifest-path "$WM_RUST/Cargo.toml" --workspace "$@"
 }
 
+# MSIX/AppX 설치 도구 (appx/). 개발 prefix(WINEPREFIX)에 깐다.
+# 예: wm-appx info App.msixbundle / wm-appx list / wm-appx-install App.msixbundle Framework.appx / wm-appx-remove <FullName>
+wm-appx() {
+    cargo run -q --release --manifest-path "$WM_ROOT/appx/Cargo.toml" -- "$@"
+}
+
+# 풀고 나서 만든 .reg 를 regedit 로 가져온다
+wm-appx-install() {
+    local reg="$WINEPREFIX/wm-appx.reg"
+    wm-appx install --reg "$reg" "$@" && wm-run regedit /S "$reg"
+}
+
+wm-appx-remove() {
+    local reg="$WINEPREFIX/wm-appx.reg"
+    wm-appx remove --reg "$reg" "$@" && wm-run regedit /S "$reg"
+}
+
 # 빌드하고 override/ 에 복사. override/ 는 runtime/ 과 같은 구조(bin/, lib/wine/<arch>/).
 # 해당 모듈에 대응하는 rust/crates/<모듈>-rs 가 있으면 자동으로 cargo build --release 를 먼저 실행한다.
 # 예: wm-build d3d11 / wm-build winex11.drv / wm-build server (wineserver) / wm-build programs/winemenubuilder
@@ -231,3 +248,4 @@ wm-patch() {
 
 echo "winemiku 개발 셸 (wine $("$WM_WIKU_RUNTIME/bin/wine" --version 2>/dev/null) + patches/)"
 echo "  wm-prepare | wm-build <dll> | wm-run <exe> | wm-patch <이름> | wm-clean | wm-kill | wm-reset | wm-prefix"
+echo "  wm-appx info|list <파일> | wm-appx-install <msix...> | wm-appx-remove <FullName>  (스토어 앱)"

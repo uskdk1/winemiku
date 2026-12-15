@@ -11,3 +11,4 @@ result-*
 /.cache/
 /rust/target/
 /webview/target/
+/appx/target/

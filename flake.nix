@@ -91,6 +91,20 @@
         '';
       };
 
+      # MSIX/AppX 설치 도구 (appx/, 호스트에서 돈다). 스토어 앱 지원 1단계.
+      # rust/ 와 따로 빌드한다: rust/ 가 바뀌면 Wine 모듈이 다시 빌드되기 때문
+      wm-appx = pkgs.rustPlatform.buildRustPackage {
+        pname = "wm-appx";
+        version = "0.1.0";
+        src = lib.cleanSourceWith {
+          src = ./appx;
+          filter = path: type:
+            let rel = lib.removePrefix (toString ./appx + "/") (toString path);
+            in rel != "target" && !(lib.hasPrefix "target/" rel);
+        };
+        cargoLock.lockFile = ./appx/Cargo.lock;
+      };
+
       # 두 변형의 공통 설정
       common = {
         inherit pkgs;
@@ -181,6 +195,8 @@
         wine-miku-modules = winemiku.modules;
         # WebView2 → WebKit 번역 계층(webview/)이 쓰는 WPE WebKit
         inherit wpewebkit wm-webview-runtime;
+        # MSIX/AppX 설치 도구 (appx/)
+        inherit wm-appx;
       };
 
       # 개발 셸: wine 빌드 의존성 전부 + Rust 툴체인 + 실행용 vanilla wine + 헬퍼 함수
