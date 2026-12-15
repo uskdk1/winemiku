@@ -19,4 +19,5 @@ path = "src/bin/wm-appx.rs"
 [dependencies]
 roxmltree = "0.20"
 sha2 = "0.10"
+crc32fast = "1"
 zip = { version = "2", default-features = false, features = ["deflate"] }

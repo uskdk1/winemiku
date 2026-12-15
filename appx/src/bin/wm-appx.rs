@@ -8,6 +8,8 @@
 //! wm-appx run [--prefix P] <앱> [인자...]   패키지 그래프를 붙여 $WIKU_WINE(없으면 wine)으로 실행
 //! wm-appx env [--prefix P] <앱>             run 이 넘길 환경 변수만 출력
 //!   <앱>: 이름, family, full name, 또는 <family>!<AppId>
+//! wm-appx pri <resources.pri> [팩.pri...]   PRI 내용 출력 (PriTools PriInfo 와 같은 형식), 체크섬 검사,
+//!                                           리소스 팩을 주면 본 스키마로 경로를 붙여 출력
 //! wm-appx publisher-id <Publisher>          게시자 ID 계산
 //!
 //! 옵션: --prefix P (기본 $WINEPREFIX)  --reg 파일 (기본 <prefix>/wm-appx.reg)
@@ -20,7 +22,7 @@ use std::process::ExitCode;
 use wm_appx::install::{self, Options};
 use wm_appx::manifest::{ClassServer, Manifest};
 use wm_appx::registry::RegFile;
-use wm_appx::{archive, bundle, graph, identity, manifest};
+use wm_appx::{archive, bundle, graph, identity, manifest, pri};
 
 type Result<T> = install::Result<T>;
 
@@ -222,6 +224,19 @@ fn run() -> Result<()> {
                 .envs(env)
                 .exec();
             return Err(format!("{wine} 실행 실패: {err}").into());
+        }
+        "pri" => {
+            let file = a.rest.first().ok_or("resources.pri 파일을 주어야 함")?;
+            let parsed = pri::parse(&std::fs::read(file)?)?;
+            // 뒤의 파일들은 이 PRI 의 스키마를 쓰는 리소스 패키지 PRI (언어·배율)
+            let packs = a.rest[1..]
+                .iter()
+                .map(|f| Ok(pri::parse(&std::fs::read(f)?)?))
+                .collect::<Result<Vec<_>>>()?;
+            if packs.is_empty() {
+                print!("{}", pri::dump(&parsed));
+            }
+            print!("{}", pri::summary(&parsed, &packs));
         }
         "publisher-id" => {
             let publisher = a.rest.first().ok_or("Publisher 문자열을 주어야 함")?;

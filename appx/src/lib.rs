@@ -9,4 +9,5 @@ pub mod graph;
 pub mod identity;
 pub mod install;
 pub mod manifest;
+pub mod pri;
 pub mod registry;
