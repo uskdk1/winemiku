@@ -67,6 +67,11 @@ NET.Native.Framework.2.2, NET.Native.Runtime.2.2. 0017 로 .NET Native 런타임
 활성화까지 간다. 지금 막히는 곳: `Windows.ApplicationModel.Resources.Core.ResourceContext`(MRT) 없음 → 앱이 fail-fast(`c0000602`),
 `Windows.UI.Xaml.Application` 없음.
 
+방향(2026-12-16): designgears/wine-uwp(LGPL-2.1)를 따로 빌드해 계산기 동작을 확인했다(Xvfb, X11).
+이것을 기준으로 필요한 부분을 winemiku(Wayland)로 옮긴다. Microsoft DLL 은 Windows 11 평가판 ISO 에서 로컬 추출만 한다.
+
+- [ ] wine-uwp 이식 순서 정하기: 552 파일을 영역별로 나눠 우리 0017·0018·`wm-appx` 와 겹치는 것부터 정리
+- [ ] wine-uwp 를 Wayland 드라이버로 돌려 보기 (지금은 x11 강제): 어디서 막히는지가 이식의 핵심 과제
 - [ ] 0단계 남은 것: 메모장·Apple Music 패키지 확인
 - [ ] 1단계 남은 것: 실행 별칭(`ExecutionAliases`), 시작 메뉴 항목(wiku 연결), `ms-resource:` 표시 이름(resources.pri)
 실행기 `wm-appx run`(개발 셸 `wm-appx-run`)이 패키지 그래프를 계산해 넘기고, 0018 의 `kernelbase` 가 `GetCurrentPackage*` 에 답한다.
