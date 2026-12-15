@@ -19,7 +19,7 @@ pub struct Launch<'a> {
     pub graph: Vec<&'a Manifest>,
 }
 
-/// 실행 환경 변수 이름 (Wine kernelbase 패치가 읽는다)
+/// 실행 환경 변수 이름. Wine `dlls/kernelbase/appmodel.c` 가 같은 이름으로 읽는다
 pub const ENV_GRAPH: &str = "WINEMIKU_PACKAGE_GRAPH";
 pub const ENV_APP_ID: &str = "WINEMIKU_PACKAGE_APP_ID";
 

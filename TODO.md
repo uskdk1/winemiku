@@ -69,10 +69,10 @@ NET.Native.Framework.2.2, NET.Native.Runtime.2.2. 0017 로 .NET Native 런타임
 
 - [ ] 0단계 남은 것: 메모장·Apple Music 패키지 확인
 - [ ] 1단계 남은 것: 실행 별칭(`ExecutionAliases`), 시작 메뉴 항목(wiku 연결), `ms-resource:` 표시 이름(resources.pri)
-- [ ] 2단계 실행기 `wm-appx run`: 의존 패키지 폴더(가족별 최고 버전)를 `WINEPATH` 에 넣어 실행 (손으로 넣으면 DLL 은 다 찾아짐 확인),
-      패키지 이름·앱 ID 를 환경 변수로 넘김
-- [ ] 2단계 패키지 정체성: `kernelbase` `GetCurrentPackage*`, `Package.Current`, `ApplicationData.Current`, `ms-appx:///`,
-      combase 가 `ActivatableClasses\Package\<FullName>` 에서 패키지 안 클래스 찾기
+실행기 `wm-appx run`(개발 셸 `wm-appx-run`)이 패키지 그래프를 계산해 넘기고, 0018 의 `kernelbase` 가 `GetCurrentPackage*` 에 답한다.
+
+- [ ] 2단계 남은 정체성: `Package.Current`, `ApplicationData.Current`, `ms-appx:///`,
+      combase 가 `ActivatableClasses\Package\<FullName>` 에서 패키지 안 클래스 찾기, 다른 프로세스의 패키지(`GetPackageFullName(다른 프로세스)`)
 - [ ] 2단계 MRT: `Windows.ApplicationModel.Resources.Core.ResourceContext`·`ResourceManager` (resources.pri 읽기)
 - [ ] 3단계 XAML 시험: 사용자 Windows 의 `Windows.UI.Xaml.dll` 등을 native 로 두고 계산기가 어디서 막히는지 기록 → composition 구현 계획
 - [ ] 4단계 UWP 활성화: `CoreApplication.Run`, `CoreWindow`, `CoreDispatcher` (계산기·Apple Music)

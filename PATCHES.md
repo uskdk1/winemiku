@@ -25,6 +25,7 @@
 | [0015](#0015-winewayland-hwnd-frames) | wineserver (`window.c`, 프로토콜), win32u (`dce.c`), winewayland.drv (`hwnd_frames.c`), `gdi_driver.h`, `hwnd_dmabuf.h` | 다른 프로세스의 최상위 창 아래에 있는 창, 다른 프로세스 창이 owner 인 팝업에 그린 GDI 그림 표시 (GE-Proton wineland 구조) |
 | [0016](#0016-win32u-bitmap-sfnt-outline-metrics) | win32u (`font.c`, `freetype.c`, `ntgdi_private.h`) | 비트맵 strike 만 있는 sfnt 폰트(CBDT 컬러 이모지)도 `GetOutlineTextMetrics` 가 값을 돌려줌 (LINE 채팅창 크래시) |
 | [0017](#0017-store-apps-loader) | ntdll (`loader.c`), kernelbase (`loader.c`, `memory.c`), `winbase.h` | 지연 로드 실패 처리를 Windows 와 맞춤, `SetProcessValidCallTargets` (.NET Native 스토어 앱 시작) |
+| [0018](#0018-kernelbase-appmodel) | kernelbase (`appmodel.c`, `version.c`), `appmodel.h` | 패키지 정체성: `wm-appx run` 이 넘긴 패키지 그래프로 `GetCurrentPackage*` 등에 답함 |
 | [dxvk 0001](#dxvk-0001-d3d11-auto-generate-mips) | DXVK d3d11 | 큰 이미지를 작게 그릴 때 숨은 mipmap |
 
 ---
@@ -284,6 +285,23 @@ Windows의 UAC는 일반 실행 토큰에서 Administrators를 deny-only로 바�
 - kernelbase `SetProcessValidCallTargets`: Wine 은 CFG 를 강제하지 않으므로 모든 항목에 `CFG_CALL_TARGET_PROCESSED` 를 표시하고 성공. `winbase.h` 에 `CFG_CALL_TARGET_INFO` 추가.
 
 **확인**: `wm-appx` 로 설치한 계산기 11.2607 을 의존 패키지 폴더를 `WINEPATH` 에 넣어 실행하면 .NET Native 런타임 초기화를 지나 앱 코드가 `Windows.UI.Xaml.Application` 을 활성화하는 데까지 간다 (그 다음은 XAML·MRT 가 없어 멈춤). 로그는 `WINEDEBUG=+seh,+loaddll,+combase`.
+
+---
+
+## 0018 kernelbase-appmodel
+
+**문제**: 패키지 정체성 함수(`GetCurrentPackageFullName`·`FamilyName`·`Path`·`Id`·`Info`, `GetCurrentApplicationUserModelId`, `GetPackagePathByFullName`, `GetPackagesByPackageFamily`)가 모두 stub 이라, 스토어 앱이 자기 패키지·의존 프레임워크 폴더를 찾을 수 없다.
+
+**원인**: Wine 에는 패키지 설치와 "프로세스에 패키지 붙이기"가 없다.
+
+**수정**: 새 파일 `dlls/kernelbase/appmodel.c` 로 옮겨 구현한다 (`version.c` 의 stub 은 지움). 판단은 하지 않는다.
+- 패키지 그래프는 호스트 도구 `wm-appx run`(`appx/src/graph.rs`)이 계산해 환경 변수로 넘긴다: `WINEMIKU_PACKAGE_GRAPH`(full name `;` 목록, 본 패키지가 처음), `WINEMIKU_PACKAGE_APP_ID`. 이름은 `graph.rs` 의 `ENV_*` 와 같아야 한다.
+- 각 패키지의 경로·family·게시자·프레임워크/리소스 여부는 `wm-appx` 가 쓴 `HKCU\...\AppModel\Repository\Packages\<FullName>` 에서 읽는다. 본 패키지가 등록돼 있지 않으면 정체성 없음.
+- `GetCurrentPackageInfo` 필터: `HEAD` = 본 패키지, `RESOURCE` = 리소스 패키지, `DIRECT`·`STATIC` = 프레임워크. 필터가 없으면 셋 다.
+- `GetPackageFullName`·`FamilyName`·`GetApplicationUserModelId` 는 자기 프로세스만 (다른 프로세스는 "패키지 없음").
+- `appmodel.h` 에 `PACKAGE_INFO`, `PACKAGE_FILTER_*`/`PACKAGE_PROPERTY_*`, 함수 선언 추가. 디버그 채널 `appmodel`.
+
+**확인**: mingw 시험 프로그램을 `wm-appx env` 의 환경으로 돌리면 계산기 full name·family·경로·AUMID(`...!App`)·`PACKAGE_ID`(게시자 포함)·그래프 8개(플래그 0/2/1)가 나오고, 환경 변수 없이는 `APPMODEL_ERROR_NO_PACKAGE`. 로그는 `WINEDEBUG=+appmodel`.
 
 ---
 
