@@ -1,0 +1,187 @@
+diff --git a/dlls/kernelbase/kernelbase.spec b/dlls/kernelbase/kernelbase.spec
+index d004e47..ebd500d 100644
+--- a/dlls/kernelbase/kernelbase.spec
++++ b/dlls/kernelbase/kernelbase.spec
+@@ -1511,7 +1511,7 @@
+ @ stdcall SetProcessPreferredUILanguages(long ptr ptr)
+ @ stdcall SetProcessPriorityBoost(long long)
+ @ stdcall SetProcessShutdownParameters(long long)
+-# @ stub SetProcessValidCallTargets
++@ stdcall SetProcessValidCallTargets(long ptr long long ptr)
+ @ stdcall SetProcessWorkingSetSizeEx(long long long long)
+ # @ stub SetProtectedPolicy
+ # @ stub SetRoamingLastObservedChangeTime
+diff --git a/dlls/kernelbase/loader.c b/dlls/kernelbase/loader.c
+index 6c6f1f3..2ccaf93 100644
+--- a/dlls/kernelbase/loader.c
++++ b/dlls/kernelbase/loader.c
+@@ -212,7 +212,9 @@ FARPROC WINAPI DECLSPEC_HOTPATCH DelayLoadFailureHook( LPCSTR name, LPCSTR funct
+         ERR( "failed to delay load %s.%u\n", name, LOWORD(function) );
+     args[0] = (ULONG_PTR)name;
+     args[1] = (ULONG_PTR)function;
+-    RaiseException( EXCEPTION_WINE_STUB, EXCEPTION_NONCONTINUABLE, 2, args );
++    /* Windows raises ERROR_DELAY_LOAD_FAILED; .NET Native's runtime catches exactly
++     * that code around optional delay loads (mrt100.dll). */
++    RaiseException( ERROR_DELAY_LOAD_FAILED, EXCEPTION_NONCONTINUABLE, 2, args );
+     return NULL;
+ }
+ 
+diff --git a/dlls/kernelbase/memory.c b/dlls/kernelbase/memory.c
+index 9a5e152..bc4e2c5 100644
+--- a/dlls/kernelbase/memory.c
++++ b/dlls/kernelbase/memory.c
+@@ -605,6 +605,29 @@ SIZE_T WINAPI DECLSPEC_HOTPATCH VirtualQueryEx( HANDLE process, LPCVOID addr,
+ }
+ 
+ 
++/***********************************************************************
++ *             SetProcessValidCallTargets   (kernelbase.@)
++ *
++ * Wine does not enforce Control Flow Guard, so every target is already valid.
++ * .NET Native (mrt100_app.dll) calls this while starting a store app.
++ */
++BOOL WINAPI SetProcessValidCallTargets( HANDLE process, void *addr, SIZE_T size,
++                                        ULONG count, CFG_CALL_TARGET_INFO *info )
++{
++    ULONG i;
++
++    TRACE( "%p %p %#Ix %lu %p\n", process, addr, size, count, info );
++
++    if (count && !info)
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    for (i = 0; i < count; i++) info[i].Flags |= CFG_CALL_TARGET_PROCESSED;
++    return TRUE;
++}
++
++
+ /***********************************************************************
+  *             VirtualUnlock   (kernelbase.@)
+  */
+diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
+index 29ca9a2..e6be882 100644
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -3942,6 +3942,29 @@ BOOLEAN WINAPI RtlDllShutdownInProgress(void)
+     return process_detaching;
+ }
+ 
++static void fill_delayload_info( DELAYLOAD_INFO *info, void *base, const IMAGE_DELAYLOAD_DESCRIPTOR *desc,
++                                 IMAGE_THUNK_DATA *addr, const IMAGE_THUNK_DATA *thunk,
++                                 HMODULE module, NTSTATUS status )
++{
++    info->Size = sizeof(*info);
++    info->DelayloadDescriptor = desc;
++    info->ThunkAddress = addr;
++    info->TargetDllName = get_rva( base, desc->DllNameRVA );
++    info->TargetApiDescriptor.ImportDescribedByName = !IMAGE_SNAP_BY_ORDINAL( thunk->u1.Ordinal );
++    /* Name and Ordinal share a union: writing only the 32-bit ordinal would leave
++     * garbage in the upper half of the name pointer. */
++    if (info->TargetApiDescriptor.ImportDescribedByName)
++    {
++        const IMAGE_IMPORT_BY_NAME *iibn = get_rva( base, thunk->u1.AddressOfData );
++        info->TargetApiDescriptor.Description.Name = (const char *)iibn->Name;
++    }
++    else
++        info->TargetApiDescriptor.Description.Ordinal = LOWORD( thunk->u1.Ordinal );
++    info->TargetModuleBase = module;
++    info->Unused = NULL;
++    info->LastError = status;
++}
++
+ /****************************************************************************
+  *              LdrResolveDelayLoadedAPI   (NTDLL.@)
+  */
+@@ -3970,13 +3993,26 @@ void* WINAPI LdrResolveDelayLoadedAPI( void* base, const IMAGE_DELAYLOAD_DESCRIP
+     if (!*phmod)
+     {
+         if (!RtlCreateUnicodeStringFromAsciiz(&mod, name))
+-        {
+             nts = STATUS_NO_MEMORY;
+-            goto fail;
++        else
++        {
++            nts = LdrLoadDll(NULL, 0, &mod, phmod);
++            RtlFreeUnicodeString(&mod);
++        }
++        if (nts)
++        {
++            HMODULE alt = NULL;
++
++            /* As with delayimp's dliFailLoadLib, the hook may supply another module
++             * (.NET Native's mrt100_app.dll answers "mrt100.dll" with itself). */
++            if (dllhook)
++            {
++                fill_delayload_info( &delayinfo, base, desc, addr, &pINT[id], NULL, nts );
++                alt = dllhook( 3, &delayinfo );
++            }
++            if (!alt) goto system_hook;
++            *phmod = alt;
+         }
+-        nts = LdrLoadDll(NULL, 0, &mod, phmod);
+-        RtlFreeUnicodeString(&mod);
+-        if (nts) goto fail;
+     }
+ 
+     if (IMAGE_SNAP_BY_ORDINAL(pINT[id].u1.Ordinal))
+@@ -3995,20 +4031,17 @@ void* WINAPI LdrResolveDelayLoadedAPI( void* base, const IMAGE_DELAYLOAD_DESCRIP
+         return fp;
+     }
+ 
+-fail:
+-    delayinfo.Size = sizeof(delayinfo);
+-    delayinfo.DelayloadDescriptor = desc;
+-    delayinfo.ThunkAddress = addr;
+-    delayinfo.TargetDllName = name;
+-    delayinfo.TargetApiDescriptor.ImportDescribedByName = !IMAGE_SNAP_BY_ORDINAL(pINT[id].u1.Ordinal);
+-    delayinfo.TargetApiDescriptor.Description.Ordinal = LOWORD(pINT[id].u1.Ordinal);
+-    delayinfo.TargetModuleBase = *phmod;
+-    delayinfo.Unused = NULL;
+-    delayinfo.LastError = nts;
+-
++    /* dliFailGetProc: the hook may supply a replacement function */
+     if (dllhook)
+-        return dllhook(4, &delayinfo);
++    {
++        fill_delayload_info( &delayinfo, base, desc, addr, &pINT[id], *phmod, nts );
++        if ((fp = dllhook( 4, &delayinfo ))) return fp;
++    }
+ 
++system_hook:
++    /* The image's hook gave up: the system hook decides (kernelbase raises
++     * ERROR_DELAY_LOAD_FAILED, which callers may catch). */
++    if (!syshook) return NULL;
+     if (IMAGE_SNAP_BY_ORDINAL(pINT[id].u1.Ordinal))
+     {
+         DWORD_PTR ord = LOWORD(pINT[id].u1.Ordinal);
+diff --git a/include/winbase.h b/include/winbase.h
+index 749e5aa..1bb3c71 100644
+--- a/include/winbase.h
++++ b/include/winbase.h
+@@ -1555,6 +1555,16 @@ typedef struct _WIN32_MEMORY_RANGE_ENTRY
+     SIZE_T NumberOfBytes;
+ } WIN32_MEMORY_RANGE_ENTRY, *PWIN32_MEMORY_RANGE_ENTRY;
+ 
++#define CFG_CALL_TARGET_VALID                 0x00000001
++#define CFG_CALL_TARGET_PROCESSED             0x00000002
++#define CFG_CALL_TARGET_CONVERT_EXPORT_SUPPRESSED_TO_VALID 0x00000004
++
++typedef struct _CFG_CALL_TARGET_INFO
++{
++    ULONG_PTR Offset;
++    ULONG_PTR Flags;
++} CFG_CALL_TARGET_INFO, *PCFG_CALL_TARGET_INFO;
++
+ typedef struct DISK_SPACE_INFORMATION
+ {
+     ULONGLONG ActualTotalAllocationUnits;
+@@ -2450,6 +2460,7 @@ WINBASEAPI BOOL        WINAPI SetNamedPipeHandleState(HANDLE,LPDWORD,LPDWORD,LPD
+ WINADVAPI  BOOL        WINAPI SetPrivateObjectSecurity(SECURITY_INFORMATION,PSECURITY_DESCRIPTOR,PSECURITY_DESCRIPTOR*,PGENERIC_MAPPING,HANDLE);
+ WINADVAPI  BOOL        WINAPI SetPrivateObjectSecurityEx(SECURITY_INFORMATION,PSECURITY_DESCRIPTOR,PSECURITY_DESCRIPTOR*,ULONG,PGENERIC_MAPPING,HANDLE);
+ WINBASEAPI BOOL        WINAPI SetProcessAffinityMask(HANDLE,DWORD_PTR);
++WINBASEAPI BOOL        WINAPI SetProcessValidCallTargets(HANDLE,PVOID,SIZE_T,ULONG,PCFG_CALL_TARGET_INFO);
+ WINBASEAPI BOOL        WINAPI SetProcessWorkingSetSize(HANDLE,SIZE_T,SIZE_T);
+ WINBASEAPI BOOL        WINAPI SetProcessWorkingSetSizeEx(HANDLE,SIZE_T,SIZE_T,DWORD);
+ WINBASEAPI BOOL        WINAPI SetSearchPathMode(DWORD);

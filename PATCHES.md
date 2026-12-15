@@ -24,6 +24,7 @@
 | [0014](#0014-gdiplus) | gdiplus (`brush.c`, `graphics.c`) | 선형 그라데이션 회전 구현·경계 색 감김, 경로 그라데이션 브러시 변환 |
 | [0015](#0015-winewayland-hwnd-frames) | wineserver (`window.c`, 프로토콜), win32u (`dce.c`), winewayland.drv (`hwnd_frames.c`), `gdi_driver.h`, `hwnd_dmabuf.h` | 다른 프로세스의 최상위 창 아래에 있는 창, 다른 프로세스 창이 owner 인 팝업에 그린 GDI 그림 표시 (GE-Proton wineland 구조) |
 | [0016](#0016-win32u-bitmap-sfnt-outline-metrics) | win32u (`font.c`, `freetype.c`, `ntgdi_private.h`) | 비트맵 strike 만 있는 sfnt 폰트(CBDT 컬러 이모지)도 `GetOutlineTextMetrics` 가 값을 돌려줌 (LINE 채팅창 크래시) |
+| [0017](#0017-store-apps-loader) | ntdll (`loader.c`), kernelbase (`loader.c`, `memory.c`), `winbase.h` | 지연 로드 실패 처리를 Windows 와 맞춤, `SetProcessValidCallTargets` (.NET Native 스토어 앱 시작) |
 | [dxvk 0001](#dxvk-0001-d3d11-auto-generate-mips) | DXVK d3d11 | 큰 이미지를 작게 그릴 때 숨은 mipmap |
 
 ---
@@ -264,6 +265,25 @@ Windows의 UAC는 일반 실행 토큰에서 Administrators를 deny-only로 바�
 - `font.c`: 이름 오프셋을 채우는 코드를 `copy_outline_text_metrics` 로 빼서 두 경로가 함께 쓴다. `font_GetOutlineTextMetrics` 는 scalable 이 아니면 바로 0 을 돌려주던 것을 새 훅을 먼저 시도하도록 바꿨다. .fon 같은 비-sfnt 비트맵 폰트는 전과 같이 0.
 
 **확인**: 같은 조건의 시험 프로그램(`GetOutlineTextMetricsW` 로 `Noto Color Emoji`·Tahoma·Malgun Gothic·Arimo)에서 이모지가 `size=0` → `size=350`(이름 오프셋 232/282/266/316, 모두 짝수), 나머지 폰트는 그대로. LINE 26.7 채팅창을 열어도 더 이상 죽지 않는다. 로그는 `WINEDEBUG=+font`.
+
+---
+
+## 0017 store-apps-loader
+
+**문제**: Windows 11 계산기(.NET Native UWP)가 `mrt100_app.dll` 초기화 중 접근 위반으로 죽는다 (`"mrt100_app.dll" failed to initialize`).
+
+**원인**: 지연 로드(`LdrResolveDelayLoadedAPI`)가 Windows 와 세 가지가 달랐다.
+- 실패 처리 훅에 넘기는 `DELAYLOAD_INFO` 에서 이름으로 import 한 경우에도 `Description.Ordinal`(32비트)만 썼다. `Name` 포인터와 공용체라 위쪽 32비트가 쓰레기로 남아, 훅이 이름을 비교하다 죽었다.
+- DLL 로드 실패에도 훅을 이유 4(`dliFailGetProc`)로만 불렀다. 이유 3(`dliFailLoadLib`)으로 불러 다른 모듈을 받을 기회가 없었다.
+- 훅이 NULL 을 돌려주면 그대로 NULL 을 반환해, 앱이 주소 0 으로 뛰었다. Windows 는 시스템 훅으로 넘기고 `ERROR_DELAY_LOAD_FAILED`(0x505) 예외를 낸다. `mrt100_app.dll` 은 디버거용 `mrt100.dll!GetManagedRuntimeService` 를 `__try` 로 부르고 이 코드만 잡아 기본값으로 넘어간다.
+- 또 `SetProcessValidCallTargets`(CFG) 가 stub 이라 없었다. `mrt100_app.dll` 은 이 함수가 없으면 자기 훅으로 대체하지만 위 이름 버그 때문에 그 경로도 깨졌다.
+
+**수정**:
+- ntdll `LdrResolveDelayLoadedAPI`: `DELAYLOAD_INFO` 를 `fill_delayload_info` 로 채우며 이름이면 `Description.Name`. DLL 로드 실패 → 훅 이유 3, 돌려받은 모듈로 함수를 다시 찾음. 함수 찾기 실패 → 훅 이유 4. 훅이 NULL 이면 시스템 훅.
+- kernelbase `DelayLoadFailureHook`: `EXCEPTION_WINE_STUB` 대신 `ERROR_DELAY_LOAD_FAILED` 예외 (ERR 로그는 그대로).
+- kernelbase `SetProcessValidCallTargets`: Wine 은 CFG 를 강제하지 않으므로 모든 항목에 `CFG_CALL_TARGET_PROCESSED` 를 표시하고 성공. `winbase.h` 에 `CFG_CALL_TARGET_INFO` 추가.
+
+**확인**: `wm-appx` 로 설치한 계산기 11.2607 을 의존 패키지 폴더를 `WINEPATH` 에 넣어 실행하면 .NET Native 런타임 초기화를 지나 앱 코드가 `Windows.UI.Xaml.Application` 을 활성화하는 데까지 간다 (그 다음은 XAML·MRT 가 없어 멈춤). 로그는 `WINEDEBUG=+seh,+loaddll,+combase`.
 
 ---
 

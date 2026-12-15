@@ -60,12 +60,21 @@
 기본 앱은 Windows 라이선스에 묶여 있어 저장소에 넣지 않는다 (사용자 소유 파일로만 시험).
 
 설치기는 `appx/` (`wm-appx`): 번들 고르기, 풀기, full name·게시자 ID, `.reg` 등록·삭제. 개발 셸에서 `wm-appx-install`.
+패키지 파일은 `store/` (gitignore).
 
-- [ ] 0단계: 메모장·계산기·Apple Music 패키지를 구해 `wm-appx info` 로 종류(Win32/UWP/WinUI 3)와 의존 패키지 확인
+계산기 11.2607 = .NET Native(C#) UWP + WinUI 2.8. 의존: VCLibs.140.00, VCLibs.140.00.UWPDesktop, UI.Xaml.2.8,
+NET.Native.Framework.2.2, NET.Native.Runtime.2.2. 0017 로 .NET Native 런타임 초기화를 지나 `Windows.UI.Xaml.Application`
+활성화까지 간다. 지금 막히는 곳: `Windows.ApplicationModel.Resources.Core.ResourceContext`(MRT) 없음 → 앱이 fail-fast(`c0000602`),
+`Windows.UI.Xaml.Application` 없음.
+
+- [ ] 0단계 남은 것: 메모장·Apple Music 패키지 확인
 - [ ] 1단계 남은 것: 실행 별칭(`ExecutionAliases`), 시작 메뉴 항목(wiku 연결), `ms-resource:` 표시 이름(resources.pri)
-- [ ] 2단계 패키지 정체성: 실행한 프로세스에 패키지를 붙이고 `kernelbase` `GetCurrentPackage*`, `Package.Current`,
-      `ApplicationData.Current`, `ms-appx:///`, combase 가 `ActivatableClasses\Package\<FullName>` 에서 패키지 안 클래스 찾기
-- [ ] 3단계 XAML 시험: 사용자 Windows 의 `Windows.UI.Xaml.dll` 등을 native 로 두고 메모장이 어디서 막히는지 기록 → composition 구현 계획
+- [ ] 2단계 실행기 `wm-appx run`: 의존 패키지 폴더(가족별 최고 버전)를 `WINEPATH` 에 넣어 실행 (손으로 넣으면 DLL 은 다 찾아짐 확인),
+      패키지 이름·앱 ID 를 환경 변수로 넘김
+- [ ] 2단계 패키지 정체성: `kernelbase` `GetCurrentPackage*`, `Package.Current`, `ApplicationData.Current`, `ms-appx:///`,
+      combase 가 `ActivatableClasses\Package\<FullName>` 에서 패키지 안 클래스 찾기
+- [ ] 2단계 MRT: `Windows.ApplicationModel.Resources.Core.ResourceContext`·`ResourceManager` (resources.pri 읽기)
+- [ ] 3단계 XAML 시험: 사용자 Windows 의 `Windows.UI.Xaml.dll` 등을 native 로 두고 계산기가 어디서 막히는지 기록 → composition 구현 계획
 - [ ] 4단계 UWP 활성화: `CoreApplication.Run`, `CoreWindow`, `CoreDispatcher` (계산기·Apple Music)
 - [ ] 5단계 Apple Music: `MediaPlayer`·Media Foundation, FairPlay, 로그인, SMTC → MPRIS
 
