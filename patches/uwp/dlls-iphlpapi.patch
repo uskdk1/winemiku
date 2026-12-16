@@ -1,0 +1,60 @@
+diff --git a/dlls/iphlpapi/iphlpapi.spec b/dlls/iphlpapi/iphlpapi.spec
+index 9da2a26f..81ab2da8 100644
+--- a/dlls/iphlpapi/iphlpapi.spec
++++ b/dlls/iphlpapi/iphlpapi.spec
+@@ -120,6 +120,7 @@
+ #@ stub GetMulticastIpAddressEntry
+ #@ stub GetMulticastIpAddressTable
+ #@ stub GetNetworkInformation
++@ stdcall GetNetworkConnectivityHint( ptr )
+ @ stdcall GetNetworkParams( ptr ptr )
+ @ stdcall GetNumberOfInterfaces( ptr )
+ #@ stub GetOwnerModuleFromPidAndInfo
+diff --git a/dlls/iphlpapi/iphlpapi_main.c b/dlls/iphlpapi/iphlpapi_main.c
+index b315490b..e9ca31a9 100644
+--- a/dlls/iphlpapi/iphlpapi_main.c
++++ b/dlls/iphlpapi/iphlpapi_main.c
+@@ -2690,6 +2690,43 @@ err:
+     return err;
+ }
+ 
++/******************************************************************
++ *    GetNetworkConnectivityHint (IPHLPAPI.@)
++ *
++ * Internet access when a default route exists, local access when only an interface other than
++ * loopback is up. Wine has no metered connections, so the cost is unrestricted.
++ */
++DWORD WINAPI GetNetworkConnectivityHint( NL_NETWORK_CONNECTIVITY_HINT *hint )
++{
++    MIB_IPFORWARD_TABLE2 *routes;
++    MIB_IF_TABLE2 *ifs;
++    ULONG i;
++
++    TRACE( "%p\n", hint );
++
++    if (!hint) return ERROR_INVALID_PARAMETER;
++    memset( hint, 0, sizeof(*hint) );
++    hint->ConnectivityLevel = NetworkConnectivityLevelHintNone;
++    hint->ConnectivityCost = NetworkConnectivityCostHintUnrestricted;
++
++    if (!GetIfTable2( &ifs ))
++    {
++        for (i = 0; i < ifs->NumEntries; i++)
++            if (ifs->Table[i].Type != IF_TYPE_SOFTWARE_LOOPBACK && ifs->Table[i].OperStatus == IfOperStatusUp)
++                hint->ConnectivityLevel = NetworkConnectivityLevelHintLocalAccess;
++        FreeMibTable( ifs );
++    }
++    if (hint->ConnectivityLevel == NetworkConnectivityLevelHintLocalAccess && !GetIpForwardTable2( AF_UNSPEC, &routes ))
++    {
++        for (i = 0; i < routes->NumEntries; i++)
++            if (!routes->Table[i].DestinationPrefix.PrefixLength)
++                hint->ConnectivityLevel = NetworkConnectivityLevelHintInternetAccess;
++        FreeMibTable( routes );
++    }
++    TRACE( "level %d\n", hint->ConnectivityLevel );
++    return ERROR_SUCCESS;
++}
++
+ /******************************************************************
+  *    GetNetworkParams (IPHLPAPI.@)
+  *

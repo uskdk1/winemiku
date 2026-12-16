@@ -1,5 +1,5 @@
 diff --git a/dlls/gdi32/dc.c b/dlls/gdi32/dc.c
-index adfcd51..c31b89b 100644
+index 3e22e631..16fba826 100644
 --- a/dlls/gdi32/dc.c
 +++ b/dlls/gdi32/dc.c
 @@ -915,10 +915,13 @@ INT WINAPI SetBkMode( HDC hdc, INT mode )

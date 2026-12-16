@@ -1,0 +1,156 @@
+diff --git a/dlls/winhttp/request.c b/dlls/winhttp/request.c
+index 7a9a4901..3b02e082 100644
+--- a/dlls/winhttp/request.c
++++ b/dlls/winhttp/request.c
+@@ -3500,6 +3500,11 @@ static DWORD read_data( struct request *request, char *buffer, DWORD size, DWORD
+ 
+     while (size)
+     {
++        if (request->closing)
++        {
++            ret = ERROR_WINHTTP_OPERATION_CANCELLED;
++            break;
++        }
+         if ((ret = read_data_stream( request, buffer + bytes_read, size, &count )) || !count) break;
+         bytes_read += count;
+         size -= count;
+diff --git a/dlls/winhttp/session.c b/dlls/winhttp/session.c
+index dba1853e..57a6c11c 100644
+--- a/dlls/winhttp/session.c
++++ b/dlls/winhttp/session.c
+@@ -1434,9 +1434,21 @@ static BOOL request_set_option( struct object_header *hdr, DWORD option, void *b
+     }
+ }
+ 
++/* Windows cancels a closed request's outstanding operations. The caller is free to
++ * release its read buffer once WinHttpCloseHandle returns, so a read still queued or
++ * blocked in the socket must not write into it (Halo Infinite's allocator was
++ * corrupted by READ_COMPLETEs delivered after the close). */
++static void request_handle_closing( struct object_header *hdr )
++{
++    struct request *request = (struct request *)hdr;
++
++    InterlockedExchange( &request->closing, 1 );
++    if (cancel_queue( &request->queue ) && request->netconn) netconn_cancel_io( request->netconn );
++}
++
+ static const struct object_vtbl request_vtbl =
+ {
+-    NULL,
++    request_handle_closing,
+     request_destroy,
+     request_query_option,
+     request_set_option
+diff --git a/dlls/winhttp/socket.c b/dlls/winhttp/socket.c
+index 03be9cdb..6baecda3 100644
+--- a/dlls/winhttp/socket.c
++++ b/dlls/winhttp/socket.c
+@@ -39,6 +39,9 @@ static void socket_handle_closing( struct object_header *hdr )
+     struct socket *socket = (struct socket *)hdr;
+     BOOL pending_tasks;
+ 
++    /* Like a closed request's reads, a receive already running must not copy into a buffer the
++     * caller may free once WinHttpCloseHandle returns. */
++    InterlockedExchange( &socket->closing, 1 );
+     pending_tasks = cancel_queue( &socket->send_q );
+     pending_tasks = cancel_queue( &socket->recv_q ) || pending_tasks;
+ 
+@@ -120,6 +123,7 @@ HINTERNET WINAPI WinHttpWebSocketCompleteUpgrade( HINTERNET hrequest, DWORD_PTR
+     struct socket *socket;
+     struct request *request;
+     HINTERNET hsocket = NULL;
++    DWORD status = 0, status_size = sizeof(status);
+ 
+     TRACE( "%p, %Ix\n", hrequest, context );
+ 
+@@ -134,6 +138,18 @@ HINTERNET WINAPI WinHttpWebSocketCompleteUpgrade( HINTERNET hrequest, DWORD_PTR
+         SetLastError( ERROR_WINHTTP_INCORRECT_HANDLE_TYPE );
+         return NULL;
+     }
++    /* Native rejects CompleteUpgrade unless the response was 101 Switching
++     * Protocols. Without this guard, Halo/PlayFabParty treats an RTA 401 as a
++     * live WebSocket, sends subscribe frames into an HTTP body, then hangs on
++     * the offline spinner until Live times out. */
++    if (WinHttpQueryHeaders( hrequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
++                             NULL, &status, &status_size, NULL ) && status != 101)
++    {
++        TRACE( "refusing CompleteUpgrade on HTTP %lu\n", status );
++        release_object( &request->hdr );
++        SetLastError( ERROR_WINHTTP_INVALID_SERVER_RESPONSE );
++        return NULL;
++    }
+     if (!(socket = calloc( 1, sizeof(*socket) )))
+     {
+         release_object( &request->hdr );
+@@ -163,8 +179,10 @@ HINTERNET WINAPI WinHttpWebSocketCompleteUpgrade( HINTERNET hrequest, DWORD_PTR
+     InitializeSRWLock( &socket->send_lock );
+     init_queue( &socket->send_q );
+     init_queue( &socket->recv_q );
+-    netconn_addref( request->netconn );
++    /* The connection now belongs to the WebSocket. The caller closes the request handle next, and
++     * closing a request cancels its I/O: a shared connection would be closed under the socket. */
+     socket->netconn = request->netconn;
++    request->netconn = NULL;
+ 
+     netconn_set_timeout( socket->netconn, FALSE, socket->keepalive_interval );
+ 
+@@ -832,6 +850,7 @@ static DWORD socket_receive( struct socket *socket, void *buf, DWORD len, DWORD
+             if (ret) break;
+         }
+     }
++    if (!ret && socket->closing) ret = ERROR_WINHTTP_OPERATION_CANCELLED;
+     if (!ret)
+     {
+         socket->last_receive_final = final;
+@@ -967,7 +986,12 @@ static void task_socket_shutdown( void *ctx, BOOL abort )
+     struct socket *socket = (struct socket *)s->task_hdr.obj;
+     DWORD ret;
+ 
+-    if (abort) return;
++    if (abort)
++    {
++        /* Like receives and closes, a queued shutdown that never ran still completes. */
++        if (s->send_callback) socket_shutdown_complete( socket, ERROR_WINHTTP_OPERATION_CANCELLED );
++        return;
++    }
+ 
+     TRACE( "running %p\n", ctx );
+ 
+@@ -1004,6 +1028,8 @@ static DWORD send_socket_shutdown( struct socket *socket, USHORT status, const v
+         }
+     }
+ 
++    TRACE( "socket %p: shutdown %s (pending_sends %ld, recursion %ld)\n", socket,
++           async_send ? "queued" : "sent", socket->pending_sends, socket->hdr.recursion_count );
+     if (async_send)
+     {
+         s->complete_async = complete_async;
+diff --git a/dlls/winhttp/winhttp_private.h b/dlls/winhttp/winhttp_private.h
+index 61601c7a..ab8eaa3b 100644
+--- a/dlls/winhttp/winhttp_private.h
++++ b/dlls/winhttp/winhttp_private.h
+@@ -183,7 +183,7 @@ enum request_state
+     REQUEST_STATE_RESPONSE_RECEIVED,
+ };
+ 
+-#define READ_BUFFER_SIZE 8192
++#define READ_BUFFER_SIZE (256 * 1024) /* 8192 cost a socket read per 8 KiB: a download topped out at ~450 Mbps */
+ 
+ struct read_buffer
+ {
+@@ -261,6 +261,7 @@ struct request
+     unsigned int websocket_send_buffer_size, websocket_set_send_buffer_size;
+     int reply_len;
+     enum request_state state;
++    LONG closing; /* WinHttpCloseHandle was called: no more reads into caller buffers */
+ };
+ 
+ enum socket_state
+@@ -326,6 +327,7 @@ struct socket
+     enum fragment_type sending_fragment_type;
+     enum fragment_type receiving_fragment_type;
+     BOOL last_receive_final;
++    LONG closing; /* WinHttpCloseHandle was called: no more copies into caller buffers */
+ };
+ 
+ typedef void (*TASK_CALLBACK)( void *ctx, BOOL abort );

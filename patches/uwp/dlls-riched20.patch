@@ -1,0 +1,175 @@
+diff --git a/dlls/riched20/riched20.spec b/dlls/riched20/riched20.spec
+index aa71eec8..7034a9fb 100644
+--- a/dlls/riched20/riched20.spec
++++ b/dlls/riched20/riched20.spec
+@@ -7,3 +7,4 @@
+ 8 stdcall REExtendedRegisterClass()
+ 9 stdcall RichEdit10ANSIWndProc(ptr long long long)
+ 10 stdcall RichEditANSIWndProc(ptr long long long)
++@ stdcall ShutdownTextServices(ptr)
+diff --git a/dlls/riched20/txtsrv.c b/dlls/riched20/txtsrv.c
+index 5c63b3da..51ced6b2 100644
+--- a/dlls/riched20/txtsrv.c
++++ b/dlls/riched20/txtsrv.c
+@@ -27,11 +27,15 @@
+ #include "tom.h"
+ #include "imm.h"
+ #include "textserv.h"
++#include "d2d1.h"
+ #include "wine/debug.h"
+ #include "editstr.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(richedit);
+ 
++/* ITextServices2 {8d33f741-cf58-11ce-a89d-00aa006cadc5} */
++static const IID IID_ITextServices2_ = { 0x8d33f741, 0xcf58, 0x11ce, { 0xa8, 0x9d, 0x00, 0xaa, 0x00, 0x6c, 0xad, 0xc5 } };
++
+ static inline struct text_services *impl_from_IUnknown( IUnknown *iface )
+ {
+     return CONTAINING_RECORD( iface, struct text_services, IUnknown_inner );
+@@ -44,7 +48,7 @@ static HRESULT WINAPI ITextServicesImpl_QueryInterface( IUnknown *iface, REFIID
+     TRACE( "(%p)->(%s, %p)\n", iface, debugstr_guid( iid ), obj );
+ 
+     if (IsEqualIID( iid, &IID_IUnknown )) *obj = &services->IUnknown_inner;
+-    else if (IsEqualIID( iid, &IID_ITextServices )) *obj = &services->ITextServices_iface;
++    else if (IsEqualIID( iid, &IID_ITextServices ) || IsEqualIID( iid, &IID_ITextServices2_ )) *obj = &services->ITextServices_iface;
+     else if (IsEqualIID( iid, &IID_IRichEditOle )) *obj= &services->IRichEditOle_iface;
+     else if (IsEqualIID( iid, &IID_IDispatch ) ||
+              IsEqualIID( iid, &IID_ITextDocument ) ||
+@@ -550,8 +554,107 @@ const ITextServicesVtbl text_services_stdcall_vtbl =
+ 
+ #endif /* __ASM_USE_THISCALL_WRAPPER */
+ 
+-static const ITextServicesVtbl textservices_vtbl =
++/* ITextServices2 {8d33f741-cf58-11ce-a89d-00aa006cadc5}: ITextServices plus TxGetNaturalSize2 and
++ * TxDrawD2D. XAML's RichEditBox requires it and paints its text through TxDrawD2D. */
++
++DEFINE_THISCALL_WRAPPER(fnTextSrv_TxGetNaturalSize2,40)
++HRESULT __thiscall fnTextSrv_TxGetNaturalSize2( ITextServices *iface, DWORD aspect, HDC draw, HDC target,
++                                                DVTARGETDEVICE *td, DWORD mode, const SIZEL *extent,
++                                                LONG *width, LONG *height, LONG *ascent )
++{
++    HRESULT hr = fnTextSrv_TxGetNaturalSize( iface, aspect, draw, target, td, mode, extent, width, height );
++
++    /* the baseline of the first line: text services do not expose it, most of the line is above it */
++    if (ascent) *ascent = SUCCEEDED( hr ) && height ? *height * 4 / 5 : 0;
++    TRACE( "-> %ldx%ld ascent %ld, hr %#lx\n", width ? *width : 0, height ? *height : 0, ascent ? *ascent : 0, hr );
++    return hr;
++}
++
++/* Draw with GDI on black and on white and recover colour and coverage from the difference, then
++ * hand the result to the render target as a premultiplied bitmap. */
++DEFINE_THISCALL_WRAPPER(fnTextSrv_TxDrawD2D,20)
++HRESULT __thiscall fnTextSrv_TxDrawD2D( ITextServices *iface, ID2D1RenderTarget *rt, const RECTL *bounds,
++                                        RECT *update, LONG view_id )
++{
++    struct text_services *services = impl_from_ITextServices( iface );
++    BITMAPINFO info = { { 0 } };
++    HDC dc;
++    HBITMAP bmp_black = NULL, bmp_white = NULL, old;
++    void *black = NULL, *white = NULL;
++    BYTE *out;
++    RECTL local;
++    RECT rc;
++    int w, h, i, n;
++    D2D1_BITMAP_PROPERTIES props;
++    D2D1_SIZE_U size;
++    D2D1_RECT_F dest;
++    ID2D1Bitmap *bitmap = NULL;
++    HRESULT hr = E_FAIL;
++
++    TRACE( "%p: rt %p, bounds %s, update %s, view %ld\n", services, rt, wine_dbgstr_rect( (const RECT *)bounds ),
++           wine_dbgstr_rect( update ), view_id );
++
++    if (!rt || !bounds) return E_INVALIDARG;
++    w = bounds->right - bounds->left;
++    h = bounds->bottom - bounds->top;
++    if (w <= 0 || h <= 0) return S_OK;
++
++    if (!(dc = CreateCompatibleDC( NULL ))) return E_FAIL;
++    info.bmiHeader.biSize = sizeof(info.bmiHeader);
++    info.bmiHeader.biWidth = w;
++    info.bmiHeader.biHeight = -h;
++    info.bmiHeader.biPlanes = 1;
++    info.bmiHeader.biBitCount = 32;
++    info.bmiHeader.biCompression = BI_RGB;
++    bmp_black = CreateDIBSection( dc, &info, DIB_RGB_COLORS, &black, NULL, 0 );
++    bmp_white = CreateDIBSection( dc, &info, DIB_RGB_COLORS, &white, NULL, 0 );
++    if (!bmp_black || !bmp_white) goto done;
++
++    SetRect( &rc, 0, 0, w, h );
++    local.left = local.top = 0; local.right = w; local.bottom = h;
++    for (i = 0; i < 2; i++)
++    {
++        old = SelectObject( dc, i ? bmp_white : bmp_black );
++        FillRect( dc, &rc, GetStockObject( i ? WHITE_BRUSH : BLACK_BRUSH ) );
++        hr = fnTextSrv_TxDraw( iface, DVASPECT_CONTENT, -1, NULL, NULL, dc, NULL, &local, NULL, NULL, NULL, 0, view_id );
++        SelectObject( dc, old );
++        if (FAILED( hr )) goto done;
++    }
++    /* coverage a = 255 - (white - black); premultiplied colour = the pixel drawn on black */
++    n = w * h;
++    out = black;
++    for (i = 0; i < n; i++, out += 4)
++    {
++        const BYTE *wp = (const BYTE *)white + i * 4;
++        int a = 255 - max( wp[0] - out[0], max( wp[1] - out[1], wp[2] - out[2] ) );
++        if (a < 0) a = 0;
++        out[3] = a;
++    }
++    size.width = w; size.height = h;
++    props.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM;
++    props.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
++    props.dpiX = props.dpiY = 96.0f;
++    if (FAILED( hr = ID2D1RenderTarget_CreateBitmap( rt, size, black, w * 4, &props, &bitmap ) )) goto done;
++    dest.left = bounds->left; dest.top = bounds->top; dest.right = bounds->right; dest.bottom = bounds->bottom;
++    ID2D1RenderTarget_DrawBitmap( rt, bitmap, &dest, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, NULL );
++    ID2D1Bitmap_Release( bitmap );
++    hr = S_OK;
++done:
++    if (bmp_black) DeleteObject( bmp_black );
++    if (bmp_white) DeleteObject( bmp_white );
++    DeleteDC( dc );
++    return hr;
++}
++
++static const struct
+ {
++    ITextServicesVtbl base;
++    void *TxGetNaturalSize2;
++    void *TxDrawD2D;
++}
++textservices2_vtbl =
++{
++    {
+     fnTextSrv_QueryInterface,
+     fnTextSrv_AddRef,
+     fnTextSrv_Release,
+@@ -573,7 +676,11 @@ static const ITextServicesVtbl textservices_vtbl =
+     THISCALL(fnTextSrv_TxGetDropTarget),
+     THISCALL(fnTextSrv_OnTxPropertyBitsChange),
+     THISCALL(fnTextSrv_TxGetCachedSize)
++    },
++    THISCALL(fnTextSrv_TxGetNaturalSize2),
++    THISCALL(fnTextSrv_TxDrawD2D),
+ };
++#define textservices_vtbl textservices2_vtbl.base
+ 
+ HRESULT create_text_services( IUnknown *outer, ITextHost *text_host, IUnknown **unk, BOOL emulate_10 )
+ {
+@@ -610,3 +717,15 @@ HRESULT WINAPI CreateTextServices( IUnknown *outer, ITextHost *text_host, IUnkno
+ {
+     return create_text_services( outer, text_host, unk, FALSE );
+ }
++
++/***********************************************************************
++ *              ShutdownTextServices (MSFTEDIT.@)
++ *
++ * The windowless services object is released by its owner; nothing is torn down here.
++ * XAML's RichEditBox resolves this export before it creates the services and fails without it.
++ */
++HRESULT WINAPI ShutdownTextServices( IUnknown *services )
++{
++    TRACE( "%p\n", services );
++    return S_OK;
++}

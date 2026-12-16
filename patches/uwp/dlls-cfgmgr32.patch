@@ -1,0 +1,169 @@
+diff --git a/dlls/cfgmgr32/cfgmgr32.c b/dlls/cfgmgr32/cfgmgr32.c
+index 88b53b21..a7f11b1d 100644
+--- a/dlls/cfgmgr32/cfgmgr32.c
++++ b/dlls/cfgmgr32/cfgmgr32.c
+@@ -709,7 +709,7 @@ static const struct property_desc device_properties[] =
+     { &DEVPKEY_Device_SafeRemovalRequiredOverride,  DEVPROP_TYPE_BOOLEAN },
+ };
+ 
+-static LSTATUS query_device_property( HKEY hkey, const struct device *dev, struct property *prop )
++LSTATUS query_device_property( HKEY hkey, const struct device *dev, struct property *prop )
+ {
+     if (!memcmp( &DEVPKEY_Device_InstanceId, &prop->key, sizeof(prop->key) ))
+         return return_property_string( prop, dev->instance );
+@@ -719,6 +719,18 @@ static LSTATUS query_device_property( HKEY hkey, const struct device *dev, struc
+         const struct property_desc *desc = device_properties + i;
+         if (memcmp( desc->key, &prop->key, sizeof(prop->key) )) continue;
+         if (!desc->name) return query_property( hkey, L"Properties\\", desc->type, prop );
++        if (IsEqualGUID( &desc->key->fmtid, &DEVPKEY_Device_DriverDate.fmtid ))
++        {
++            WCHAR driver[MAX_PATH];
++            HKEY driver_key;
++            LSTATUS err;
++
++            if ((err = query_value( hkey, L"Driver", driver, sizeof(driver) ))) return err;
++            if ((err = open_class_key( HKEY_LOCAL_MACHINE, driver, KEY_QUERY_VALUE, TRUE, &driver_key ))) return err;
++            err = query_named_property( driver_key, desc->name, desc->type, prop );
++            RegCloseKey( driver_key );
++            return err;
++        }
+         return query_named_property( hkey, desc->name, desc->type, prop );
+     }
+ 
+@@ -863,7 +875,7 @@ static LSTATUS enum_enumerator_devices( HKEY root, struct device *dev, const WCH
+     return err;
+ }
+ 
+-static LSTATUS enum_devices( const WCHAR *filter, const DEVPROPKEY *key, const WCHAR *value, BOOL all, enum_objects_cb callback, void *context )
++LSTATUS enum_devices( const WCHAR *filter, const DEVPROPKEY *key, const WCHAR *value, BOOL all, enum_objects_cb callback, void *context )
+ {
+     WCHAR enumerator[MAX_PATH], *device = NULL;
+     LSTATUS err = ERROR_SUCCESS;
+diff --git a/dlls/cfgmgr32/cfgmgr32_private.h b/dlls/cfgmgr32/cfgmgr32_private.h
+index 9051897d..0224b836 100644
+--- a/dlls/cfgmgr32/cfgmgr32_private.h
++++ b/dlls/cfgmgr32/cfgmgr32_private.h
+@@ -79,6 +79,10 @@ static inline const char *debugstr_device_interface( const struct device_interfa
+ }
+ 
+ typedef LSTATUS (*enum_objects_cb)( HKEY hkey, const void *object, const WCHAR *path, UINT path_len, void *context );
++struct device;
++extern LSTATUS enum_devices( const WCHAR *filter, const DEVPROPKEY *key, const WCHAR *value, BOOL all, enum_objects_cb callback, void *context );
++extern LSTATUS enum_device_property_keys( HKEY hkey, const struct device *dev, DEVPROPKEY *buffer, ULONG *size );
++extern LSTATUS query_device_property( HKEY hkey, const struct device *dev, struct property *prop );
+ extern LSTATUS enum_device_interfaces( BOOL all, enum_objects_cb callback, void *context );
+ 
+ extern LSTATUS init_device_interface( struct device_interface *iface, const WCHAR *name );
+diff --git a/dlls/cfgmgr32/devobject.c b/dlls/cfgmgr32/devobject.c
+index 14591eef..42a653b7 100644
+--- a/dlls/cfgmgr32/devobject.c
++++ b/dlls/cfgmgr32/devobject.c
+@@ -456,6 +456,96 @@ static LSTATUS enum_dev_objects_device_interface( HKEY hkey, const void *object,
+     return err;
+ }
+ 
++static LSTATUS enum_dev_objects_device( HKEY hkey, const void *object, const WCHAR *name, UINT name_len, void *context )
++{
++    struct enum_dev_object_params *params = context;
++    const DEVPROPCOMPKEY *keys = params->props;
++    ULONG keys_len = params->props_len, properties_len = 0, count = 0;
++    const struct device *dev = object;
++    DEVPROPERTY *properties = NULL;
++    DEVPROPKEY *device_keys = NULL, *tmp;
++    struct property prop;
++    LSTATUS err = ERROR_SUCCESS;
++    BOOL matches;
++
++    /* enum_devices finishes with an empty sentinel for its MULTI_SZ callers. */
++    if (!object) return ERROR_SUCCESS;
++
++    if (params->all_props || params->filters)
++    {
++        while ((err = enum_device_property_keys( hkey, dev, device_keys, &count )) == ERROR_MORE_DATA)
++        {
++            if (!(tmp = realloc( device_keys, count * sizeof(*device_keys) )))
++            {
++                free( device_keys );
++                return ERROR_OUTOFMEMORY;
++            }
++            device_keys = tmp;
++        }
++        keys = NULL;
++        if (!err) err = get_property_compare_keys( device_keys, count, &keys, &keys_len );
++        free( device_keys );
++        if (err) return err;
++    }
++
++    /* A requested property can be absent from the registry's enumerated key list
++     * while still being synthesized by query_device_property (e.g. driver data). */
++    if (params->filters && !params->all_props && params->props_len)
++    {
++        DEVPROPCOMPKEY *expanded;
++        ULONG i, j;
++
++        if (!(expanded = realloc( (void *)keys, (keys_len + params->props_len) * sizeof(*keys) )))
++        {
++            free( (void *)keys );
++            return ERROR_OUTOFMEMORY;
++        }
++        keys = expanded;
++        for (i = 0; i < params->props_len; i++)
++        {
++            for (j = 0; j < keys_len; j++)
++                if (IsEqualDevPropCompKey( keys[j], params->props[i] )) break;
++            if (j == keys_len) expanded[keys_len++] = params->props[i];
++        }
++    }
++
++    if (keys_len && !(properties = calloc( keys_len, sizeof(*properties) ))) err = ERROR_OUTOFMEMORY;
++    while (!err && properties_len < keys_len)
++    {
++        DEVPROPERTY *property = properties + properties_len;
++        property->CompKey = keys[properties_len++];
++        init_property( &prop, &property->CompKey.Key, &property->Type, NULL, &property->BufferSize, TRUE );
++        err = query_device_property( hkey, dev, &prop );
++        if (err == ERROR_MORE_DATA)
++        {
++            if (!(prop.buffer = malloc( property->BufferSize ))) err = ERROR_OUTOFMEMORY;
++            else
++            {
++                err = query_device_property( hkey, dev, &prop );
++                if (err) free( prop.buffer );
++                else property->Buffer = prop.buffer;
++            }
++        }
++        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_NOT_FOUND || err == ERROR_UNKNOWN_PROPERTY)
++        {
++            property->Type = DEVPROP_TYPE_EMPTY;
++            property->BufferSize = 0;
++            err = ERROR_SUCCESS;
++        }
++    }
++    if (!err)
++    {
++        if (params->filters) qsort( properties, properties_len, sizeof(*properties), devproperty_compare );
++        matches = devprop_filter_matches_properties( properties, properties_len, DEVPROP_OPERATOR_AND_OPEN,
++                                                     params->filters, params->filters_end );
++        if (!params->all_props) select_properties( params->props, params->props_len, &properties, &properties_len );
++        if (matches) err = params->callback( params->type, name, &properties_len, &properties, params->context );
++    }
++    DevFreeObjectProperties( properties_len, properties );
++    if (params->all_props || params->filters) free( (void *)keys );
++    return err;
++}
++
+ static LSTATUS enum_dev_objects( DEV_OBJECT_TYPE type, const DEVPROPCOMPKEY *props, ULONG props_len, BOOL all_props,
+                                  const DEVPROP_FILTER_EXPRESSION *filters, const DEVPROP_FILTER_EXPRESSION *filters_end,
+                                  enum_device_object_cb callback, void *context )
+@@ -478,8 +568,10 @@ static LSTATUS enum_dev_objects( DEV_OBJECT_TYPE type, const DEVPROPCOMPKEY *pro
+     case DevObjectTypeDeviceInterfaceDisplay:
+         return enum_device_interfaces( TRUE, enum_dev_objects_device_interface, &params );
+ 
+-    case DevObjectTypeDeviceContainer:
+     case DevObjectTypeDevice:
++        return enum_devices( NULL, NULL, NULL, TRUE, enum_dev_objects_device, &params );
++
++    case DevObjectTypeDeviceContainer:
+     case DevObjectTypeDeviceInterfaceClass:
+     case DevObjectTypeAEP:
+     case DevObjectTypeAEPContainer:

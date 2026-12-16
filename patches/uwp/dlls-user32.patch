@@ -1,0 +1,711 @@
+diff --git a/dlls/user32/input.c b/dlls/user32/input.c
+index 5f24695d..a99b5e9f 100644
+--- a/dlls/user32/input.c
++++ b/dlls/user32/input.c
+@@ -905,3 +905,18 @@ void WINAPI UndelegateInput(void *p1, void *p2)
+ {
+     FIXME( "p1 %p p2 %p stub!\n", p1, p2 );
+ }
++
++/***********************************************************************
++ *		GetKeyboardInputThreadId (USER32.2813)
++ *
++ * Undocumented; Windows forwards it to win32u!NtUserGetKeyboardInputThreadId. twinapi's input
++ * injection compares it with the thread that owns its window before asking for the
++ * inputInjection capability, so answer with the thread that owns the foreground window.
++ */
++DWORD WINAPI GetKeyboardInputThreadId(void)
++{
++    HWND hwnd = NtUserGetForegroundWindow();
++
++    TRACE( "foreground %p\n", hwnd );
++    return hwnd ? NtUserGetWindowThread( hwnd, NULL ) : 0;
++}
+diff --git a/dlls/user32/message.c b/dlls/user32/message.c
+index 42f4a807..a4b39e1b 100644
+--- a/dlls/user32/message.c
++++ b/dlls/user32/message.c
+@@ -23,6 +23,7 @@
+ #include "user_private.h"
+ #include "controls.h"
+ #include "dde.h"
++#include "appmodel.h"
+ #include "wine/debug.h"
+ #include "wine/exception.h"
+ 
+@@ -1217,3 +1218,410 @@ BOOL WINAPI ChangeWindowMessageFilterEx( HWND hwnd, UINT message, DWORD action,
+     FIXME( "%p %x %ld %p\n", hwnd, message, action, changefilter );
+     return TRUE;
+ }
++
++/***********************************************************************
++ *      GetQueueStatusForCoreMessaging (USER32.@)
++ *
++ * Private CoreMessaging entry point (ext-ms-win-rtcore-minuser-private-ext). Argument use unknown;
++ * report the queue status like GetQueueStatus does.
++ */
++DWORD WINAPI GetQueueStatusForCoreMessaging( UINT flags )
++{
++    FIXME( "%#x: semi-stub\n", flags );
++    return NtUserGetQueueStatus( QS_ALLINPUT );
++}
++
++/***********************************************************************
++ *      ScheduleCoreMessagingDispatch (USER32.@)
++ *
++ * Private CoreMessaging entry point. Asks the thread's queue to schedule a dispatch of the given
++ * kind; CoreMessaging then drains it from its event loop. Waking the queue is enough here.
++ */
++/* Debugging aid: arm a hardware write watchpoint on WINE_UWP_WATCH for this thread. The UWP view
++ * thread reaches here early, before XAML builds its frames, so a stack slot corrupted later reports
++ * the writing instruction as a single-step exception in the +seh log. */
++#ifdef __x86_64__
++static ULONG_PTR uwp_watch_addr;
++
++static LONG CALLBACK uwp_watch_handler( EXCEPTION_POINTERS *info )
++{
++    if (info->ExceptionRecord->ExceptionCode == STATUS_SINGLE_STEP)
++    {
++        CONTEXT *ctx = info->ContextRecord;
++        ERR( "hit %p rsp %p slot=%p rdi %p rax %p\n", (void *)ctx->Rip, (void *)ctx->Rsp,
++             uwp_watch_addr ? *(void **)uwp_watch_addr : NULL, (void *)ctx->Rdi, (void *)ctx->Rax );
++        ctx->Dr6 = 0;
++        ctx->EFlags |= 0x10000;   /* resume flag: do not re-trigger on this instruction */
++        return EXCEPTION_CONTINUE_EXECUTION;
++    }
++    return EXCEPTION_CONTINUE_SEARCH;
++}
++
++static void arm_uwp_watchpoint(void)
++{
++    static LONG done;
++    WCHAR value[128], *p, *next;
++    CONTEXT ctx;
++    HMODULE module;
++    unsigned int n = 0;
++
++    if (InterlockedExchange( &done, 1 )) return;
++    if (GetEnvironmentVariableW( L"WINE_UWP_WATCH", value, ARRAY_SIZE(value) ))
++    {
++        ULONG_PTR addr = wcstoull( value, NULL, 16 );
++
++        if (!addr) return;
++        uwp_watch_addr = addr;
++        AddVectoredExceptionHandler( 1, uwp_watch_handler );
++        memset( &ctx, 0, sizeof(ctx) );
++        ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
++        ctx.Dr0 = addr;
++        ctx.Dr7 = 1 | (1 << 16) | (2 << 18);   /* L0, write, 8 bytes */
++        if (!SetThreadContext( GetCurrentThread(), &ctx )) ERR( "could not arm watchpoint\n" );
++        else ERR( "watching writes to %#Ix\n", addr );
++        return;
++    }
++    if (!GetEnvironmentVariableW( L"WINE_UWP_BREAK", value, ARRAY_SIZE(value) )) return;
++    if (!(module = GetModuleHandleW( L"windows.ui.xaml.dll" ))) return;
++    AddVectoredExceptionHandler( 1, uwp_watch_handler );
++
++    memset( &ctx, 0, sizeof(ctx) );
++    ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
++    for (p = value; *p && n < 4; p = next)
++    {
++        ULONG_PTR addr = (ULONG_PTR)module + wcstoull( p, &next, 16 );
++        if (next == p) break;
++        while (*next == ',') next++;
++        switch (n)
++        {
++        case 0: ctx.Dr0 = addr; break;
++        case 1: ctx.Dr1 = addr; break;
++        case 2: ctx.Dr2 = addr; break;
++        case 3: ctx.Dr3 = addr; break;
++        }
++        ctx.Dr7 |= 1u << (2 * n);   /* local enable, execute, one byte */
++        ERR( "breakpoint %u at %#Ix\n", n, addr );
++        n++;
++    }
++    if (!n) return;
++    if (!SetThreadContext( GetCurrentThread(), &ctx )) ERR( "could not arm breakpoints\n" );
++}
++#else
++static void arm_uwp_watchpoint(void)
++{
++}
++#endif
++
++UINT WINAPI ScheduleCoreMessagingDispatch( HWND hwnd, DWORD priority, WPARAM wparam, LPARAM lparam, UINT *error )
++{
++    UINT ret;
++
++    TRACE( "%p %lu %#Ix %#Ix %p\n", hwnd, priority, wparam, lparam, error );
++    arm_uwp_watchpoint();
++    /* CoreMessaging's UserAdapter falls back to exactly these when the export is missing:
++     * 0  AsyncSendMessage, SendMessageCallbackW( hwnd, 0x60, wparam, lparam );
++     * 1  AsyncPostMessage, PostMessageW( hwnd, 0x60, wparam, lparam );
++     * 2  ScheduleInputPriorityUserDispatch, which reads the result as ScheduleDispatchNotification's:
++     *    1 makes it send itself 0x60/7 and ask again, 2 makes it arm its dispatch timer. Answering 1
++     *    (a plain TRUE) therefore spun 0x60/7 and 0x60/0 at tens of thousands a second; answer 2, and post the
++     *    dispatch (see below);
++     * 3  its backup timer, SetTimer( hwnd, wparam, lparam ).
++     * The window procedure runs UserAdapter::DoWork for each. ERROR_INVALID_WINDOW_HANDLE is the one
++     * failure the caller tolerates (the adapter is going away). */
++    switch (priority)
++    {
++    case 0: ret = SendMessageCallbackW( hwnd, 0x60, wparam, lparam, NULL, 1 ); break;
++    case 2:
++        /* the input-priority dispatch itself: 0x60 with wParam 0 runs UserAdapter::DoWork at that priority (and
++         * pushes its backup timer out). Answering only 2 left it to the timer, whose WM_TIMER runs DoWork at timer
++         * priority, below the waiting item: it stayed pending and was rescheduled every 10 ms for good. */
++        ret = PostMessageW( hwnd, 0x60, 0, 0 ) ? 2 : 0;
++        break;
++    case 3: ret = SetTimer( hwnd, wparam, lparam, NULL ) != 0; break;
++    default: ret = PostMessageW( hwnd, 0x60, wparam, lparam ); break;
++    }
++    if (error) *error = ret ? 0 : GetLastError();
++    return ret;
++}
++
++/***********************************************************************
++ *      IsOneCoreTransformMode (USER32.@)
++ *
++ * Private, reached through api-ms-win-rtcore-ntuser-private. Desktop Win32 reports FALSE.
++ * Packaged UWP apps run CoreWindow through composition islands; XamlOneCoreTransforms caches
++ * this bit and, when it is FALSE, DCompTreeHost::EnsureDCompDevice never calls
++ * CreateVisualTreeCompositionIslandAdapter and CJupiterWindow::SetCoreWindow never calls
++ * EnsureCompositionIslandCreated, so no composition target is created.
++ */
++BOOL WINAPI IsOneCoreTransformMode( void )
++{
++    static int once, cached = -1;
++    WCHAR pkg[8];
++
++    /* Off by default even for packaged apps: XAML's OneCore mode wants the CoreWindow at DXamlCore
++     * init, before the view is activated, and it also keeps XAML from subclassing the CoreWindow for
++     * WM_POINTER input (CJupiterWindow::UseCoreWindowSubclassedEvents). WINE_UWP_ONECORE=1 opts in. */
++    if (cached < 0)
++        cached = GetEnvironmentVariableW( L"WINE_UWP_PACKAGE_FULL_NAME", pkg, ARRAY_SIZE(pkg) ) > 0 &&
++                 GetEnvironmentVariableW( L"WINE_UWP_ONECORE", pkg, ARRAY_SIZE(pkg) ) > 0;
++    if (!once++) FIXME( "returning %d\n", cached );
++    return cached;
++}
++
++/***********************************************************************
++ *      GetWindowCompositionAttribute (USER32.@)
++ */
++BOOL WINAPI GetWindowCompositionAttribute( HWND hwnd, void *data )
++{
++    static int once;
++    if (!once++) FIXME( "%p %p: stub\n", hwnd, data );
++    SetLastError( ERROR_NOT_SUPPORTED );
++    return FALSE;
++}
++
++/***********************************************************************
++ *      SetClassScope (USER32.@)
++ */
++BOOL WINAPI SetClassScope( HWND hwnd, DWORD scope )
++{
++    static int once;
++    if (!once++) FIXME( "%p %#lx: stub\n", hwnd, scope );
++    return TRUE;
++}
++
++/***********************************************************************
++ *      EvaluateProximityToPolygon (USER32.@)
++ */
++BOOL WINAPI EvaluateProximityToPolygon( UINT32 count, const POINT *points, const TOUCH_HIT_TESTING_INPUT *hit_test, TOUCH_HIT_TESTING_PROXIMITY_EVALUATION *eval )
++{
++    static int once;
++    if (!once++) FIXME( "%u %p %p %p: stub\n", count, points, hit_test, eval );
++    return FALSE;
++}
++
++/***********************************************************************
++ *      AddVisualIdentifier (USER32.@)
++ *
++ * Associates a composition island's visual identifier with a window.  Wine has no
++ * cross-process visual tree, so the association is a no-op that must still succeed.
++ */
++BOOL WINAPI AddVisualIdentifier( HWND hwnd, const void *id )
++{
++    static int once;
++    if (!once++) FIXME( "%p %p: stub\n", hwnd, id );
++    return TRUE;
++}
++
++/***********************************************************************
++ *      MapPointsByVisualIdentifier (USER32.@)
++ */
++BOOL WINAPI MapPointsByVisualIdentifier( const void *from, const void *to, POINT *points, UINT count )
++{
++    static int once;
++    if (!once++) FIXME( "%p %p %p %u: stub\n", from, to, points, count );
++    return FALSE;
++}
++
++BOOL WINAPI CallModalExperience( DWORD kind, void *data )
++{
++    FIXME( "%#lx %p: stub\n", kind, data );
++    return FALSE;
++}
++
++BOOL WINAPI EnableOneCoreTransformMode( BOOL enable )
++{
++    FIXME( "%u: stub\n", enable );
++    return FALSE;
++}
++
++BOOL WINAPI GetWindowBand( HWND hwnd, DWORD *band )
++{
++    TRACE( "%p %p\n", hwnd, band );
++    if (band) *band = 1;   /* ZBID_DESKTOP */
++    return TRUE;
++}
++
++/***********************************************************************
++ *      CreateWindowInBand (USER32.@)
++ *
++ * Private UWP window creation. dwBand is a ZBID_* z-order band; ignored here
++ * (the window is a normal top-level HWND). Used by Windows.UI!PrivateCreateCoreWindow.
++ */
++HWND WINAPI CreateWindowInBand( DWORD ex_style, const WCHAR *class, const WCHAR *name,
++                                DWORD style, INT x, INT y, INT cx, INT cy,
++                                HWND parent, HMENU menu, HINSTANCE instance, void *param, DWORD band )
++{
++    FIXME( "ex %#lx class %s name %s style %#lx %d,%d %dx%d parent %p band %lu\n",
++           ex_style, debugstr_w(class), debugstr_w(name), style, x, y, cx, cy, parent, band );
++    if (!style) style = WS_OVERLAPPEDWINDOW | WS_VISIBLE;
++    /* Band windows are top-level and shown by the shell on activation. There is no
++     * shell here; wineuwp is the activation host, so the window is born visible.
++     * PrivateCreateCoreWindow passes WS_POPUP without WS_VISIBLE and nothing else
++     * would ever map it. */
++    style |= WS_VISIBLE;
++    if (!cx) cx = CW_USEDEFAULT;
++    if (!cy) cy = CW_USEDEFAULT;
++    return CreateWindowExW( ex_style, class, name, style, x, y, cx, cy, parent, menu, instance, param );
++}
++
++HWND WINAPI CreateWindowInBandEx( DWORD ex_style, const WCHAR *class, const WCHAR *name,
++                                  DWORD style, INT x, INT y, INT cx, INT cy,
++                                  HWND parent, HMENU menu, HINSTANCE instance, void *param,
++                                  DWORD band, DWORD flags )
++{
++    FIXME( "flags %#lx\n", flags );
++    return CreateWindowInBand( ex_style, class, name, style, x, y, cx, cy, parent, menu, instance, param, band );
++}
++
++BOOL WINAPI EnableMouseInPointerForWindow( HWND hwnd, BOOL enable )
++{
++    FIXME( "%p %d: stub\n", hwnd, enable );
++    return TRUE;
++}
++
++BOOL WINAPI SetCoreWindow( HWND hwnd, void *core_window )
++{
++    FIXME( "%p %p: stub\n", hwnd, core_window );
++    return TRUE;
++}
++
++BOOL WINAPI SetCoreWindowPartner( HWND hwnd, void *partner )
++{
++    FIXME( "%p %p: stub\n", hwnd, partner );
++    return TRUE;
++}
++
++/* NtUserCreateActivationObject: the caller passes the window and the input-site item id and
++ * expects back the LUID that identifies the activation object.  There is no kernel object
++ * behind this here, so hand out a process-unique LUID; callers only use it for identity. */
++BOOL WINAPI CreateActivationObject( HWND hwnd, const UINT64 *item_id, LUID *luid )
++{
++    static LONG counter;
++
++    FIXME( "%p %p %p: semi-stub\n", hwnd, item_id, luid );
++
++    if (!luid)
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    luid->LowPart = InterlockedIncrement( &counter );
++    luid->HighPart = 0;
++    return TRUE;
++}
++
++/* NtUserInternalClipCursor: clip the cursor to a window owned by this process.  With
++ * use_window_rect set and no explicit rect the window's own rectangle is used. */
++void WINAPI InternalClipCursor( HWND hwnd, BOOL use_window_rect, const RECT *rect )
++{
++    RECT window_rect;
++    DWORD pid = 0;
++
++    GetWindowThreadProcessId( hwnd, &pid );
++    if (pid != GetCurrentProcessId())
++    {
++        SetLastError( ERROR_ACCESS_DENIED );
++        return;
++    }
++    if (!use_window_rect)
++    {
++        if (rect) SetLastError( ERROR_INVALID_PARAMETER );
++    }
++    else if (!rect) rect = GetWindowRect( hwnd, &window_rect ) ? &window_rect : NULL;
++
++    NtUserClipCursor( rect );
++}
++
++/* NtUserDestroyActivationObject / NtUserConfigureActivationObject: the LUID handed out by
++ * CreateActivationObject names no kernel object here, so there is nothing to tear down or tune. */
++BOOL WINAPI DestroyActivationObject( const LUID *luid )
++{
++    static int once;
++    if (!once++) FIXME( "%p: stub\n", luid );
++    return TRUE;
++}
++
++BOOL WINAPI ConfigureActivationObject( const LUID *luid, DWORD unk1, DWORD unk2, DWORD unk3, DWORD unk4 )
++{
++    static int once;
++    if (!once++) FIXME( "%p %#lx %#lx %#lx %#lx: stub\n", luid, unk1, unk2, unk3, unk4 );
++    return TRUE;
++}
++
++BOOL WINAPI SetForegroundRedirectionForActivationObject( const LUID *from, const LUID *to )
++{
++    static int once;
++    if (!once++) FIXME( "%p %p: stub\n", from, to );
++    return TRUE;
++}
++
++/* NtUserGetProcessUIContextInformation: which UI context a process runs in. A packaged app runs
++ * in the immersive one; windows.storage uses this to decide how to resolve its app data. */
++BOOL WINAPI GetProcessUIContextInformation( HANDLE process, DWORD *context )
++{
++    LONG WINAPI GetCurrentPackageId( UINT32 *length, BYTE *buffer );   /* kernelbase, no header */
++    UINT32 size = 0;
++
++    if (!context)
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    if (process != GetCurrentProcess())
++        FIXME( "%p: only the current process is reported\n", process );
++
++    *context = GetCurrentPackageId( &size, NULL ) == ERROR_INSUFFICIENT_BUFFER ? 2 : 1;
++    TRACE( "%p -> %lu\n", process, *context );
++    return TRUE;
++}
++
++/* NtUserGetResizeDCompositionSynchronizationObject: the handle the compositor uses to keep a resize
++ * and its first frame together. Wine has no compositor here, so there is no object to hand out. */
++BOOL WINAPI GetResizeDCompositionSynchronizationObject( HWND hwnd, HANDLE *handle )
++{
++    static int once;
++    if (!once++) FIXME( "%p %p: stub\n", hwnd, handle );
++    if (handle) *handle = NULL;
++    return TRUE;
++}
++
++/* NtUserEnableResizeLayoutSynchronization: asks the compositor to keep window resize and layout in
++ * lockstep. Wine draws the window itself, so there is nothing to synchronise. */
++BOOL WINAPI EnableResizeLayoutSynchronization( HWND hwnd, BOOL enable )
++{
++    static int once;
++    if (!once++) FIXME( "%p %d: stub\n", hwnd, enable );
++    return TRUE;
++}
++
++/* NtUserLayoutCompleted: the other half of EnableResizeLayoutSynchronization - the window tells
++ * the compositor that the layout for the current size is done, so the new frame may be shown.
++ * Nothing here holds a frame back, but failing the call aborts a packaged app's first layout
++ * pass, so report success. */
++BOOL WINAPI LayoutCompleted( HWND hwnd, DWORD unknown )
++{
++    static int once;
++    if (!once++) FIXME( "%p %#lx: stub\n", hwnd, unknown );
++    return TRUE;
++}
++
++/* NtUserSetWindowServicesDestroyCallback: registers (or with a NULL callback clears) a notification
++ * for when the window's view services go away. Wine has no view services to tear down. */
++BOOL WINAPI SetWindowServicesDestroyCallback( HWND hwnd, void *callback )
++{
++    static int once;
++    if (!once++) FIXME( "%p %p: stub\n", hwnd, callback );
++    return TRUE;
++}
++
++BOOL WINAPI SetWindowFeedbackSetting( HWND hwnd, FEEDBACK_TYPE feedback, DWORD flags,
++                                      UINT32 size, const void *config )
++{
++    FIXME( "%p %u %#lx %u %p: stub\n", hwnd, feedback, flags, size, config );
++    return TRUE;
++}
++
++BOOL WINAPI IsEnhancedWindowingEnabled( void )
++{
++    return FALSE;
++}
+diff --git a/dlls/user32/misc.c b/dlls/user32/misc.c
+index 0fa04b85..7fc6d885 100644
+--- a/dlls/user32/misc.c
++++ b/dlls/user32/misc.c
+@@ -467,6 +467,42 @@ BOOL WINAPI RegisterPointerDeviceNotifications(HWND hwnd, BOOL notifyrange)
+     return TRUE;
+ }
+ 
++/**********************************************************************
++ * GetPointerDevice [USER32.@]
++ */
++BOOL WINAPI GetPointerDevice(HANDLE device, POINTER_DEVICE_INFO *info)
++{
++    FIXME("(%p %p): stub\n", device, info);
++
++    /* The mouse is not a pointer device, and no pen or touch devices are exposed. */
++    SetLastError(ERROR_INVALID_PARAMETER);
++    return FALSE;
++}
++
++/**********************************************************************
++ * GetPointerInputTransform [USER32.@]
++ */
++BOOL WINAPI GetPointerInputTransform(UINT32 id, UINT32 count, INPUT_TRANSFORM *transform)
++{
++    UINT32 i;
++
++    TRACE("(%u %u %p)\n", id, count, transform);
++
++    if (!count || !transform)
++    {
++        SetLastError(ERROR_INVALID_PARAMETER);
++        return FALSE;
++    }
++
++    /* No pointer device maps its input space differently from the screen. */
++    for (i = 0; i < count; i++)
++    {
++        memset(&transform[i], 0, sizeof(transform[i]));
++        transform[i]._11 = transform[i]._22 = transform[i]._33 = transform[i]._44 = 1.0f;
++    }
++    return TRUE;
++}
++
+ /**********************************************************************
+  * GetPointerDevices [USER32.@]
+  */
+diff --git a/dlls/user32/user32.spec b/dlls/user32/user32.spec
+index 241b4005..63b8287f 100644
+--- a/dlls/user32/user32.spec
++++ b/dlls/user32/user32.spec
+@@ -32,7 +32,7 @@
+ 2518 stub @
+ 2519 stub -noname EnableMouseInputForCursorSuppression  # NtUserEnableMouseInputForCursorSuppression
+ 2520 stub -noname IsMouseInputEnabled  # NtUserIsMouseInputEnabled
+-2521 stub GetProcessUIContextInformation  # NtUserGetProcessUIContextInformation
++2521 stdcall GetProcessUIContextInformation(long ptr)
+ 2522 stub -noname SetBrokeredForeground  # NtUserSetBrokeredForeground
+ 2523 stub @
+ 2524 stub @
+@@ -45,14 +45,14 @@
+ 2531 stub -noname SetCalibrationData  # NtUserSetCalibrationData
+ 2532 stub -noname SetDisplayMapping  # NtUserSetDisplayMapping
+ 2533 stub -noname CanBrokerForceForeground  # NtUserCanBrokerForceForeground
+-2534 stub @
++2534 stdcall -noname InternalClipCursor(long long ptr)
+ 2535 stub @
+-2536 stub @
++2536 stdcall -noname SetWindowServicesDestroyCallback(long ptr)
+ 2537 stub -noname SendEventMessage  # NtUserSendEventMessage
+-2538 stub -noname LayoutCompleted  # NtUserLayoutCompleted
++2538 stdcall -noname LayoutCompleted(long long)
+ 2539 stub -noname HidePointerContactVisualization  # NtUserHidePointerContactVisualization
+ 2540 stub -noname SetCancelRotationDelayHintWindow  # NtUserSetCancelRotationDelayHintWindow
+-2541 stub -noname GetQueueStatusReadonly  # NtUserGetQueueStatusReadonly
++2541 stdcall -noname GetQueueStatusReadonly(long) NtUserGetQueueStatusReadonly
+ 2542 stub SetCoveredWindowStates  # NtUserSetCoveredWindowStates
+ 
+ 2544 stub -noname EnableTouchPad  # NtUserEnableTouchPad
+@@ -82,12 +82,12 @@
+ 2568 stub -noname SetModernAppWindow  # NtUserSetModernAppWindow
+ 2569 stub -noname GetModernAppWindow  # NtUserGetModernAppWindow
+ 2570 stub @
+-2571 stub SetCoreWindow  # NtUserSetCoreWindow
++2571 stdcall SetCoreWindow(long ptr)
+ 2572 stub @
+ 2573 stub @
+ 2574 stub @
+ 2575 stub @
+-2576 stub -noname SetCoreWindowPartner  # NtUserSetCoreWindowPartner
++2576 stdcall SetCoreWindowPartner(long ptr)
+ 
+ 2578 stub -noname NavigateFocus  # NtUserNavigateFocus
+ 2579 stub -noname SetWindowShowState  # NtUserSetWindowShowState
+@@ -119,10 +119,10 @@
+ 2609 stub -noname GetInteractiveCtrlSupportedWaveforms  # NtUserGetInteractiveCtrlSupportedWaveforms
+ 2610 stub -noname CompositionInputSinkViewInstanceIdFromPoint  # NtUserCompositionInputSinkViewInstanceIdFromPoint
+ 2611 stub -noname EnableWindowResizeOptimization  # NtUserEnableWindowResizeOptimization
+-2612 stub -noname InitThreadCoreMessagingIocp  # NtUserInitThreadCoreMessagingIocp
+-2613 stub -noname DrainThreadCoreMessagingCompletions  # NtUserDrainThreadCoreMessagingCompletions
+-2614 stub -noname GetResizeDCompositionSynchronizationObject  # NtUserGetResizeDCompositionSynchronizationObject
+-2615 stub -noname EnableResizeLayoutSynchronization  # NtUserEnableResizeLayoutSynchronization
++2612 stdcall -noname InitThreadCoreMessagingIocp(ptr ptr) NtUserInitThreadCoreMessagingIocp
++2613 stdcall -noname DrainThreadCoreMessagingCompletions(ptr) NtUserDrainThreadCoreMessagingCompletions
++2614 stdcall -noname GetResizeDCompositionSynchronizationObject(long ptr)
++2615 stdcall -noname EnableResizeLayoutSynchronization(long long)
+ 2616 stub -noname BeginLayoutUpdate  # NtUserBeginLayoutUpdate
+ 2617 stub -noname IsResizeLayoutSynchronizationEnabled  # NtUserIsResizeLayoutSynchronizationEnabled
+ 2618 stub @
+@@ -133,7 +133,7 @@
+ 
+ 2627 stub -noname SetBridgeWindowChild  # NtUserSetBridgeWindowChild
+ 
+-2633 stub -noname CreateActivationObject  # NtUserCreateActivationObject
++2633 stdcall CreateActivationObject(long ptr ptr)
+ 2634 stub -noname SetTSFEventState  # NtUserSetTSFEventState
+ 2635 stub @
+ 2636 stub @
+@@ -147,15 +147,15 @@
+ 2644 stub -noname DeferWindowDpiChanges  # NtUserDeferWindowDpiChanges
+ 2645 stub @
+ 
+-2647 stub -noname ConfigureActivationObject  # NtUserConfigureActivationObject
+-2648 stub -noname DestroyActivationObject  # NtUserDestroyActivationObject
++2647 stdcall -noname ConfigureActivationObject(ptr long long long long)
++2648 stdcall -noname DestroyActivationObject(ptr)
+ 2649 stub -noname SetForegroundWindowForApplication  # NtUserSetForegroundWindowForApplication
+ 2650 stub -noname GetInputContainerId  # NtUserGetInputContainerId
+ 2651 stub -noname DownlevelTouchpad  # NtUserDownlevelTouchpad
+ 2652 stub -noname GetUniformSpaceMapping  # NtUserGetUniformSpaceMapping
+ 2653 stub -noname GetPointerProprietaryId  # NtUserGetPointerProprietaryId
+ 
+-2656 stub -noname EnableMouseInPointerForWindow  # NtUserEnableMouseInPointerForWindow
++2656 stdcall EnableMouseInPointerForWindow(long long)
+ 2657 stub -noname SetProcessMousewheelRoutingMode  # NtUserSetProcessMousewheelRoutingMode
+ 2658 stub -noname SetDesktopVisualInputSink  # NtUserSetDesktopVisualInputSink
+ 2659 stub @
+@@ -168,8 +168,8 @@
+ 2666 stub RegisterForTooltipDismissNotification  # NtUserRegisterForTooltipDismissNotification
+ 2667 stub RegisterForCustomDockTargets  # NtUserRegisterForCustomDockTargets
+ 2668 stub GetClipboardMetadata  # NtUserGetClipboardMetadata
+-2669 stub -noname InitThreadCoreMessagingIocp2  # NtUserInitThreadCoreMessagingIocp2
+-2670 stub -noname DrainThreadCoreMessagingCompletions2  # NtUserDrainThreadCoreMessagingCompletions2
++2669 stdcall -noname InitThreadCoreMessagingIocp2(ptr ptr) NtUserInitThreadCoreMessagingIocp2
++2670 stdcall -noname DrainThreadCoreMessagingCompletions2(ptr) NtUserDrainThreadCoreMessagingCompletions2
+ 2671 stub ShellRegisterHotKey  # NtUserShellRegisterHotKey
+ 2672 stub SetUserObjectCapability  # NtUserSetUserObjectCapability
+ 2673 stub SetWindowMessageCapability  # NtUserSetWindowMessageCapability
+@@ -215,10 +215,11 @@
+ 2801 stub ShellHandwritingUndelegateInput  # NtUserShellHandwritingUndelegateInput
+ 2802 stub ShellHandwritingHandleDelegatedInput  # NtUserShellHandwritingHandleDelegatedInput
+ 2804 stub EnableWindowShellWindowManagementBehavior  # NtUserEnableWindowShellWindowManagementBehavior
++2813 stdcall -noname GetKeyboardInputThreadId()
+ 
+ @ stdcall ActivateKeyboardLayout(long long) NtUserActivateKeyboardLayout
+ @ stdcall AddClipboardFormatListener(long) NtUserAddClipboardFormatListener
+-# @ stub AddVisualIdentifier
++@ stdcall AddVisualIdentifier(long ptr)
+ @ stdcall AdjustWindowRect(ptr long long)
+ @ stdcall AdjustWindowRectEx(ptr long long long)
+ @ stdcall AdjustWindowRectExForDpi(ptr long long long long)
+@@ -339,8 +340,8 @@
+ # @ stub CreateSystemThreads
+ @ stdcall CreateWindowExA(long str str long long long long long long long long ptr)
+ @ stdcall CreateWindowExW(long wstr wstr long long long long long long long long ptr)
+-# @ stub CreateWindowInBand
+-# @ stub CreateWindowInBandEx
++@ stdcall CreateWindowInBand(long ptr ptr long long long long long long long long ptr long)
++@ stdcall CreateWindowInBandEx(long ptr ptr long long long long long long long long ptr long long)
+ # @ stub CreateWindowIndirect
+ @ stdcall CreateWindowStationA(str long long ptr)
+ @ stdcall CreateWindowStationW(wstr long long ptr)
+@@ -454,7 +455,7 @@
+ @ stdcall EnableMenuItem(long long long) NtUserEnableMenuItem
+ @ stdcall EnableMouseInPointer(long) NtUserEnableMouseInPointer
+ @ stdcall EnableNonClientDpiScaling(long)
+-# @ stub EnableOneCoreTransformMode
++@ stdcall EnableOneCoreTransformMode(long)
+ @ stdcall -import EnableScrollBar(long long long) NtUserEnableScrollBar
+ # @ stub EnableSessionForMMCSS
+ @ stdcall EnableWindow(long long) NtUserEnableWindow
+@@ -488,7 +489,7 @@
+ @ stdcall EnumWindowStationsW(ptr long)
+ @ stdcall EnumWindows(ptr long)
+ @ stdcall EqualRect(ptr ptr)
+-# @ stub EvaluateProximityToPolygon
++@ stdcall EvaluateProximityToPolygon(long ptr ptr ptr)
+ @ stdcall EvaluateProximityToRect(ptr ptr ptr)
+ @ stdcall ExcludeUpdateRgn(long long) NtUserExcludeUpdateRgn
+ @ stdcall ExitWindowsEx(long long)
+@@ -625,7 +626,7 @@
+ @ stdcall GetParent(long)
+ @ stdcall GetPhysicalCursorPos(ptr)
+ # @ stub GetPointerCursorId
+-# @ stub GetPointerDevice
++@ stdcall GetPointerDevice(ptr ptr)
+ # @ stub GetPointerDeviceCursors
+ # @ stub GetPointerDeviceInputSpace
+ # @ stub GetPointerDeviceOrientation
+@@ -641,7 +642,7 @@
+ @ stdcall GetPointerFrameTouchInfoHistory(long ptr ptr ptr)
+ @ stdcall GetPointerInfo(long ptr)
+ @ stdcall GetPointerInfoHistory(long ptr ptr)
+-# @ stub GetPointerInputTransform
++@ stdcall GetPointerInputTransform(long long ptr)
+ @ stdcall GetPointerPenInfo(long ptr)
+ @ stdcall GetPointerPenInfoHistory(long ptr ptr)
+ @ stdcall GetPointerTouchInfo(long ptr)
+@@ -696,8 +697,8 @@
+ @ stdcall GetUserObjectSecurity(long ptr ptr long ptr)
+ # @ stub GetWinStationInfo
+ @ stdcall GetWindow(long long)
+-# @ stub GetWindowBand
+-# @ stub GetWindowCompositionAttribute
++@ stdcall GetWindowBand(long ptr)
++@ stdcall GetWindowCompositionAttribute(long ptr)
+ # @ stub GetWindowCompositionInfo
+ @ stdcall GetWindowContextHelpId(long) NtUserGetWindowContextHelpId
+ @ stdcall GetWindowDC(long) NtUserGetWindowDC
+@@ -790,7 +791,7 @@
+ @ stdcall IsMenu(long)
+ @ stdcall IsMouseInPointerEnabled() NtUserIsMouseInPointerEnabled
+ # @ stub SetThreadCursorCreationScaling
+-# @ stub IsOneCoreTransformMode
++@ stdcall IsOneCoreTransformMode()
+ @ stdcall IsProcessDPIAware()
+ @ stdcall IsRectEmpty(ptr)
+ # @ stub IsSETEnabled
+@@ -851,7 +852,7 @@
+ # @ stub MITSynthesizeTouchInput
+ # @ stub MakeThreadTSFEventAware
+ @ stdcall MapDialogRect(long ptr)
+-# @ stub MapPointsByVisualIdentifier
++@ stdcall MapPointsByVisualIdentifier(ptr ptr ptr long)
+ @ stdcall MapVirtualKeyA(long long)
+ @ stdcall MapVirtualKeyExA(long long long)
+ @ stdcall MapVirtualKeyExW(long long long) NtUserMapVirtualKeyEx
+@@ -1043,7 +1044,7 @@
+ @ stdcall SetDoubleClickTime(long)
+ # @ stub SetFeatureReportResponse
+ @ stdcall SetFocus(long) NtUserSetFocus
+-# @ stub SetForegroundRedirectionForActivationObject
++@ stdcall SetForegroundRedirectionForActivationObject(ptr ptr)
+ @ stdcall SetForegroundWindow(long) NtUserSetForegroundWindow
+ # @ stub SetFullscreenMagnifierOffsetsDWMUpdated
+ @ stdcall SetGestureConfig(ptr long long ptr long)
+@@ -1108,7 +1109,7 @@
+ # @ stub SetWindowCompositionTransition
+ @ stdcall SetWindowContextHelpId(long long) NtUserSetWindowContextHelpId
+ @ stdcall SetWindowDisplayAffinity(long long)
+-# @ stub SetWindowFeedbackSetting
++@ stdcall SetWindowFeedbackSetting(long long long long ptr)
+ @ stdcall SetWindowLongA(long long long)
+ @ stdcall -arch=win64 SetWindowLongPtrA(long long long)
+ @ stdcall -arch=win64 SetWindowLongPtrW(long long long)
+@@ -1230,3 +1231,9 @@
+ @ varargs wsprintfW(wstr wstr)
+ @ stdcall wvsprintfA(ptr str ptr)
+ @ stdcall wvsprintfW(ptr wstr ptr)
++# Private, reached through ext-ms-win-rtcore-minuser-private-ext (CoreMessaging)
++@ stdcall GetQueueStatusForCoreMessaging(long)
++@ stdcall ScheduleCoreMessagingDispatch(ptr long long long ptr)
++@ stdcall SetClassScope(long long)
++@ stdcall CallModalExperience(long ptr)
++@ stdcall IsEnhancedWindowingEnabled()

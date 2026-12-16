@@ -10,6 +10,9 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    # 웹뷰(WPE WebKit, 웹뷰 런타임·개발 셸)만 쓰는 nixpkgs. 위 nixpkgs 를 올려도 WebKit(몇 시간 빌드)을
+    # 다시 빌드하지 않게 고정해 둔다. WebKit 을 올릴 때만 이 rev 를 바꾼다 (CI 가 한 번 빌드해 cachix 에 올림)
+    nixpkgs-webview.url = "github:NixOS/nixpkgs/f4a03c008967841f2a0b3cb7c436fc6fc31671f6";
     # Wine 변형·prefix 관리 틀 (모듈만 빌드, runtime, DXVK, prefix, wiku 명령).
     wiku = {
       url = "github:uskdk1/wiku";
@@ -17,10 +20,12 @@
     };
   };
 
-  outputs = { self, nixpkgs, wiku }:
+  outputs = { self, nixpkgs, nixpkgs-webview, wiku }:
     let
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
+      # 웹뷰 쪽 (nixpkgs-webview 설명 참고)
+      pkgsWebview = nixpkgs-webview.legacyPackages.${system};
       lib = nixpkgs.lib;
 
       # 바탕 wine: nixpkgs 캐시에 있는 빌드된 wine-staging (컴파일 없음)
@@ -137,14 +142,21 @@
 
       # 캐시의 vanilla wine + 패치된 모듈만 (Wine 전체를 다시 빌드하지 않는다)
       # + patches/dxvk/*.patch 를 얹은 DXVK
+      # 패치 순서: patches/uwp (wine-uwp, 스토어 앱) → patches/00NN (winemiku). 둘 다 nixpkgs 의 staging 위에 얹는다.
+      # 패치에는 생성 파일(configure, server_protocol.h, request_*.h)이 없어서 패치 뒤에 다시 만든다
+      # (wine-uwp 가 모듈을 새로 더하고 서버 요청을 늘린다). 만드는 법은 scripts/wm-uwp-patches.sh
       winemiku = wiku.lib.mkWine (common // {
         name = "miku";
-        patches = wiku.lib.patchesIn ./patches;
+        patches = wiku.lib.patchesIn ./patches/uwp ++ wiku.lib.patchesIn ./patches;
         dxvkPatches = wiku.lib.patchesIn ./patches/dxvk;
       } // lib.optionalAttrs (lib.functionArgs wiku.lib.mkWine ? moduleAttrs) {
         moduleAttrs = o: {
           buildInputs = (o.buildInputs or [ ]) ++ [ winemiku-rust-libs ];
           WINEMIKU_RUST_LIBDIR = "${winemiku-rust-libs}/lib";
+          postPatch = (o.postPatch or "") + ''
+            autoreconf -f
+            perl tools/make_requests
+          '';
         };
       });
       # 패치 없이 캐시의 wine 으로 (빌드 없이 바로 받음. UAC/바로가기 등 Wine 패치 빠짐, DXVK 는 같은 것)
@@ -153,25 +165,25 @@
         inherit (winemiku) dxvk;
       });
 
-      wpewebkit = pkgs.callPackage ./webview/nix/wpewebkit.nix { };
+      wpewebkit = pkgsWebview.callPackage ./webview/nix/wpewebkit.nix { };
       # 가짜 WebView2 런타임 (WebView2 API → WPE WebKit). wiku 기능 webview 가 진짜 Edge WebView2 런타임 자리에 등록한다
-      wm-webview-runtime = pkgs.callPackage ./webview/nix/runtime.nix { inherit wpewebkit; };
+      wm-webview-runtime = pkgsWebview.callPackage ./webview/nix/runtime.nix { inherit wpewebkit; };
 
       webviewShell =
         cross: arch: extra: extraRustflags:
         let
           T = lib.toUpper arch;
         in
-        pkgs.mkShell {
+        pkgsWebview.mkShell {
           nativeBuildInputs = [
-            pkgs.git
+            pkgsWebview.git
             cross.buildPackages.rustc
             cross.buildPackages.gcc
-            pkgs.cargo
-            pkgs.clippy
-            pkgs.rustfmt
-            pkgs.rust-analyzer
-            pkgs.pkg-config
+            pkgsWebview.cargo
+            pkgsWebview.clippy
+            pkgsWebview.rustfmt
+            pkgsWebview.rust-analyzer
+            pkgsWebview.pkg-config
           ]
           ++ extra;
           # mingw pthread 는 Windows 대상 링크에만 (buildInputs 에 두면 리눅스 링크에 섞인다)
@@ -179,7 +191,7 @@
           "CARGO_TARGET_${T}_PC_WINDOWS_GNU_RUSTFLAGS" = "-L native=${cross.windows.pthreads}/lib ${extraRustflags}";
           WV_TARGET = "${arch}-pc-windows-gnu";
           # wv-host 가 https 용 TLS 모듈 경로를 실행 파일에 넣는다
-          WM_GIO_MODULES = "${pkgs.glib-networking}/lib/gio/modules";
+          WM_GIO_MODULES = "${pkgsWebview.glib-networking}/lib/gio/modules";
           shellHook = ''
             source ${./scripts/dev.sh}
           '';
@@ -226,9 +238,9 @@
         # WebView2 → WebKit 번역 계층 개발 셸 (webview/):
         # Windows PE DLL 과 리눅스 쪽을 같은 cargo 로 빌드한다. 32비트 앱(교보 등)용 DLL 은 webview32 에서
         # (mingw rustc 는 대상 하나의 std 만 가지므로 셸을 나눈다)
-        webview = webviewShell pkgs.pkgsCross.mingwW64 "x86_64" [ wpewebkit pkgs.libxkbcommon ] ""; # wv-host 가 WPE 에 링크 (WPE 헤더가 xkbcommon 을 포함)
+        webview = webviewShell pkgsWebview.pkgsCross.mingwW64 "x86_64" [ wpewebkit pkgsWebview.libxkbcommon ] ""; # wv-host 가 WPE 에 링크 (WPE 헤더가 xkbcommon 을 포함)
         # i686 는 DWARF 예외 처리라 libgcc_eh 가 mcfgthread 를 부른다 → 정적 링크 (DLL 을 따로 배포하지 않게)
-        webview32 = webviewShell pkgs.pkgsCross.mingw32 "i686" [ ] "-C link-arg=-L${pkgs.pkgsCross.mingw32.windows.mcfgthreads}/lib -C link-arg=-l:libmcfgthread.a -C link-arg=-lkernel32 -C link-arg=-lntdll";
+        webview32 = webviewShell pkgsWebview.pkgsCross.mingw32 "i686" [ ] "-C link-arg=-L${pkgsWebview.pkgsCross.mingw32.windows.mcfgthreads}/lib -C link-arg=-l:libmcfgthread.a -C link-arg=-lkernel32 -C link-arg=-lntdll";
 
         # 경량 개발 셸: patches/ 변경 시 wine-miku-modules 재빌드 없이 Rust 테스트·wm-build 즉시 실행
         rust = wine-vanilla.overrideAttrs (o: {

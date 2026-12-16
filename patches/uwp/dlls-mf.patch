@@ -1,0 +1,112 @@
+diff --git a/dlls/mf/session.c b/dlls/mf/session.c
+index 9d86db73..8ee705c9 100644
+--- a/dlls/mf/session.c
++++ b/dlls/mf/session.c
+@@ -828,7 +828,55 @@ static void release_topo_node(struct topo_node *node)
+     free(node);
+ }
+ 
+-static void topology_shutdown(IMFTopology *topology)
++/* The sink objects of an output node: its activation object and its media sink, either may be NULL. */
++static void topology_node_get_sink_objects(IMFTopologyNode *node, IMFActivate **activate, IMFMediaSink **sink)
++{
++    IMFStreamSink *stream_sink;
++
++    *activate = NULL;
++    *sink = NULL;
++    IMFTopologyNode_GetUnknown(node, &_MF_TOPONODE_IMFActivate, &IID_IMFActivate, (void **)activate);
++    if (SUCCEEDED(topology_node_get_object(node, &IID_IMFStreamSink, (void **)&stream_sink)))
++    {
++        IMFStreamSink_GetMediaSink(stream_sink, sink);
++        IMFStreamSink_Release(stream_sink);
++    }
++}
++
++/* Does TOPOLOGY output to the same sink (or through the same activation object) as NODE does? */
++static BOOL topology_has_sink_of(IMFTopology *topology, IMFTopologyNode *node)
++{
++    IMFActivate *activate, *other_activate;
++    IMFMediaSink *sink, *other_sink;
++    IMFTopologyNode *other;
++    BOOL found = FALSE;
++    WORD idx = 0;
++
++    if (!topology)
++        return FALSE;
++    topology_node_get_sink_objects(node, &activate, &sink);
++    while (!found && SUCCEEDED(IMFTopology_GetNode(topology, idx++, &other)))
++    {
++        if (topology_node_get_type(other) == MF_TOPOLOGY_OUTPUT_NODE)
++        {
++            topology_node_get_sink_objects(other, &other_activate, &other_sink);
++            found = (activate && activate == other_activate) || (sink && sink == other_sink);
++            if (other_activate)
++                IMFActivate_Release(other_activate);
++            if (other_sink)
++                IMFMediaSink_Release(other_sink);
++        }
++        IMFTopologyNode_Release(other);
++    }
++    if (activate)
++        IMFActivate_Release(activate);
++    if (sink)
++        IMFMediaSink_Release(sink);
++    return found;
++}
++
++/* Shuts down the sinks (and asynchronous transforms) of TOPOLOGY, except the sinks KEEP also outputs to. */
++static void topology_shutdown(IMFTopology *topology, IMFTopology *keep)
+ {
+     IMFStreamSink *stream_sink;
+     IMFAttributes *attributes;
+@@ -842,7 +890,11 @@ static void topology_shutdown(IMFTopology *topology)
+     {
+         MF_TOPOLOGY_TYPE node_type = topology_node_get_type(node);
+ 
+-        if (node_type == MF_TOPOLOGY_OUTPUT_NODE)
++        if (node_type == MF_TOPOLOGY_OUTPUT_NODE && topology_has_sink_of(keep, node))
++        {
++            TRACE("Sink of node %p is used by the new topology, not shutting it down.\n", node);
++        }
++        else if (node_type == MF_TOPOLOGY_OUTPUT_NODE)
+         {
+             /* MF_TOPONODE_NOSHUTDOWN_ON_REMOVE is ignored, at least for sinks. */
+ 
+@@ -884,14 +936,15 @@ static void topology_shutdown(IMFTopology *topology)
+     }
+ }
+ 
+-static void session_clear_removed_topologies(struct media_session *session)
++/* Shuts down the removed topologies, except for sinks KEEP (the topology replacing them, or NULL) also uses. */
++static void session_clear_removed_topologies(struct media_session *session, IMFTopology *keep)
+ {
+     struct queued_topology *ptr, *next;
+ 
+     LIST_FOR_EACH_ENTRY_SAFE(ptr, next, &session->removed_topologies, struct queued_topology, entry)
+     {
+         list_remove(&ptr->entry);
+-        topology_shutdown(ptr->topology);
++        topology_shutdown(ptr->topology, keep);
+         IMFTopology_Release(ptr->topology);
+         free(ptr);
+     }
+@@ -2240,6 +2293,10 @@ static void session_set_topology(struct media_session *session, DWORD flags, IMF
+     {
+         session_clear_queued_topologies(session);
+         session_clear_presentation(session);
++        /* The replaced topologies are gone from the session for good: shut their sinks down now, not when the session
++         * is. A media engine sets a new topology for every source, and each kept an audio renderer (an open audio
++         * stream) alive until its MediaElement was destroyed. */
++        session_clear_removed_topologies(session, topology);
+     }
+ 
+     session_raise_topology_set(session, topology, hr);
+@@ -2600,7 +2657,7 @@ static HRESULT WINAPI mfsession_Shutdown(IMFMediaSession *iface)
+         MFShutdownObject((IUnknown *)session->clock);
+         session_clear_presentation(session);
+         session_clear_queued_topologies(session);
+-        session_clear_removed_topologies(session);
++        session_clear_removed_topologies(session, NULL);
+         session_submit_simple_command(session, SESSION_CMD_SHUTDOWN);
+     }
+     LeaveCriticalSection(&session->cs);

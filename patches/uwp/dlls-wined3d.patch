@@ -1,0 +1,495 @@
+diff --git a/dlls/wined3d/adapter_vk.c b/dlls/wined3d/adapter_vk.c
+index d5581c93..eee90581 100644
+--- a/dlls/wined3d/adapter_vk.c
++++ b/dlls/wined3d/adapter_vk.c
+@@ -119,11 +119,38 @@ static void wined3d_unload_vulkan(struct wined3d_vk_info *vk_info)
+     }
+ }
+ 
++/* One Vulkan device kept from the last wined3d device destroyed, for the next one created on the same adapter.
++ * Creating a Vulkan device takes tens of milliseconds, and Win2D creates and drops a D3D11 device for every
++ * thumbnail it draws (Shapr3D's home screen: ten a second, on its render thread). The device is idle and holds no
++ * objects when parked: wined3d_device_cleanup() and the allocator have released everything made from it. */
++static SRWLOCK spare_vk_lock = SRWLOCK_INIT;
++static const struct wined3d_adapter_vk *spare_vk_adapter;
++static VkDevice spare_vk_device;
++
++static VkDevice take_spare_vk_device(const struct wined3d_adapter_vk *adapter_vk)
++{
++    VkDevice vk_device = VK_NULL_HANDLE;
++
++    AcquireSRWLockExclusive(&spare_vk_lock);
++    if (spare_vk_device && spare_vk_adapter == adapter_vk)
++    {
++        vk_device = spare_vk_device;
++        spare_vk_device = VK_NULL_HANDLE;
++        spare_vk_adapter = NULL;
++    }
++    ReleaseSRWLockExclusive(&spare_vk_lock);
++    return vk_device;
++}
++
+ static void adapter_vk_destroy(struct wined3d_adapter *adapter)
+ {
+     struct wined3d_adapter_vk *adapter_vk = wined3d_adapter_vk(adapter);
+     struct wined3d_vk_info *vk_info = &adapter_vk->vk_info;
++    VkDevice spare;
+ 
++    /* a parked device cannot outlive its instance */
++    if ((spare = take_spare_vk_device(adapter_vk)))
++        VK_CALL(vkDestroyDevice(spare, NULL));
+     VK_CALL(vkDestroyInstance(vk_info->instance, NULL));
+     wined3d_unload_vulkan(vk_info);
+     wined3d_adapter_cleanup(&adapter_vk->a);
+@@ -240,7 +267,7 @@ static struct wined3d_allocator_chunk *wined3d_allocator_vk_create_chunk(struct
+     if (!(chunk_vk = malloc(sizeof(*chunk_vk))))
+         return NULL;
+ 
+-    if (!wined3d_allocator_chunk_init(&chunk_vk->c, allocator))
++    if (!wined3d_allocator_chunk_init(&chunk_vk->c, allocator, chunk_size))
+     {
+         free(chunk_vk);
+         return NULL;
+@@ -271,7 +298,7 @@ static void wined3d_allocator_vk_destroy_chunk(struct wined3d_allocator_chunk *c
+     if (chunk_vk->c.map_ptr)
+     {
+         VK_CALL(vkUnmapMemory(device_vk->vk_device, chunk_vk->vk_memory));
+-        adapter_adjust_mapped_memory(device_vk->d.adapter, -WINED3D_ALLOCATOR_CHUNK_SIZE);
++        adapter_adjust_mapped_memory(device_vk->d.adapter, -(SSIZE_T)chunk_vk->c.size);
+     }
+     VK_CALL(vkFreeMemory(device_vk->vk_device, chunk_vk->vk_memory, NULL));
+     TRACE("Freed memory 0x%s.\n", wine_dbgstr_longlong(chunk_vk->vk_memory));
+@@ -407,7 +434,9 @@ static HRESULT adapter_vk_create_device(struct wined3d *wined3d, const struct wi
+     device_info.ppEnabledExtensionNames = adapter_vk->device_extensions;
+     device_info.pEnabledFeatures = &physical_device_info.features2.features;
+ 
+-    if ((vr = VK_CALL(vkCreateDevice(physical_device, &device_info, NULL, &vk_device))) < 0)
++    if ((vk_device = take_spare_vk_device(adapter_vk)))
++        TRACE("Reusing Vulkan device %p.\n", vk_device);
++    else if ((vr = VK_CALL(vkCreateDevice(physical_device, &device_info, NULL, &vk_device))) < 0)
+     {
+         WARN("Failed to create Vulkan device, vr %s.\n", wined3d_debug_vkresult(vr));
+         vk_device = VK_NULL_HANDLE;
+@@ -443,6 +472,13 @@ static HRESULT adapter_vk_create_device(struct wined3d *wined3d, const struct wi
+         hr = E_FAIL;
+         goto fail;
+     }
++    /* Host-visible memory is system memory, committed for a whole chunk once it is mapped: a device that stages a
++     * few uploads took 64 MB of it. Such pools start at 4 MB and grow. */
++    for (uint32_t type = 0; type < adapter_vk->memory_properties.memoryTypeCount; ++type)
++    {
++        if (adapter_vk->memory_properties.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
++            device_vk->allocator.pools[type].first_order = 4;
++    }
+ 
+     if (FAILED(hr = wined3d_device_init(&device_vk->d, wined3d, adapter->ordinal, device_type, focus_window,
+             flags, surface_alignment, levels, level_count, vk_info->supported, device_parent)))
+@@ -481,7 +517,22 @@ static void adapter_vk_destroy_device(struct wined3d_device *device)
+ 
+     wined3d_lock_cleanup(&device_vk->allocator_cs);
+ 
+-    VK_CALL(vkDestroyDevice(device_vk->vk_device, NULL));
++    {
++        const struct wined3d_adapter_vk *adapter_vk = wined3d_adapter_vk_const(device->adapter);
++        BOOL parked = FALSE;
++
++        VK_CALL(vkDeviceWaitIdle(device_vk->vk_device));
++        AcquireSRWLockExclusive(&spare_vk_lock);
++        if (!spare_vk_device)
++        {
++            spare_vk_device = device_vk->vk_device;
++            spare_vk_adapter = adapter_vk;
++            parked = TRUE;
++        }
++        ReleaseSRWLockExclusive(&spare_vk_lock);
++        if (!parked)
++            VK_CALL(vkDestroyDevice(device_vk->vk_device, NULL));
++    }
+     wined3d_decref(wined3d);
+     free(device_vk);
+ }
+diff --git a/dlls/wined3d/context_vk.c b/dlls/wined3d/context_vk.c
+index 0db7ab94..24b3d829 100644
+--- a/dlls/wined3d/context_vk.c
++++ b/dlls/wined3d/context_vk.c
+@@ -26,6 +26,7 @@
+ #include "wined3d_vk.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(d3d);
++WINE_DECLARE_DEBUG_CHANNEL(d3dperf);
+ 
+ VkCompareOp vk_compare_op_from_wined3d(enum wined3d_cmp_func op)
+ {
+@@ -340,7 +341,7 @@ void *wined3d_allocator_chunk_vk_map(struct wined3d_allocator_chunk_vk *chunk_vk
+             return NULL;
+         }
+ 
+-        adapter_adjust_mapped_memory(device_vk->d.adapter, WINED3D_ALLOCATOR_CHUNK_SIZE);
++        adapter_adjust_mapped_memory(device_vk->d.adapter, chunk_vk->c.size);
+     }
+ 
+     ++chunk_vk->c.map_count;
+@@ -372,7 +373,7 @@ void wined3d_allocator_chunk_vk_unmap(struct wined3d_allocator_chunk_vk *chunk_v
+ 
+     wined3d_allocator_chunk_vk_unlock(chunk_vk);
+ 
+-    adapter_adjust_mapped_memory(device_vk->d.adapter, -WINED3D_ALLOCATOR_CHUNK_SIZE);
++    adapter_adjust_mapped_memory(device_vk->d.adapter, -(SSIZE_T)chunk_vk->c.size);
+ }
+ 
+ VkDeviceMemory wined3d_context_vk_allocate_vram_chunk_memory(struct wined3d_context_vk *context_vk,
+@@ -406,6 +407,9 @@ struct wined3d_allocator_block *wined3d_context_vk_allocate_memory(struct wined3
+ 
+     wined3d_device_vk_allocator_lock(device_vk);
+ 
++    TRACE_(d3dperf)("device %p memory type %u (flags %#x), %s bytes, from %p.\n", device_vk, memory_type,
++            wined3d_adapter_vk(device_vk->d.adapter)->memory_properties.memoryTypes[memory_type].propertyFlags,
++            wine_dbgstr_longlong(size), __builtin_return_address(0));
+     if (size > WINED3D_ALLOCATOR_CHUNK_SIZE / 2)
+     {
+         *vk_memory = wined3d_context_vk_allocate_vram_chunk_memory(context_vk, memory_type, size);
+@@ -576,6 +580,10 @@ BOOL wined3d_context_vk_create_bo(struct wined3d_context_vk *context_vk, VkDevic
+ 
+     memory_type_idx = wined3d_adapter_vk_get_memory_type_index(adapter_vk,
+             memory_requirements.memoryTypeBits, memory_type);
++    /* cached host memory is a preference for CPU reads, not a requirement */
++    if (memory_type_idx == ~0u && (memory_type & VK_MEMORY_PROPERTY_HOST_CACHED_BIT))
++        memory_type_idx = wined3d_adapter_vk_get_memory_type_index(adapter_vk,
++                memory_requirements.memoryTypeBits, memory_type & ~VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+     if (memory_type_idx == ~0u)
+     {
+         ERR("Failed to find suitable memory type.\n");
+diff --git a/dlls/wined3d/cs.c b/dlls/wined3d/cs.c
+index 73745603..acf7e003 100644
+--- a/dlls/wined3d/cs.c
++++ b/dlls/wined3d/cs.c
+@@ -3784,8 +3784,14 @@ struct wined3d_cs *wined3d_cs_create(struct wined3d_device *device,
+             goto fail;
+         }
+ 
+-        if (!(cs->thread = CreateThread(NULL, 0, wined3d_cs_run, cs, 0, NULL)))
++        /* The CS thread never calls into other DLLs' thread-local state; skip their
++         * DLL_THREAD_ATTACH handlers, which run under the loader lock. Native msftedit's
++         * handler blocked there while the UI thread waited for the loader lock. */
++        if (!NT_SUCCESS(NtCreateThreadEx(&cs->thread, THREAD_ALL_ACCESS, NULL, NtCurrentProcess(),
++                (PRTL_THREAD_START_ROUTINE)wined3d_cs_run, cs, THREAD_CREATE_FLAGS_SKIP_THREAD_ATTACH,
++                0, 0, 0, NULL)))
+         {
++            cs->thread = NULL;
+             ERR("Failed to create wined3d command stream thread.\n");
+             FreeLibrary(cs->wined3d_module);
+             if (cs->event)
+diff --git a/dlls/wined3d/device.c b/dlls/wined3d/device.c
+index e3b5de7c..da8d4e5a 100644
+--- a/dlls/wined3d/device.c
++++ b/dlls/wined3d/device.c
+@@ -1195,7 +1195,7 @@ static struct wined3d_allocator_chunk *wined3d_allocator_gl_create_chunk(struct
+     if (!(chunk_gl = malloc(sizeof(*chunk_gl))))
+         return NULL;
+ 
+-    if (!wined3d_allocator_chunk_init(&chunk_gl->c, allocator))
++    if (!wined3d_allocator_chunk_init(&chunk_gl->c, allocator, chunk_size))
+     {
+         free(chunk_gl);
+         return NULL;
+diff --git a/dlls/wined3d/directx.c b/dlls/wined3d/directx.c
+index f96abc2b..ad6d5ec4 100644
+--- a/dlls/wined3d/directx.c
++++ b/dlls/wined3d/directx.c
+@@ -1072,6 +1072,10 @@ HRESULT CDECL wined3d_adapter_get_video_memory_info(const struct wined3d_adapter
+     query_memory_info.PhysicalAdapterIndex = node_idx;
+     query_memory_info.MemorySegmentGroup = (D3DKMT_MEMORY_SEGMENT_GROUP)group;
+     status = D3DKMTQueryVideoMemoryInfo(&query_memory_info);
++    /* win32u answers success with everything zero when it finds no Vulkan device for the adapter. A zero budget is
++     * "out of video memory" to a caller: Gears of War 4's D3D12 renderer stopped presenting after its intro. */
++    if (status == STATUS_SUCCESS && !query_memory_info.Budget)
++        status = STATUS_NOT_SUPPORTED;
+     if (status == STATUS_SUCCESS)
+     {
+         info->budget = query_memory_info.Budget;
+@@ -1193,8 +1197,11 @@ HRESULT CDECL wined3d_adapter_register_budget_change_notification(const struct w
+     if (!notification_thread)
+     {
+         notification_thread_stop_event = CreateEventW(0, FALSE, FALSE, NULL);
+-        notification_thread = CreateThread(NULL, 0, notification_thread_func,
+-                notification_thread_stop_event, 0, NULL);
++        /* Created under the wined3d lock; skip other DLLs' DLL_THREAD_ATTACH handlers (see cs.c). */
++        if (!NT_SUCCESS(NtCreateThreadEx(&notification_thread, THREAD_ALL_ACCESS, NULL, NtCurrentProcess(),
++                (PRTL_THREAD_START_ROUTINE)notification_thread_func, notification_thread_stop_event,
++                THREAD_CREATE_FLAGS_SKIP_THREAD_ATTACH, 0, 0, 0, NULL)))
++            notification_thread = NULL;
+     }
+     wined3d_mutex_unlock();
+     return WINED3D_OK;
+diff --git a/dlls/wined3d/surface.c b/dlls/wined3d/surface.c
+index 32880ca4..e5ad63cf 100644
+--- a/dlls/wined3d/surface.c
++++ b/dlls/wined3d/surface.c
+@@ -30,6 +30,7 @@
+ #include "wined3d_gl.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(d3d);
++WINE_DECLARE_DEBUG_CHANNEL(d3dperf);
+ WINE_DECLARE_DEBUG_CHANNEL(d3d_perf);
+ 
+ /* Works correctly only for <= 4 bpp formats. */
+@@ -1040,6 +1041,12 @@ static HRESULT surface_cpu_blt(struct wined3d_texture *dst_texture, unsigned int
+     BOOL upload = FALSE;
+     DWORD map_binding;
+ 
++    TRACE_(d3dperf)("cpu blt %s %ux%u access %#x locs %#x <- %s %ux%u access %#x locs %#x, box %s, flags %#x\n",
++            debug_d3dformat(dst_texture->resource.format->id), dst_texture->resource.width, dst_texture->resource.height,
++            dst_texture->resource.access, dst_texture->sub_resources[dst_sub_resource_idx].locations,
++            debug_d3dformat(src_texture->resource.format->id), src_texture->resource.width, src_texture->resource.height,
++            src_texture->resource.access, src_texture->sub_resources[src_sub_resource_idx].locations,
++            debug_box(dst_box), flags);
+     TRACE("dst_texture %p, dst_sub_resource_idx %u, dst_box %s, src_texture %p, "
+             "src_sub_resource_idx %u, src_box %s, flags %#x, fx %p, filter %s.\n",
+             dst_texture, dst_sub_resource_idx, debug_box(dst_box), src_texture,
+@@ -1121,9 +1128,23 @@ static HRESULT surface_cpu_blt(struct wined3d_texture *dst_texture, unsigned int
+         }
+         else
+         {
++            RECT dst_rect;
++
+             map_binding = dst_texture->resource.map_binding;
+             texture_level = dst_sub_resource_idx % dst_texture->level_count;
+-            if (!wined3d_texture_load_location(dst_texture, dst_sub_resource_idx, context, map_binding))
++            SetRect(&dst_rect, dst_box->left, dst_box->top, dst_box->right, dst_box->bottom);
++            /* A plain copy over the whole destination replaces all of it: allocate its memory, do not download what
++             * it held. Every such copy into a GPU texture otherwise read the texture back and waited for the GPU -
++             * XAML fills each of its glyph and nine-grid masks from a staging texture this way, about 0.45 ms apiece. */
++            if (!(flags & (WINED3D_BLT_FX | WINED3D_BLT_DST_CKEY | WINED3D_BLT_DST_CKEY_OVERRIDE | WINED3D_BLT_SRC_CKEY
++                    | WINED3D_BLT_SRC_CKEY_OVERRIDE | WINED3D_BLT_ALPHA_TEST))
++                    && wined3d_texture_is_full_rect(dst_texture, texture_level, &dst_rect))
++            {
++                if (!wined3d_texture_prepare_location(dst_texture, dst_sub_resource_idx, context, map_binding))
++                    ERR("Failed to prepare the destination sub-resource in %s.\n", wined3d_debug_location(map_binding));
++                wined3d_texture_validate_location(dst_texture, dst_sub_resource_idx, map_binding);
++            }
++            else if (!wined3d_texture_load_location(dst_texture, dst_sub_resource_idx, context, map_binding))
+                 ERR("Failed to load the destination sub-resource into %s.\n", wined3d_debug_location(map_binding));
+ 
+             wined3d_texture_invalidate_location(dst_texture, dst_sub_resource_idx, ~map_binding);
+diff --git a/dlls/wined3d/swapchain.c b/dlls/wined3d/swapchain.c
+index 05982d3d..41bd2929 100644
+--- a/dlls/wined3d/swapchain.c
++++ b/dlls/wined3d/swapchain.c
+@@ -1291,6 +1291,13 @@ static void swapchain_vk_present(struct wined3d_swapchain *swapchain, const RECT
+ 
+     context_vk = wined3d_context_vk(context_acquire(swapchain->device, back_buffer, 0));
+ 
++    if (swapchain_vk->create_on_present)
++    {
++        swapchain_vk->create_on_present = false;
++        if (!swapchain_vk->vk_swapchain && FAILED(hr = wined3d_swapchain_vk_create_vulkan_swapchain(swapchain_vk)))
++            WARN("Failed to create a Vulkan swapchain, hr %#lx.\n", hr);
++    }
++
+     if (!swapchain_vk->vk_swapchain || swapchain_present_is_partial_copy(swapchain, dst_rect))
+     {
+         swapchain_blit_gdi(swapchain, &context_vk->c, src_rect, dst_rect);
+@@ -1857,6 +1864,14 @@ HRESULT wined3d_swapchain_vk_init(struct wined3d_swapchain_vk *swapchain_vk, str
+         return hr;
+     }
+ 
++    /* DXGI makes an implicit swapchain for every device, on a hidden window nothing presents to; creating
++     * its Vulkan swapchain took 20 ms of every D3D11 device creation. It is created when first presented. */
++    if (desc->flags & WINED3D_SWAPCHAIN_IMPLICIT)
++    {
++        swapchain_vk->create_on_present = true;
++        return WINED3D_OK;
++    }
++
+     if (FAILED(hr = wined3d_swapchain_vk_create_vulkan_swapchain(swapchain_vk)))
+     {
+         WARN("Failed to create a Vulkan swapchain, hr %#lx.\n", hr);
+diff --git a/dlls/wined3d/texture.c b/dlls/wined3d/texture.c
+index 4ada3c3c..7f5df5ed 100644
+--- a/dlls/wined3d/texture.c
++++ b/dlls/wined3d/texture.c
+@@ -244,6 +244,22 @@ BOOL wined3d_texture_load_location(struct wined3d_texture *texture,
+ 
+     TRACE("Current resource location %s.\n", wined3d_debug_location(current));
+ 
++    /* A sub-resource can be left marked up to date in system memory after that memory was freed
++     * (seen intermittently with Shapr3D's thumbnail readback, which then copied from NULL). The
++     * content is gone either way; losing it is better than faulting on the CS thread. */
++    if ((current & WINED3D_LOCATION_SYSMEM) && !texture->sub_resources[sub_resource_idx].user_memory
++            && !texture->resource.heap_memory)
++    {
++        ERR("Sub-resource %u of texture %p is marked current in system memory it does not have.\n",
++                sub_resource_idx, texture);
++        if (current == WINED3D_LOCATION_SYSMEM && texture->sysmem_count)
++            --texture->sysmem_count;
++        current &= ~WINED3D_LOCATION_SYSMEM;
++        if (!current)
++            current = WINED3D_LOCATION_DISCARDED;
++        texture->sub_resources[sub_resource_idx].locations = current;
++    }
++
+     if (current & location)
+     {
+         TRACE("Location %s is already up to date.\n", wined3d_debug_location(location));
+diff --git a/dlls/wined3d/texture_vk.c b/dlls/wined3d/texture_vk.c
+index 1d07d6fc..24cf99fd 100644
+--- a/dlls/wined3d/texture_vk.c
++++ b/dlls/wined3d/texture_vk.c
+@@ -411,8 +411,9 @@ static void wined3d_texture_vk_download_plane(struct wined3d_context *context, V
+ 
+     if (!dst_bo_addr->buffer_object)
+     {
+-        if (!wined3d_context_vk_create_bo(context_vk, sub_resource->size,
+-                VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, &staging_bo))
++        /* read back on the CPU: cached host memory (see wined3d_texture_vk_prepare_buffer_object) */
++        if (!wined3d_context_vk_create_bo(context_vk, sub_resource->size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
++                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, &staging_bo))
+         {
+             ERR("Failed to create staging bo.\n");
+             return;
+@@ -911,9 +912,13 @@ static BOOL wined3d_texture_vk_prepare_buffer_object(struct wined3d_texture_vk *
+     if (!(bo = malloc(sizeof(*bo))))
+         return FALSE;
+ 
++    /* Textures the application maps for reading get cached host memory. The first host-visible type
++     * can be write-combined (NVIDIA lists one before the cached type): reading a 860x716 staging
++     * texture out of it took 17 ms, out of cached memory well under one. */
+     if (!wined3d_context_vk_create_bo(context_vk, sub_resource->size,
+             VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, bo))
++            (texture_vk->t.resource.access & WINED3D_RESOURCE_ACCESS_MAP_R)
++            ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT : VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, bo))
+     {
+         free(bo);
+         return FALSE;
+diff --git a/dlls/wined3d/utils.c b/dlls/wined3d/utils.c
+index 749b9592..450f010e 100644
+--- a/dlls/wined3d/utils.c
++++ b/dlls/wined3d/utils.c
+@@ -6985,40 +6985,47 @@ void wined3d_allocator_chunk_cleanup(struct wined3d_allocator_chunk *chunk)
+     struct wined3d_allocator_block *block;
+     size_t i;
+ 
+-    if (list_empty(&chunk->available[0]))
++    if (list_empty(&chunk->available[chunk->root_order]))
+     {
+         ERR("Chunk %p is not empty.\n", chunk);
+         return;
+     }
+ 
+-    for (i = 1; i < ARRAY_SIZE(chunk->available); ++i)
++    for (i = 0; i < ARRAY_SIZE(chunk->available); ++i)
+     {
+-        if (!list_empty(&chunk->available[i]))
++        if (i != chunk->root_order && !list_empty(&chunk->available[i]))
+         {
+             ERR("Chunk %p is not empty.\n", chunk);
+             return;
+         }
+     }
+ 
+-    block = LIST_ENTRY(list_head(&chunk->available[0]), struct wined3d_allocator_block, entry);
++    block = LIST_ENTRY(list_head(&chunk->available[chunk->root_order]), struct wined3d_allocator_block, entry);
+     wined3d_allocator_release_block(chunk->allocator, block);
+ }
+ 
+-bool wined3d_allocator_chunk_init(struct wined3d_allocator_chunk *chunk, struct wined3d_allocator *allocator)
++bool wined3d_allocator_chunk_init(struct wined3d_allocator_chunk *chunk, struct wined3d_allocator *allocator,
++        size_t chunk_size)
+ {
+     struct wined3d_allocator_block *block;
+-    unsigned int i;
++    unsigned int i, root_order = 0;
+ 
++    while ((WINED3D_ALLOCATOR_CHUNK_SIZE >> root_order) > chunk_size
++            && root_order < WINED3D_ALLOCATOR_CHUNK_ORDER_COUNT - 1)
++        ++root_order;
+     if (!(block = wined3d_allocator_acquire_block(allocator)))
+         return false;
+-    wined3d_allocator_block_init(block, chunk, NULL, NULL, 0, 0, true);
++    /* a smaller chunk is the subtree of a full one rooted at root_order */
++    wined3d_allocator_block_init(block, chunk, NULL, NULL, root_order, 0, true);
+ 
+     list_init(&chunk->entry);
+     for (i = 0; i < ARRAY_SIZE(chunk->available); ++i)
+     {
+         list_init(&chunk->available[i]);
+     }
+-    list_add_head(&chunk->available[0], &block->entry);
++    list_add_head(&chunk->available[root_order], &block->entry);
++    chunk->root_order = root_order;
++    chunk->size = WINED3D_ALLOCATOR_CHUNK_SIZE >> root_order;
+     chunk->allocator = allocator;
+     chunk->map_count = 0;
+     chunk->map_ptr = NULL;
+@@ -7100,9 +7107,10 @@ static struct wined3d_allocator_block *wined3d_allocator_chunk_allocate(struct w
+ struct wined3d_allocator_block *wined3d_allocator_allocate(struct wined3d_allocator *allocator,
+         struct wined3d_context *context, unsigned int memory_type, size_t size)
+ {
++    struct wined3d_allocator_pool *pool = &allocator->pools[memory_type];
+     struct wined3d_allocator_chunk *chunk;
+     struct wined3d_allocator_block *block;
+-    unsigned int order;
++    unsigned int order, root_order = 0;
+ 
+     if (size > WINED3D_ALLOCATOR_CHUNK_SIZE / 2)
+         return NULL;
+@@ -7118,8 +7126,15 @@ struct wined3d_allocator_block *wined3d_allocator_allocate(struct wined3d_alloca
+             return block;
+     }
+ 
++    if (pool->first_order)
++    {
++        unsigned int count = list_count(&pool->chunks);
++
++        root_order = count < pool->first_order ? pool->first_order - count : 0;
++        root_order = min(root_order, order);
++    }
+     if (!(chunk = allocator->ops->allocator_create_chunk(allocator,
+-            context, memory_type, WINED3D_ALLOCATOR_CHUNK_SIZE)))
++            context, memory_type, WINED3D_ALLOCATOR_CHUNK_SIZE >> root_order)))
+         return NULL;
+ 
+     if (!(block = wined3d_allocator_chunk_allocate(chunk, order)))
+diff --git a/dlls/wined3d/wined3d_private.h b/dlls/wined3d/wined3d_private.h
+index 093c8f68..6953f9fe 100644
+--- a/dlls/wined3d/wined3d_private.h
++++ b/dlls/wined3d/wined3d_private.h
+@@ -3167,11 +3167,13 @@ struct wined3d_allocator_chunk
+     struct wined3d_allocator *allocator;
+     unsigned int map_count;
+     void *map_ptr;
++    unsigned int root_order;    /* the chunk is WINED3D_ALLOCATOR_CHUNK_SIZE >> root_order bytes */
++    size_t size;
+ };
+ 
+ void wined3d_allocator_chunk_cleanup(struct wined3d_allocator_chunk *chunk);
+ bool wined3d_allocator_chunk_init(struct wined3d_allocator_chunk *chunk,
+-        struct wined3d_allocator *allocator);
++        struct wined3d_allocator *allocator, size_t chunk_size);
+ 
+ struct wined3d_allocator_block
+ {
+@@ -3188,6 +3190,10 @@ void wined3d_allocator_block_free(struct wined3d_allocator_block *block);
+ struct wined3d_allocator_pool
+ {
+     struct list chunks;
++    /* Non-zero: the pool's first chunk is WINED3D_ALLOCATOR_CHUNK_SIZE >> first_order bytes, and each further one
++     * twice the last, up to the full size. For memory the CPU maps, which is system memory for its whole size
++     * whatever is allocated in it. */
++    unsigned int first_order;
+ };
+ 
+ struct wined3d_allocator_ops
+diff --git a/dlls/wined3d/wined3d_vk.h b/dlls/wined3d/wined3d_vk.h
+index 340311da..0fb7a138 100644
+--- a/dlls/wined3d/wined3d_vk.h
++++ b/dlls/wined3d/wined3d_vk.h
+@@ -1201,6 +1201,7 @@ struct wined3d_swapchain_vk
+     } *vk_semaphores;
+     unsigned int current, image_count;
+     unsigned int width, height;
++    bool create_on_present;     /* the Vulkan swapchain is created by the first present */
+ };
+ 
+ static inline struct wined3d_swapchain_vk *wined3d_swapchain_vk(struct wined3d_swapchain *swapchain)

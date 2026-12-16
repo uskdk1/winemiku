@@ -1,0 +1,2066 @@
+diff --git a/dlls/d3d11/Makefile.in b/dlls/d3d11/Makefile.in
+index 141445fa..f7ff9c70 100644
+--- a/dlls/d3d11/Makefile.in
++++ b/dlls/d3d11/Makefile.in
+@@ -12,9 +12,11 @@ SOURCES = \
+ 	d3d11_main.c \
+ 	decoder.c \
+ 	device.c \
++	fence.c \
+ 	inputlayout.c \
+ 	shader.c \
+ 	state.c \
+ 	texture.c \
+ 	utils.c \
++	videoproc.c \
+ 	view.c
+diff --git a/dlls/d3d11/d3d11_main.c b/dlls/d3d11/d3d11_main.c
+index f1581fb6..84b58bc0 100644
+--- a/dlls/d3d11/d3d11_main.c
++++ b/dlls/d3d11/d3d11_main.c
+@@ -24,6 +24,9 @@
+ #include "d3d11_private.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(d3d11);
++/* d3dperf: every device created, with how long it took and who asked. A device here is a whole Vulkan device
++ * (tens of milliseconds); Win2D making and dropping them on a render thread is what stalled Shapr3D's viewport. */
++WINE_DECLARE_DEBUG_CHANNEL(d3dperf);
+ 
+ static const char *debug_d3d_driver_type(D3D_DRIVER_TYPE driver_type)
+ {
+@@ -138,6 +141,7 @@ HRESULT WINAPI D3D11CoreCreateDevice(IDXGIFactory *factory, IDXGIAdapter *adapte
+         return E_FAIL;
+     }
+     d3d_device->d3d11_only = TRUE;
++    d3d_device->create_flags = flags;
+ 
+     return S_OK;
+ }
+@@ -212,8 +216,22 @@ static HRESULT d3d11_create_device(IDXGIAdapter *adapter, D3D_DRIVER_TYPE driver
+             }
+ 
+             case D3D_DRIVER_TYPE_NULL:
+-                FIXME("NULL device not implemented, falling back to refrast.\n");
+-                /* fall through, for now */
++            {
++                /* A null device renders nothing and is meant for code that only wants the API (feature
++                 * queries, resource creation). The hardware adapter does all of that, so use it rather than
++                 * refrast: refrast is not shipped, and an app that retries the failed create in a loop
++                 * (Candy Crush Saga did ~590 times a minute on its loading screen) never gets its device. */
++                FIXME("NULL device not implemented, falling back to hardware.\n");
++                hr = IDXGIFactory_EnumAdapters(factory, 0, &adapter);
++                if (FAILED(hr))
++                {
++                    WARN("No adapters found, returning %#lx.\n", hr);
++                    IDXGIFactory_Release(factory);
++                    return hr;
++                }
++                break;
++            }
++
+             case D3D_DRIVER_TYPE_REFERENCE:
+             {
+                 HMODULE refrast = LoadLibraryA("d3d11ref.dll");
+@@ -293,8 +311,18 @@ HRESULT WINAPI D3D11CreateDevice(IDXGIAdapter *adapter, D3D_DRIVER_TYPE driver_t
+         const D3D_FEATURE_LEVEL *feature_levels, UINT levels, UINT sdk_version, ID3D11Device **device_out,
+         D3D_FEATURE_LEVEL *obtained_feature_level, ID3D11DeviceContext **immediate_context)
+ {
+-    return d3d11_create_device(adapter, driver_type, swrast, flags, feature_levels,
++    LARGE_INTEGER start, end, freq;
++    HRESULT hr;
++
++    QueryPerformanceCounter(&start);
++    hr = d3d11_create_device(adapter, driver_type, swrast, flags, feature_levels,
+             levels, sdk_version, device_out, obtained_feature_level, immediate_context);
++    QueryPerformanceCounter(&end);
++    QueryPerformanceFrequency(&freq);
++    TRACE_(d3dperf)("device %p created in %.1f ms (hr %#lx, flags %#x), thread %04lx, caller %p.\n",
++            device_out ? *device_out : NULL, (end.QuadPart - start.QuadPart) * 1000.0 / freq.QuadPart, hr, flags,
++            GetCurrentThreadId(), __builtin_return_address(0));
++    return hr;
+ }
+ 
+ HRESULT WINAPI D3D11CreateDeviceAndSwapChain(IDXGIAdapter *adapter, D3D_DRIVER_TYPE driver_type,
+diff --git a/dlls/d3d11/d3d11_private.h b/dlls/d3d11/d3d11_private.h
+index 6304e274..dadf8d99 100644
+--- a/dlls/d3d11/d3d11_private.h
++++ b/dlls/d3d11/d3d11_private.h
+@@ -506,6 +506,12 @@ HRESULT d3d_sampler_state_create(struct d3d_device *device, const D3D11_SAMPLER_
+ struct d3d_sampler_state *unsafe_impl_from_ID3D11SamplerState(ID3D11SamplerState *iface);
+ struct d3d_sampler_state *unsafe_impl_from_ID3D10SamplerState(ID3D10SamplerState *iface);
+ 
++/* ID3D11Fence */
++HRESULT d3d11_fence_create(struct d3d_device *device, UINT64 initial_value, D3D11_FENCE_FLAG flags,
++        ID3D11Fence **fence);
++HRESULT d3d11_fence_signal(ID3D11Fence *fence, UINT64 value);
++UINT64 d3d11_fence_value(ID3D11Fence *fence);
++
+ /* ID3D11Query, ID3D10Query */
+ struct d3d_query
+ {
+@@ -575,10 +581,12 @@ struct d3d_device
+     ID3D10Multithread ID3D10Multithread_iface;
+     IWineDXGIDeviceParent IWineDXGIDeviceParent_iface;
+     ID3D11VideoDevice1 ID3D11VideoDevice1_iface;
++    IUnknown xaml_d3d_iface;
+     IUnknown *outer_unk;
+     LONG refcount;
+ 
+     BOOL d3d11_only;
++    UINT create_flags; /* as passed to D3D11CreateDevice, for GetCreationFlags */
+ 
+     struct d3d_device_context_state *state;
+     struct d3d11_device_context immediate_context;
+@@ -637,6 +645,68 @@ HRESULT d3d_video_decoder_create(struct d3d_device *device, const D3D11_VIDEO_DE
+         const D3D11_VIDEO_DECODER_CONFIG *config, struct d3d_video_decoder **decoder);
+ struct d3d_video_decoder *unsafe_impl_from_ID3D11VideoDecoder(ID3D11VideoDecoder *iface);
+ 
++/* videoproc.c: video processing, done on the CPU through the immediate context */
++struct d3d_video_processor_enum
++{
++    ID3D11VideoProcessorEnumerator ID3D11VideoProcessorEnumerator_iface;
++    LONG refcount;
++
++    struct wined3d_private_store private_store;
++    struct d3d_device *device;
++    D3D11_VIDEO_PROCESSOR_CONTENT_DESC desc;
++};
++
++struct d3d_video_processor
++{
++    ID3D11VideoProcessor ID3D11VideoProcessor_iface;
++    LONG refcount;
++
++    struct wined3d_private_store private_store;
++    struct d3d_device *device;
++    D3D11_VIDEO_PROCESSOR_CONTENT_DESC desc;
++
++    BOOL output_rect_enabled, src_rect_enabled, dst_rect_enabled;
++    RECT output_rect, src_rect, dst_rect;
++    ID3D11Texture2D *staging;
++    D3D11_TEXTURE2D_DESC staging_desc;
++};
++
++struct d3d_video_processor_view
++{
++    union
++    {
++        ID3D11VideoProcessorInputView ID3D11VideoProcessorInputView_iface;
++        ID3D11VideoProcessorOutputView ID3D11VideoProcessorOutputView_iface;
++    };
++    LONG refcount;
++    BOOL output;
++
++    struct wined3d_private_store private_store;
++    struct d3d_device *device;
++    ID3D11Resource *resource;
++    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC input_desc;
++    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC output_desc;
++};
++
++enum d3d_video_processor_rect
++{
++    D3D_VIDEO_PROCESSOR_RECT_OUTPUT,
++    D3D_VIDEO_PROCESSOR_RECT_SOURCE,
++    D3D_VIDEO_PROCESSOR_RECT_DEST,
++};
++
++HRESULT d3d_video_processor_enum_create(struct d3d_device *device, const D3D11_VIDEO_PROCESSOR_CONTENT_DESC *desc,
++        struct d3d_video_processor_enum **enumerator);
++HRESULT d3d_video_processor_create(struct d3d_device *device, ID3D11VideoProcessorEnumerator *enumerator,
++        struct d3d_video_processor **processor);
++HRESULT d3d_video_processor_view_create(struct d3d_device *device, ID3D11Resource *resource,
++        const D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC *input_desc,
++        const D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC *output_desc, struct d3d_video_processor_view **view);
++void d3d_video_processor_set_rect(ID3D11VideoProcessor *iface, enum d3d_video_processor_rect which,
++        UINT stream_idx, BOOL enable, const RECT *rect);
++HRESULT d3d_video_processor_blt(ID3D11DeviceContext *context, ID3D11VideoProcessor *processor,
++        ID3D11VideoProcessorOutputView *output, UINT stream_count, const D3D11_VIDEO_PROCESSOR_STREAM *streams);
++
+ /* Layered device */
+ enum dxgi_device_layer_id
+ {
+diff --git a/dlls/d3d11/device.c b/dlls/d3d11/device.c
+index e15a601d..d3c72393 100644
+--- a/dlls/d3d11/device.c
++++ b/dlls/d3d11/device.c
+@@ -20,6 +20,7 @@
+ #include "d3d11_private.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(d3d11);
++WINE_DECLARE_DEBUG_CHANNEL(d3dperf);
+ 
+ static BOOL d3d_array_reserve(void **elements, SIZE_T *capacity, SIZE_T count, SIZE_T size)
+ {
+@@ -1343,6 +1344,48 @@ static void STDMETHODCALLTYPE d3d11_device_context_RSSetScissorRects(ID3D11Devic
+     wined3d_device_context_set_scissor_rects(context->wined3d_context, rect_count, rects);
+ }
+ 
++/* A copy whose source box overhangs the destination is invalid, and wined3d drops it whole. Clip it
++ * to the destination instead. XAML's LoadedImageSurface copies its 50x50 decode into the 40x40 slot
++ * a DirectComposition virtual surface hands out; on Windows that slot sits inside a larger atlas, so
++ * the overhang lands in slack nobody shows, and the visible result is the clipped copy. Only
++ * 2D textures are handled. Returns FALSE when nothing is left to copy. */
++static BOOL clip_copy_box(ID3D11Resource *dst_resource, UINT dst_subresource_idx, UINT dst_x, UINT dst_y,
++        ID3D11Resource *src_resource, UINT src_subresource_idx, const D3D11_BOX *src_box, struct wined3d_box *box,
++        BOOL *have_box)
++{
++    ID3D11Texture2D *dst, *src;
++    D3D11_TEXTURE2D_DESC dst_desc, src_desc;
++    UINT dst_w, dst_h, mip;
++
++    if (FAILED(ID3D11Resource_QueryInterface(dst_resource, &IID_ID3D11Texture2D, (void **)&dst)))
++        return TRUE;
++    ID3D11Texture2D_GetDesc(dst, &dst_desc);
++    ID3D11Texture2D_Release(dst);
++    mip = dst_desc.MipLevels ? dst_subresource_idx % dst_desc.MipLevels : 0;
++    dst_w = max(1, dst_desc.Width >> mip);
++    dst_h = max(1, dst_desc.Height >> mip);
++
++    if (!src_box)
++    {
++        if (FAILED(ID3D11Resource_QueryInterface(src_resource, &IID_ID3D11Texture2D, (void **)&src)))
++            return TRUE;
++        ID3D11Texture2D_GetDesc(src, &src_desc);
++        ID3D11Texture2D_Release(src);
++        mip = src_desc.MipLevels ? src_subresource_idx % src_desc.MipLevels : 0;
++        wined3d_box_set(box, 0, 0, max(1, src_desc.Width >> mip), max(1, src_desc.Height >> mip), 0, 1);
++    }
++    if (dst_x >= dst_w || dst_y >= dst_h)
++        return FALSE;
++    if (dst_x + (box->right - box->left) <= dst_w && dst_y + (box->bottom - box->top) <= dst_h)
++        return TRUE;
++    WARN("Clipping a %ux%u copy at %u,%u to a %ux%u destination.\n", box->right - box->left,
++            box->bottom - box->top, dst_x, dst_y, dst_w, dst_h);
++    box->right = min(box->right, box->left + (dst_w - dst_x));
++    box->bottom = min(box->bottom, box->top + (dst_h - dst_y));
++    *have_box = TRUE;
++    return TRUE;
++}
++
+ static void STDMETHODCALLTYPE d3d11_device_context_CopySubresourceRegion(ID3D11DeviceContext4 *iface,
+         ID3D11Resource *dst_resource, UINT dst_subresource_idx, UINT dst_x, UINT dst_y, UINT dst_z,
+         ID3D11Resource *src_resource, UINT src_subresource_idx, const D3D11_BOX *src_box)
+@@ -1350,6 +1393,7 @@ static void STDMETHODCALLTYPE d3d11_device_context_CopySubresourceRegion(ID3D11D
+     struct d3d11_device_context *context = impl_from_ID3D11DeviceContext4(iface);
+     struct wined3d_resource *wined3d_dst_resource, *wined3d_src_resource;
+     struct wined3d_box wined3d_src_box;
++    BOOL have_box;
+ 
+     TRACE("iface %p, dst_resource %p, dst_subresource_idx %u, dst_x %u, dst_y %u, dst_z %u, "
+             "src_resource %p, src_subresource_idx %u, src_box %p.\n",
+@@ -1362,11 +1406,15 @@ static void STDMETHODCALLTYPE d3d11_device_context_CopySubresourceRegion(ID3D11D
+     if (src_box)
+         wined3d_box_set(&wined3d_src_box, src_box->left, src_box->top,
+                 src_box->right, src_box->bottom, src_box->front, src_box->back);
++    have_box = !!src_box;
++    if (!clip_copy_box(dst_resource, dst_subresource_idx, dst_x, dst_y, src_resource, src_subresource_idx,
++            src_box, &wined3d_src_box, &have_box))
++        return;
+ 
+     wined3d_dst_resource = wined3d_resource_from_d3d11_resource(dst_resource);
+     wined3d_src_resource = wined3d_resource_from_d3d11_resource(src_resource);
+     wined3d_device_context_copy_sub_resource_region(context->wined3d_context, wined3d_dst_resource, dst_subresource_idx,
+-            dst_x, dst_y, dst_z, wined3d_src_resource, src_subresource_idx, src_box ? &wined3d_src_box : NULL, 0);
++            dst_x, dst_y, dst_z, wined3d_src_resource, src_subresource_idx, have_box ? &wined3d_src_box : NULL, 0);
+ }
+ 
+ static void STDMETHODCALLTYPE d3d11_device_context_CopyResource(ID3D11DeviceContext4 *iface,
+@@ -1867,22 +1915,24 @@ static void STDMETHODCALLTYPE d3d11_device_context_IAGetVertexBuffers(ID3D11Devi
+     TRACE("iface %p, start_slot %u, buffer_count %u, buffers %p, strides %p, offsets %p.\n",
+             iface, start_slot, buffer_count, buffers, strides, offsets);
+ 
++    /* each of buffers, strides and offsets is optional; ANGLE asks for the buffers alone */
+     wined3d_mutex_lock();
+     for (i = 0; i < buffer_count; ++i)
+     {
+         struct wined3d_buffer *wined3d_buffer = NULL;
+         struct d3d_buffer *buffer_impl;
++        unsigned int offset = 0, stride = 0;
+ 
+         if (FAILED(wined3d_device_context_get_stream_source(context->wined3d_context, start_slot + i,
+-                &wined3d_buffer, &offsets[i], &strides[i])))
+-        {
++                &wined3d_buffer, &offset, &stride)))
+             FIXME("Failed to get vertex buffer %u.\n", start_slot + i);
+-            if (strides)
+-                strides[i] = 0;
+-            if (offsets)
+-                offsets[i] = 0;
+-        }
++        if (strides)
++            strides[i] = stride;
++        if (offsets)
++            offsets[i] = offset;
+ 
++        if (!buffers)
++            continue;
+         if (!wined3d_buffer)
+         {
+             buffers[i] = NULL;
+@@ -2754,6 +2804,7 @@ static void STDMETHODCALLTYPE d3d11_device_context_CopySubresourceRegion1(ID3D11
+     struct d3d11_device_context *context = impl_from_ID3D11DeviceContext4(iface);
+     struct wined3d_resource *wined3d_dst_resource, *wined3d_src_resource;
+     struct wined3d_box wined3d_src_box;
++    BOOL have_box;
+ 
+     TRACE("iface %p, dst_resource %p, dst_subresource_idx %u, dst_x %u, dst_y %u, dst_z %u, "
+             "src_resource %p, src_subresource_idx %u, src_box %p, flags %#x.\n",
+@@ -2766,11 +2817,15 @@ static void STDMETHODCALLTYPE d3d11_device_context_CopySubresourceRegion1(ID3D11
+     if (src_box)
+         wined3d_box_set(&wined3d_src_box, src_box->left, src_box->top,
+                 src_box->right, src_box->bottom, src_box->front, src_box->back);
++    have_box = !!src_box;
++    if (!clip_copy_box(dst_resource, dst_subresource_idx, dst_x, dst_y, src_resource, src_subresource_idx,
++            src_box, &wined3d_src_box, &have_box))
++        return;
+ 
+     wined3d_dst_resource = wined3d_resource_from_d3d11_resource(dst_resource);
+     wined3d_src_resource = wined3d_resource_from_d3d11_resource(src_resource);
+     wined3d_device_context_copy_sub_resource_region(context->wined3d_context, wined3d_dst_resource, dst_subresource_idx,
+-            dst_x, dst_y, dst_z, wined3d_src_resource, src_subresource_idx, src_box ? &wined3d_src_box : NULL, flags);
++            dst_x, dst_y, dst_z, wined3d_src_resource, src_subresource_idx, have_box ? &wined3d_src_box : NULL, flags);
+ }
+ 
+ static void STDMETHODCALLTYPE d3d11_device_context_UpdateSubresource1(ID3D11DeviceContext4 *iface,
+@@ -3105,20 +3160,60 @@ static void STDMETHODCALLTYPE d3d11_device_context_GetHardwareProtectionState(ID
+         *enable = FALSE;
+ }
+ 
++/* The fence takes the value once the GPU has finished everything submitted before the Signal:
++ * an event query issued here completes exactly then. Waiting for it on the CPU costs a stall per
++ * Signal, but keeps GetCompletedValue and SetEventOnCompletion honest for CPU readback. */
+ static HRESULT STDMETHODCALLTYPE d3d11_device_context_Signal(ID3D11DeviceContext4 *iface,
+         ID3D11Fence *fence, UINT64 value)
+ {
+-    FIXME("iface %p, fence %p, value %I64x stub!\n", iface, fence, value);
++    struct d3d11_device_context *context = impl_from_ID3D11DeviceContext4(iface);
++    static const D3D11_QUERY_DESC desc = {D3D11_QUERY_EVENT, 0};
++    struct d3d_query *query;
++    BOOL done = FALSE;
++    HRESULT hr;
+ 
+-    return E_NOTIMPL;
++    TRACE("iface %p, fence %p, value %#I64x.\n", iface, fence, value);
++
++    if (context->type != D3D11_DEVICE_CONTEXT_IMMEDIATE)
++        return E_INVALIDARG;
++    if (!fence)
++        return E_INVALIDARG;
++
++    if (FAILED(hr = d3d_query_create(context->device, &desc, FALSE, &query)))
++        return hr;
++
++    wined3d_mutex_lock();
++    wined3d_device_context_issue_query(context->wined3d_context, query->wined3d_query, WINED3DISSUE_END);
++    wined3d_mutex_unlock();
++    for (;;)
++    {
++        wined3d_mutex_lock();
++        hr = wined3d_query_get_data(query->wined3d_query, &done, sizeof(done), WINED3DGETDATA_FLUSH);
++        wined3d_mutex_unlock();
++        if (hr != S_FALSE)
++            break;
++        Sleep(0);
++    }
++    ID3D11Query_Release(&query->ID3D11Query_iface);
++    if (FAILED(hr))
++        WARN("Event query failed, hr %#lx; signalling anyway.\n", hr);
++
++    return d3d11_fence_signal(fence, value);
+ }
+ 
++/* Every Signal completes before it returns, so a fence can only be short of a value some other
++ * device or a later call has yet to signal. The GPU queue cannot be stalled for that here. */
+ static HRESULT STDMETHODCALLTYPE d3d11_device_context_Wait(ID3D11DeviceContext4 *iface,
+         ID3D11Fence *fence, UINT64 value)
+ {
+-    FIXME("iface %p, fence %p, value %I64x stub!\n", iface, fence, value);
++    TRACE("iface %p, fence %p, value %#I64x.\n", iface, fence, value);
+ 
+-    return E_NOTIMPL;
++    if (!fence)
++        return E_INVALIDARG;
++    if (d3d11_fence_value(fence) < value)
++        FIXME("Fence %p is at %#I64x, not waiting for %#I64x.\n", fence, d3d11_fence_value(fence), value);
++
++    return S_OK;
+ }
+ 
+ static const struct ID3D11DeviceContext4Vtbl d3d11_device_context_vtbl =
+@@ -3445,14 +3540,15 @@ static HRESULT STDMETHODCALLTYPE d3d11_video_context_DecoderExtension(ID3D11Vide
+ static void STDMETHODCALLTYPE d3d11_video_context_VideoProcessorSetOutputTargetRect(
+         ID3D11VideoContext *iface, ID3D11VideoProcessor *processor, BOOL enable, const RECT *rect)
+ {
+-    FIXME("iface %p, processor %p, enable %d, rect %s, stub!\n", iface, processor, enable, wine_dbgstr_rect(rect));
++    TRACE("iface %p, processor %p, enable %d, rect %s.\n", iface, processor, enable, wine_dbgstr_rect(rect));
++
++    d3d_video_processor_set_rect(processor, D3D_VIDEO_PROCESSOR_RECT_OUTPUT, 0, enable, rect);
+ }
+ 
+ static void STDMETHODCALLTYPE d3d11_video_context_VideoProcessorSetOutputBackgroundColor(
+         ID3D11VideoContext *iface, ID3D11VideoProcessor *processor, BOOL yuv, const D3D11_VIDEO_COLOR *color)
+ {
+-    FIXME("iface %p, processor %p, yuv %d, color {%.8e, %.8e, %.8e, %.8e}, stub!\n",
+-            iface, processor, yuv, color->RGBA.R, color->RGBA.G, color->RGBA.B, color->RGBA.A);
++    FIXME("iface %p, processor %p, yuv %d, color %p, stub!\n", iface, processor, yuv, color);
+ }
+ 
+ static void STDMETHODCALLTYPE d3d11_video_context_VideoProcessorSetOutputColorSpace(ID3D11VideoContext *iface,
+@@ -3547,22 +3643,27 @@ static void STDMETHODCALLTYPE d3d11_video_context_VideoProcessorSetStreamOutputR
+         ID3D11VideoContext *iface, ID3D11VideoProcessor *processor, UINT stream_idx,
+         D3D11_VIDEO_PROCESSOR_OUTPUT_RATE rate, BOOL repeat, const DXGI_RATIONAL *custom_rate)
+ {
+-    FIXME("iface %p, processor %p, stream_idx %u, rate %#x, repeat %d, custom_rate %u/%u, stub!\n",
+-            iface, processor, stream_idx, rate, repeat, custom_rate->Numerator, custom_rate->Denominator);
++    /* custom_rate may be NULL */
++    FIXME("iface %p, processor %p, stream_idx %u, rate %#x, repeat %d, custom_rate %p, stub!\n",
++            iface, processor, stream_idx, rate, repeat, custom_rate);
+ }
+ 
+ static void STDMETHODCALLTYPE d3d11_video_context_VideoProcessorSetStreamSourceRect(ID3D11VideoContext *iface,
+         ID3D11VideoProcessor *processor, UINT stream_idx, BOOL enable, const RECT *rect)
+ {
+-    FIXME("iface %p, processor %p, stream_idx %u, enable %d, rect %s, stub!\n",
++    TRACE("iface %p, processor %p, stream_idx %u, enable %d, rect %s.\n",
+             iface, processor, stream_idx, enable, wine_dbgstr_rect(rect));
++
++    d3d_video_processor_set_rect(processor, D3D_VIDEO_PROCESSOR_RECT_SOURCE, stream_idx, enable, rect);
+ }
+ 
+ static void STDMETHODCALLTYPE d3d11_video_context_VideoProcessorSetStreamDestRect(ID3D11VideoContext *iface,
+         ID3D11VideoProcessor *processor, UINT stream_idx, BOOL enable, const RECT *rect)
+ {
+-    FIXME("iface %p, processor %p, stream_idx %u, enable %d, rect %s, stub!\n",
++    TRACE("iface %p, processor %p, stream_idx %u, enable %d, rect %s.\n",
+             iface, processor, stream_idx, enable, wine_dbgstr_rect(rect));
++
++    d3d_video_processor_set_rect(processor, D3D_VIDEO_PROCESSOR_RECT_DEST, stream_idx, enable, rect);
+ }
+ 
+ static void STDMETHODCALLTYPE d3d11_video_context_VideoProcessorSetStreamAlpha(ID3D11VideoContext *iface,
+@@ -3583,9 +3684,9 @@ static void STDMETHODCALLTYPE d3d11_video_context_VideoProcessorSetStreamPixelAs
+         ID3D11VideoContext *iface, ID3D11VideoProcessor *processor, UINT stream_idx,
+         BOOL enable, const DXGI_RATIONAL *src_ratio, const DXGI_RATIONAL *dst_ratio)
+ {
+-    FIXME("iface %p, processor %p, stream_idx %u, enable %d, src_ratio %u/%u, dst_ratio %u/%u stub!\n",
+-            iface, processor, stream_idx, enable, src_ratio->Numerator, src_ratio->Denominator,
+-            dst_ratio->Numerator, dst_ratio->Denominator);
++    /* the ratios may be NULL when disabled */
++    FIXME("iface %p, processor %p, stream_idx %u, enable %d, src_ratio %p, dst_ratio %p, stub!\n",
++            iface, processor, stream_idx, enable, src_ratio, dst_ratio);
+ }
+ 
+ static void STDMETHODCALLTYPE d3d11_video_context_VideoProcessorSetStreamLumaKey(ID3D11VideoContext *iface,
+@@ -3724,9 +3825,13 @@ static HRESULT STDMETHODCALLTYPE d3d11_video_context_VideoProcessorBlt(
+         ID3D11VideoContext *iface, ID3D11VideoProcessor *processor, ID3D11VideoProcessorOutputView *view,
+         UINT frame_idx, UINT stream_count, const D3D11_VIDEO_PROCESSOR_STREAM *streams)
+ {
+-    FIXME("iface %p, processor %p, view %p, frame_idx %u, stream_count %u, streams %p, stub!\n",
++    struct d3d11_device_context *context = impl_from_ID3D11VideoContext(iface);
++
++    TRACE("iface %p, processor %p, view %p, frame_idx %u, stream_count %u, streams %p.\n",
+             iface, processor, view, frame_idx, stream_count, streams);
+-    return E_NOTIMPL;
++
++    return d3d_video_processor_blt((ID3D11DeviceContext *)&context->ID3D11DeviceContext4_iface,
++            processor, view, stream_count, streams);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d3d11_video_context_NegotiateCryptoSessionKeyExchange(
+@@ -4245,6 +4350,7 @@ static HRESULT STDMETHODCALLTYPE d3d11_device_CreateVertexShader(ID3D11Device5 *
+ 
+     TRACE("iface %p, byte_code %p, byte_code_length %Iu, class_linkage %p, shader %p.\n",
+             iface, byte_code, byte_code_length, class_linkage, shader);
++    TRACE_(d3dperf)("vertex shader, %Iu bytes, from %p.\n", byte_code_length, __builtin_return_address(0));
+ 
+     *shader = NULL;
+ 
+@@ -4322,6 +4428,7 @@ static HRESULT STDMETHODCALLTYPE d3d11_device_CreatePixelShader(ID3D11Device5 *i
+ 
+     TRACE("iface %p, byte_code %p, byte_code_length %Iu, class_linkage %p, shader %p.\n",
+             iface, byte_code, byte_code_length, class_linkage, shader);
++    TRACE_(d3dperf)("pixel shader, %Iu bytes, from %p.\n", byte_code_length, __builtin_return_address(0));
+ 
+     *shader = NULL;
+ 
+@@ -5110,9 +5217,13 @@ static D3D_FEATURE_LEVEL STDMETHODCALLTYPE d3d11_device_GetFeatureLevel(ID3D11De
+ 
+ static UINT STDMETHODCALLTYPE d3d11_device_GetCreationFlags(ID3D11Device5 *iface)
+ {
+-    FIXME("iface %p stub!\n", iface);
++    struct d3d_device *device = impl_from_ID3D11Device5(iface);
+ 
+-    return 0;
++    TRACE("iface %p, flags %#x.\n", iface, device->create_flags);
++
++    /* XAML's SurfaceImageSource::SetDeviceWithD2D refuses a device without
++     * D3D11_CREATE_DEVICE_BGRA_SUPPORT here, so a constant 0 left every Win2D-drawn icon blank. */
++    return device->create_flags;
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d3d11_device_GetDeviceRemovedReason(ID3D11Device5 *iface)
+@@ -5322,9 +5433,16 @@ static HRESULT STDMETHODCALLTYPE d3d11_device_CreateTexture2D1(ID3D11Device5 *if
+         const D3D11_TEXTURE2D_DESC1 *desc, const D3D11_SUBRESOURCE_DATA *initial_data,
+         ID3D11Texture2D1 **texture)
+ {
+-    FIXME("iface %p, desc %p, initial_data %p, texture %p stub!\n", iface, desc, initial_data, texture);
++    D3D11_TEXTURE2D_DESC desc0;
+ 
+-    return E_NOTIMPL;
++    TRACE("iface %p, desc %p, initial_data %p, texture %p.\n", iface, desc, initial_data, texture);
++
++    if (!desc) return E_INVALIDARG;
++    if (desc->TextureLayout != D3D11_TEXTURE_LAYOUT_UNDEFINED)
++        FIXME("Ignoring texture layout %#x.\n", desc->TextureLayout);
++    memcpy(&desc0, desc, sizeof(desc0));
++    /* the texture vtable carries the ID3D11Texture2D1 slot, the pointer is the same */
++    return d3d11_device_CreateTexture2D(iface, &desc0, initial_data, (ID3D11Texture2D **)texture);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d3d11_device_CreateTexture3D1(ID3D11Device5 *iface,
+@@ -5378,9 +5496,34 @@ static HRESULT STDMETHODCALLTYPE d3d11_device_CreateRenderTargetView1(ID3D11Devi
+         ID3D11Resource *resource, const D3D11_RENDER_TARGET_VIEW_DESC1 *desc,
+         ID3D11RenderTargetView1 **view)
+ {
+-    FIXME("iface %p, resource %p, desc %p, view %p stub!\n", iface, resource, desc, view);
++    D3D11_RENDER_TARGET_VIEW_DESC desc0, *pdesc = NULL;
+ 
+-    return E_NOTIMPL;
++    TRACE("iface %p, resource %p, desc %p, view %p.\n", iface, resource, desc, view);
++
++    if (desc)
++    {
++        desc0.Format = desc->Format;
++        desc0.ViewDimension = desc->ViewDimension;
++        switch (desc->ViewDimension)
++        {
++            case D3D11_RTV_DIMENSION_TEXTURE2D:
++                desc0.Texture2D.MipSlice = desc->Texture2D.MipSlice;
++                if (desc->Texture2D.PlaneSlice) FIXME("Ignoring plane slice %u.\n", desc->Texture2D.PlaneSlice);
++                break;
++            case D3D11_RTV_DIMENSION_TEXTURE2DARRAY:
++                desc0.Texture2DArray.MipSlice = desc->Texture2DArray.MipSlice;
++                desc0.Texture2DArray.FirstArraySlice = desc->Texture2DArray.FirstArraySlice;
++                desc0.Texture2DArray.ArraySize = desc->Texture2DArray.ArraySize;
++                if (desc->Texture2DArray.PlaneSlice) FIXME("Ignoring plane slice %u.\n", desc->Texture2DArray.PlaneSlice);
++                break;
++            default:
++                memcpy(&desc0.Buffer, &desc->Buffer, sizeof(desc0) - offsetof(D3D11_RENDER_TARGET_VIEW_DESC, Buffer));
++                break;
++        }
++        pdesc = &desc0;
++    }
++    /* the view vtable carries the ID3D11RenderTargetView1 slot, the pointer is the same */
++    return d3d11_device_CreateRenderTargetView(iface, resource, pdesc, (ID3D11RenderTargetView **)view);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d3d11_device_CreateQuery1(ID3D11Device5 *iface,
+@@ -5449,10 +5592,18 @@ static HRESULT STDMETHODCALLTYPE d3d11_device_OpenSharedFence(ID3D11Device5 *ifa
+ static HRESULT STDMETHODCALLTYPE d3d11_device_CreateFence(ID3D11Device5 *iface, UINT64 initial_value,
+         D3D11_FENCE_FLAG flags, REFIID iid, void **fence)
+ {
+-    FIXME("iface %p, initial_value %I64x, flags %d, iid %s, fence %p stub!\n", iface, initial_value,
++    struct d3d_device *device = impl_from_ID3D11Device5(iface);
++    ID3D11Fence *object;
++    HRESULT hr;
++
++    TRACE("iface %p, initial_value %#I64x, flags %#x, iid %s, fence %p.\n", iface, initial_value,
+             flags, debugstr_guid(iid), fence);
+ 
+-    return E_NOTIMPL;
++    if (FAILED(hr = d3d11_fence_create(device, initial_value, flags, &object)))
++        return hr;
++    hr = ID3D11Fence_QueryInterface(object, iid, fence);
++    ID3D11Fence_Release(object);
++    return hr;
+ }
+ 
+ static const struct ID3D11Device5Vtbl d3d11_device_vtbl =
+@@ -5542,6 +5693,45 @@ static inline struct d3d_device *impl_from_IUnknown(IUnknown *iface)
+     return CONTAINING_RECORD(iface, struct d3d_device, IUnknown_inner);
+ }
+ 
++/* Undocumented interface QI'd by Windows.UI.Xaml CD3D11DeviceInstance::EnsureResources
++ * on the ID3D11Device. Vtable slot 3 is called with 1 and the HRESULT is checked. */
++static const GUID IID_d3d11_xaml_device =
++    {0xf898b024, 0xb5c8, 0x42cd, {0xa1, 0x4f, 0xac, 0x5a, 0xdb, 0xf4, 0xbe, 0x22}};
++
++static inline struct d3d_device *impl_from_xaml_d3d(IUnknown *iface)
++{
++    return CONTAINING_RECORD(iface, struct d3d_device, xaml_d3d_iface);
++}
++
++static HRESULT STDMETHODCALLTYPE d3d11_xaml_device_QueryInterface(IUnknown *iface, REFIID iid, void **out)
++{
++    return IUnknown_QueryInterface(impl_from_xaml_d3d(iface)->outer_unk, iid, out);
++}
++
++static ULONG STDMETHODCALLTYPE d3d11_xaml_device_AddRef(IUnknown *iface)
++{
++    return IUnknown_AddRef(impl_from_xaml_d3d(iface)->outer_unk);
++}
++
++static ULONG STDMETHODCALLTYPE d3d11_xaml_device_Release(IUnknown *iface)
++{
++    return IUnknown_Release(impl_from_xaml_d3d(iface)->outer_unk);
++}
++
++static HRESULT WINAPI d3d11_xaml_device_enable(IUnknown *iface, DWORD arg)
++{
++    FIXME("iface %p, arg %#lx stub.\n", iface, arg);
++    return S_OK;
++}
++
++static const void *d3d11_xaml_device_vtbl[] =
++{
++    d3d11_xaml_device_QueryInterface,
++    d3d11_xaml_device_AddRef,
++    d3d11_xaml_device_Release,
++    d3d11_xaml_device_enable,
++};
++
+ static HRESULT STDMETHODCALLTYPE d3d_device_inner_QueryInterface(IUnknown *iface, REFIID riid, void **out)
+ {
+     struct d3d_device *device = impl_from_IUnknown(iface);
+@@ -5576,6 +5766,14 @@ static HRESULT STDMETHODCALLTYPE d3d_device_inner_QueryInterface(IUnknown *iface
+     {
+         *out = &device->ID3D11VideoDevice1_iface;
+     }
++    else if (IsEqualGUID(riid, &IID_ID3D11Multithread))
++    {
++        *out = &device->immediate_context.ID3D11Multithread_iface;
++    }
++    else if (IsEqualGUID(riid, &IID_d3d11_xaml_device))
++    {
++        *out = &device->xaml_d3d_iface;
++    }
+     else
+     {
+         WARN("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(riid));
+@@ -5607,6 +5805,7 @@ static ULONG STDMETHODCALLTYPE d3d_device_inner_Release(IUnknown *iface)
+ 
+     if (!refcount)
+     {
++        TRACE_(d3dperf)("device %p destroyed, thread %04lx.\n", device, GetCurrentThreadId());
+         if (device->state)
+             d3d_device_context_state_private_release(device->state);
+         for (i = 0; i < device->context_state_count; ++i)
+@@ -6428,11 +6627,19 @@ static void STDMETHODCALLTYPE d3d10_device_IAGetVertexBuffers(ID3D10Device1 *ifa
+     {
+         struct wined3d_buffer *wined3d_buffer = NULL;
+         struct d3d_buffer *buffer_impl;
++        unsigned int offset = 0, stride = 0;
+ 
++        /* each of buffers, strides and offsets is optional */
+         if (FAILED(wined3d_device_context_get_stream_source(device->immediate_context.wined3d_context, start_slot + i,
+-                &wined3d_buffer, &offsets[i], &strides[i])))
++                &wined3d_buffer, &offset, &stride)))
+             ERR("Failed to get vertex buffer.\n");
++        if (strides)
++            strides[i] = stride;
++        if (offsets)
++            offsets[i] = offset;
+ 
++        if (!buffers)
++            continue;
+         if (!wined3d_buffer)
+         {
+             buffers[i] = NULL;
+@@ -7523,9 +7730,11 @@ static HRESULT STDMETHODCALLTYPE d3d10_device_CheckCounter(ID3D10Device1 *iface,
+ 
+ static UINT STDMETHODCALLTYPE d3d10_device_GetCreationFlags(ID3D10Device1 *iface)
+ {
+-    FIXME("iface %p stub!\n", iface);
++    struct d3d_device *device = impl_from_ID3D10Device(iface);
+ 
+-    return 0;
++    TRACE("iface %p.\n", iface);
++
++    return device->create_flags;
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d3d10_device_OpenSharedResource(ID3D10Device1 *iface,
+@@ -7792,9 +8001,21 @@ static HRESULT STDMETHODCALLTYPE d3d11_video_device_CreateVideoDecoder(ID3D11Vid
+ static HRESULT STDMETHODCALLTYPE d3d11_video_device_CreateVideoProcessor(ID3D11VideoDevice1 *iface,
+         ID3D11VideoProcessorEnumerator *enumerator, UINT rate_conversion_index, ID3D11VideoProcessor **processor)
+ {
+-    FIXME("iface %p, enumerator %p, rate_conversion_index %u, processor %p, stub!\n",
++    struct d3d_device *device = impl_from_ID3D11VideoDevice1(iface);
++    struct d3d_video_processor *object;
++    HRESULT hr;
++
++    TRACE("iface %p, enumerator %p, rate_conversion_index %u, processor %p.\n",
+             iface, enumerator, rate_conversion_index, processor);
+-    return E_NOTIMPL;
++
++    *processor = NULL;
++    if (rate_conversion_index)
++        return E_INVALIDARG;
++    if (FAILED(hr = d3d_video_processor_create(device, enumerator, &object)))
++        return hr;
++
++    *processor = &object->ID3D11VideoProcessor_iface;
++    return S_OK;
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d3d11_video_device_CreateAuthenticatedChannel(ID3D11VideoDevice1 *iface,
+@@ -7839,23 +8060,60 @@ static HRESULT STDMETHODCALLTYPE d3d11_video_device_CreateVideoProcessorInputVie
+         ID3D11VideoDevice1 *iface, ID3D11Resource *resource, ID3D11VideoProcessorEnumerator *enumerator,
+         const D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC *desc, ID3D11VideoProcessorInputView **view)
+ {
+-    FIXME("iface %p, resource %p, enumerator %p, desc %p, view %p, stub!\n", iface, resource, enumerator, desc, view);
+-    return E_NOTIMPL;
++    struct d3d_device *device = impl_from_ID3D11VideoDevice1(iface);
++    struct d3d_video_processor_view *object;
++    HRESULT hr;
++
++    TRACE("iface %p, resource %p, enumerator %p, desc %p, view %p.\n", iface, resource, enumerator, desc, view);
++
++    *view = NULL;
++    if (!desc)
++        return E_INVALIDARG;
++    if (FAILED(hr = d3d_video_processor_view_create(device, resource, desc, NULL, &object)))
++        return hr;
++
++    *view = &object->ID3D11VideoProcessorInputView_iface;
++    return S_OK;
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d3d11_video_device_CreateVideoProcessorOutputView(
+         ID3D11VideoDevice1 *iface, ID3D11Resource *resource, ID3D11VideoProcessorEnumerator *enumerator,
+         const D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC *desc, ID3D11VideoProcessorOutputView **view)
+ {
+-    FIXME("iface %p, resource %p, enumerator %p, desc %p, view %p, stub!\n", iface, resource, enumerator, desc, view);
+-    return E_NOTIMPL;
++    struct d3d_device *device = impl_from_ID3D11VideoDevice1(iface);
++    struct d3d_video_processor_view *object;
++    HRESULT hr;
++
++    TRACE("iface %p, resource %p, enumerator %p, desc %p, view %p.\n", iface, resource, enumerator, desc, view);
++
++    *view = NULL;
++    if (!desc)
++        return E_INVALIDARG;
++    if (FAILED(hr = d3d_video_processor_view_create(device, resource, NULL, desc, &object)))
++        return hr;
++
++    *view = &object->ID3D11VideoProcessorOutputView_iface;
++    return S_OK;
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d3d11_video_device_CreateVideoProcessorEnumerator(ID3D11VideoDevice1 *iface,
+         const D3D11_VIDEO_PROCESSOR_CONTENT_DESC *desc, ID3D11VideoProcessorEnumerator **enumerator)
+ {
+-    FIXME("iface %p, desc %p, enumerator %p, stub!\n", iface, desc, enumerator);
+-    return E_NOTIMPL;
++    struct d3d_device *device = impl_from_ID3D11VideoDevice1(iface);
++    struct d3d_video_processor_enum *object;
++    HRESULT hr;
++
++    TRACE("iface %p, desc %p, enumerator %p.\n", iface, desc, enumerator);
++
++    *enumerator = NULL;
++    if (!desc)
++        return E_INVALIDARG;
++
++    if (FAILED(hr = d3d_video_processor_enum_create(device, desc, &object)))
++        return hr;
++
++    *enumerator = &object->ID3D11VideoProcessorEnumerator_iface;
++    return S_OK;
+ }
+ 
+ static UINT STDMETHODCALLTYPE d3d11_video_device_GetVideoDecoderProfileCount(ID3D11VideoDevice1 *iface)
+@@ -8192,6 +8450,7 @@ void d3d_device_init(struct d3d_device *device, void *outer_unknown)
+     device->ID3D10Device1_iface.lpVtbl = &d3d10_device1_vtbl;
+     device->ID3D10Multithread_iface.lpVtbl = &d3d10_multithread_vtbl;
+     device->ID3D11VideoDevice1_iface.lpVtbl = &d3d11_video_device1_vtbl;
++    device->xaml_d3d_iface.lpVtbl = (const IUnknownVtbl *)d3d11_xaml_device_vtbl;
+     device->IWineDXGIDeviceParent_iface.lpVtbl = &d3d_dxgi_device_parent_vtbl;
+     device->device_parent.ops = &d3d_wined3d_device_parent_ops;
+     device->refcount = 1;
+diff --git a/dlls/d3d11/fence.c b/dlls/d3d11/fence.c
+new file mode 100644
+index 00000000..af59380a
+--- /dev/null
++++ b/dlls/d3d11/fence.c
+@@ -0,0 +1,295 @@
++/*
++ * Copyright 2026 Bobby Kircher
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "d3d11_private.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(d3d11);
++
++/* ID3D11Fence. A fence's value only ever moves through ID3D11DeviceContext4::Signal on the
++ * immediate context, and d3d11_fence_signal() is called once the GPU work submitted before the
++ * Signal has completed, so the value the CPU sees never runs ahead of the GPU. Waiters registered
++ * through SetEventOnCompletion are released as soon as the value reaches theirs. */
++
++struct d3d11_fence_waiter
++{
++    UINT64 value;
++    HANDLE event;
++};
++
++struct d3d11_fence
++{
++    ID3D11Fence ID3D11Fence_iface;
++    LONG refcount;
++
++    struct wined3d_private_store private_store;
++    ID3D11Device5 *device;
++
++    CRITICAL_SECTION cs;
++    UINT64 value;
++    struct d3d11_fence_waiter *waiters;
++    SIZE_T waiter_count, waiter_capacity;
++};
++
++static const struct ID3D11FenceVtbl d3d11_fence_vtbl;
++
++static inline struct d3d11_fence *impl_from_ID3D11Fence(ID3D11Fence *iface)
++{
++    return CONTAINING_RECORD(iface, struct d3d11_fence, ID3D11Fence_iface);
++}
++
++static struct d3d11_fence *unsafe_impl_from_ID3D11Fence(ID3D11Fence *iface)
++{
++    if (!iface)
++        return NULL;
++    if (iface->lpVtbl != &d3d11_fence_vtbl)
++    {
++        WARN("Fence %p is not ours.\n", iface);
++        return NULL;
++    }
++    return impl_from_ID3D11Fence(iface);
++}
++
++static HRESULT STDMETHODCALLTYPE d3d11_fence_QueryInterface(ID3D11Fence *iface, REFIID riid, void **object)
++{
++    TRACE("iface %p, riid %s, object %p.\n", iface, debugstr_guid(riid), object);
++
++    if (IsEqualGUID(riid, &IID_ID3D11Fence)
++            || IsEqualGUID(riid, &IID_ID3D11DeviceChild)
++            || IsEqualGUID(riid, &IID_IUnknown))
++    {
++        ID3D11Fence_AddRef(*object = iface);
++        return S_OK;
++    }
++
++    WARN("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(riid));
++
++    *object = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG STDMETHODCALLTYPE d3d11_fence_AddRef(ID3D11Fence *iface)
++{
++    struct d3d11_fence *fence = impl_from_ID3D11Fence(iface);
++    ULONG refcount = InterlockedIncrement(&fence->refcount);
++
++    TRACE("%p increasing refcount to %lu.\n", fence, refcount);
++
++    return refcount;
++}
++
++static ULONG STDMETHODCALLTYPE d3d11_fence_Release(ID3D11Fence *iface)
++{
++    struct d3d11_fence *fence = impl_from_ID3D11Fence(iface);
++    ULONG refcount = InterlockedDecrement(&fence->refcount);
++
++    TRACE("%p decreasing refcount to %lu.\n", fence, refcount);
++
++    if (!refcount)
++    {
++        ID3D11Device5 *device = fence->device;
++
++        free(fence->waiters);
++        fence->cs.DebugInfo->Spare[0] = 0;
++        DeleteCriticalSection(&fence->cs);
++        wined3d_private_store_cleanup(&fence->private_store);
++        free(fence);
++        ID3D11Device5_Release(device);
++    }
++
++    return refcount;
++}
++
++static void STDMETHODCALLTYPE d3d11_fence_GetDevice(ID3D11Fence *iface, ID3D11Device **device)
++{
++    struct d3d11_fence *fence = impl_from_ID3D11Fence(iface);
++
++    TRACE("iface %p, device %p.\n", iface, device);
++
++    ID3D11Device_AddRef(*device = (ID3D11Device *)fence->device);
++}
++
++static HRESULT STDMETHODCALLTYPE d3d11_fence_GetPrivateData(ID3D11Fence *iface,
++        REFGUID guid, UINT *data_size, void *data)
++{
++    struct d3d11_fence *fence = impl_from_ID3D11Fence(iface);
++
++    TRACE("iface %p, guid %s, data_size %p, data %p.\n", iface, debugstr_guid(guid), data_size, data);
++
++    return d3d_get_private_data(&fence->private_store, guid, data_size, data);
++}
++
++static HRESULT STDMETHODCALLTYPE d3d11_fence_SetPrivateData(ID3D11Fence *iface,
++        REFGUID guid, UINT data_size, const void *data)
++{
++    struct d3d11_fence *fence = impl_from_ID3D11Fence(iface);
++
++    TRACE("iface %p, guid %s, data_size %u, data %p.\n", iface, debugstr_guid(guid), data_size, data);
++
++    return d3d_set_private_data(&fence->private_store, guid, data_size, data);
++}
++
++static HRESULT STDMETHODCALLTYPE d3d11_fence_SetPrivateDataInterface(ID3D11Fence *iface,
++        REFGUID guid, const IUnknown *data)
++{
++    struct d3d11_fence *fence = impl_from_ID3D11Fence(iface);
++
++    TRACE("iface %p, guid %s, data %p.\n", iface, debugstr_guid(guid), data);
++
++    return d3d_set_private_data_interface(&fence->private_store, guid, data);
++}
++
++static HRESULT STDMETHODCALLTYPE d3d11_fence_CreateSharedHandle(ID3D11Fence *iface,
++        const SECURITY_ATTRIBUTES *attributes, DWORD access, const WCHAR *name, HANDLE *handle)
++{
++    FIXME("iface %p, attributes %p, access %#lx, name %s, handle %p stub!\n",
++            iface, attributes, access, debugstr_w(name), handle);
++
++    return E_NOTIMPL;
++}
++
++static UINT64 STDMETHODCALLTYPE d3d11_fence_GetCompletedValue(ID3D11Fence *iface)
++{
++    struct d3d11_fence *fence = impl_from_ID3D11Fence(iface);
++    UINT64 value;
++
++    TRACE("iface %p.\n", iface);
++
++    EnterCriticalSection(&fence->cs);
++    value = fence->value;
++    LeaveCriticalSection(&fence->cs);
++
++    return value;
++}
++
++static HRESULT STDMETHODCALLTYPE d3d11_fence_SetEventOnCompletion(ID3D11Fence *iface,
++        UINT64 value, HANDLE event)
++{
++    struct d3d11_fence *fence = impl_from_ID3D11Fence(iface);
++    struct d3d11_fence_waiter *waiter;
++
++    TRACE("iface %p, value %#I64x, event %p.\n", iface, value, event);
++
++    /* Unlike D3D12, a D3D11 fence requires an event. */
++    if (!event)
++        return E_INVALIDARG;
++
++    EnterCriticalSection(&fence->cs);
++    if (fence->value >= value)
++    {
++        LeaveCriticalSection(&fence->cs);
++        SetEvent(event);
++        return S_OK;
++    }
++    if (fence->waiter_count == fence->waiter_capacity)
++    {
++        SIZE_T capacity = max(4, fence->waiter_capacity * 2);
++        struct d3d11_fence_waiter *waiters;
++
++        if (!(waiters = realloc(fence->waiters, capacity * sizeof(*waiters))))
++        {
++            LeaveCriticalSection(&fence->cs);
++            return E_OUTOFMEMORY;
++        }
++        fence->waiters = waiters;
++        fence->waiter_capacity = capacity;
++    }
++    waiter = &fence->waiters[fence->waiter_count++];
++    waiter->value = value;
++    waiter->event = event;
++    LeaveCriticalSection(&fence->cs);
++
++    return S_OK;
++}
++
++static const struct ID3D11FenceVtbl d3d11_fence_vtbl =
++{
++    /* IUnknown methods */
++    d3d11_fence_QueryInterface,
++    d3d11_fence_AddRef,
++    d3d11_fence_Release,
++    /* ID3D11DeviceChild methods */
++    d3d11_fence_GetDevice,
++    d3d11_fence_GetPrivateData,
++    d3d11_fence_SetPrivateData,
++    d3d11_fence_SetPrivateDataInterface,
++    /* ID3D11Fence methods */
++    d3d11_fence_CreateSharedHandle,
++    d3d11_fence_GetCompletedValue,
++    d3d11_fence_SetEventOnCompletion,
++};
++
++HRESULT d3d11_fence_create(struct d3d_device *device, UINT64 initial_value, D3D11_FENCE_FLAG flags,
++        ID3D11Fence **out)
++{
++    struct d3d11_fence *fence;
++
++    if (flags & ~D3D11_FENCE_FLAG_NONE)
++        FIXME("Ignoring flags %#x.\n", flags);
++
++    if (!(fence = calloc(1, sizeof(*fence))))
++        return E_OUTOFMEMORY;
++
++    fence->ID3D11Fence_iface.lpVtbl = &d3d11_fence_vtbl;
++    fence->refcount = 1;
++    wined3d_private_store_init(&fence->private_store);
++    ID3D11Device5_AddRef(fence->device = &device->ID3D11Device5_iface);
++    InitializeCriticalSectionEx(&fence->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO);
++    fence->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": d3d11_fence.cs");
++    fence->value = initial_value;
++
++    TRACE("Created fence %p, initial value %#I64x.\n", fence, initial_value);
++    *out = &fence->ID3D11Fence_iface;
++    return S_OK;
++}
++
++/* The GPU has reached a Signal(fence, value): publish the value and release the waiters it
++ * satisfies. Fence values are monotonic, so a smaller value never moves one back. */
++HRESULT d3d11_fence_signal(ID3D11Fence *iface, UINT64 value)
++{
++    struct d3d11_fence *fence = unsafe_impl_from_ID3D11Fence(iface);
++    SIZE_T i = 0;
++
++    if (!fence)
++        return E_INVALIDARG;
++
++    EnterCriticalSection(&fence->cs);
++    if (value > fence->value)
++        fence->value = value;
++    while (i < fence->waiter_count)
++    {
++        if (fence->waiters[i].value <= fence->value)
++        {
++            SetEvent(fence->waiters[i].event);
++            fence->waiters[i] = fence->waiters[--fence->waiter_count];
++        }
++        else
++        {
++            ++i;
++        }
++    }
++    LeaveCriticalSection(&fence->cs);
++
++    return S_OK;
++}
++
++UINT64 d3d11_fence_value(ID3D11Fence *iface)
++{
++    struct d3d11_fence *fence = unsafe_impl_from_ID3D11Fence(iface);
++
++    return fence ? d3d11_fence_GetCompletedValue(iface) : 0;
++}
+diff --git a/dlls/d3d11/texture.c b/dlls/d3d11/texture.c
+index 4f14cabd..8e39ad0b 100644
+--- a/dlls/d3d11/texture.c
++++ b/dlls/d3d11/texture.c
+@@ -517,6 +517,7 @@ static HRESULT STDMETHODCALLTYPE d3d11_texture2d_QueryInterface(ID3D11Texture2D
+     TRACE("iface %p, riid %s, object %p.\n", iface, debugstr_guid(riid), object);
+ 
+     if (IsEqualGUID(riid, &IID_ID3D11Texture2D)
++            || IsEqualGUID(riid, &IID_ID3D11Texture2D1)
+             || IsEqualGUID(riid, &IID_ID3D11Resource)
+             || IsEqualGUID(riid, &IID_ID3D11DeviceChild)
+             || IsEqualGUID(riid, &IID_IUnknown))
+@@ -694,8 +695,27 @@ static void STDMETHODCALLTYPE d3d11_texture2d_GetDesc(ID3D11Texture2D *iface, D3
+     desc->SampleDesc.Quality = wined3d_desc.multisample_quality;
+ }
+ 
+-static const struct ID3D11Texture2DVtbl d3d11_texture2d_vtbl =
++/* ID3D11Texture2D1 */
++static void STDMETHODCALLTYPE d3d11_texture2d_GetDesc1(ID3D11Texture2D *iface, D3D11_TEXTURE2D_DESC1 *desc)
+ {
++    D3D11_TEXTURE2D_DESC desc0;
++
++    TRACE("iface %p, desc %p.\n", iface, desc);
++
++    d3d11_texture2d_GetDesc(iface, &desc0);
++    memcpy(desc, &desc0, sizeof(desc0));
++    desc->TextureLayout = D3D11_TEXTURE_LAYOUT_UNDEFINED;
++}
++
++/* The vtable carries ID3D11Texture2D1's extra slot; the interface pointer stays an ID3D11Texture2D. */
++static const struct
++{
++    struct ID3D11Texture2DVtbl base;
++    void (STDMETHODCALLTYPE *GetDesc1)(ID3D11Texture2D *iface, D3D11_TEXTURE2D_DESC1 *desc);
++}
++d3d11_texture2d1_vtbl =
++{
++    {
+     /* IUnknown methods */
+     d3d11_texture2d_QueryInterface,
+     d3d11_texture2d_AddRef,
+@@ -711,7 +731,11 @@ static const struct ID3D11Texture2DVtbl d3d11_texture2d_vtbl =
+     d3d11_texture2d_GetEvictionPriority,
+     /* ID3D11Texture2D methods */
+     d3d11_texture2d_GetDesc,
++    },
++    /* ID3D11Texture2D1 methods */
++    d3d11_texture2d_GetDesc1,
+ };
++#define d3d11_texture2d_vtbl d3d11_texture2d1_vtbl.base
+ 
+ struct d3d_texture2d *unsafe_impl_from_ID3D11Texture2D(ID3D11Texture2D *iface)
+ {
+@@ -1019,7 +1043,9 @@ HRESULT d3d_texture2d_create(struct d3d_device *device, const D3D11_TEXTURE2D_DE
+                 desc->ArraySize, levels, flags, (struct wined3d_sub_resource_data *)data,
+                 texture, &d3d_texture2d_wined3d_parent_ops, &texture->wined3d_texture)))
+         {
+-            WARN("Failed to create wined3d texture, hr %#lx.\n", hr);
++            WARN("Failed to create wined3d texture, hr %#lx: %ux%u, format %#x, %u levels, %u layers, usage %#x, "
++                    "bind %#x, cpu %#x, misc %#x.\n", hr, desc->Width, desc->Height, desc->Format, desc->MipLevels,
++                    desc->ArraySize, desc->Usage, desc->BindFlags, desc->CPUAccessFlags, desc->MiscFlags);
+             free(texture);
+             wined3d_mutex_unlock();
+             if (hr == WINED3DERR_NOTAVAILABLE || hr == WINED3DERR_INVALIDCALL)
+diff --git a/dlls/d3d11/videoproc.c b/dlls/d3d11/videoproc.c
+new file mode 100644
+index 00000000..da74a528
+--- /dev/null
++++ b/dlls/d3d11/videoproc.c
+@@ -0,0 +1,846 @@
++/*
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/*
++ * D3D11 video processing: the enumerator, the processor, its input and output views, and VideoProcessorBlt.
++ *
++ * Games that decode video through a Source Reader with a DXGI device manager get NV12 textures and convert them
++ * with VideoProcessorBlt; on Windows every GPU has a video processor, so they do not check for one. A UWP
++ * game seen drawing its movies this way dereferences the output texture whether or not the Blt worked.
++ *
++ * The Blt runs on the CPU through the immediate context: the input subresource is copied to a staging texture and
++ * mapped, converted (NV12 or 8-bit RGB, nearest-neighbour scaling, BT.601 below 720 lines and BT.709 from there,
++ * studio range), and uploaded to the output with UpdateSubresource. That is enough for full-motion video at game
++ * resolutions. Not handled: deinterlacing, filters, alpha, the background colour, colour space and rotation state,
++ * and more than one stream.
++ */
++
++#include "d3d11_private.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(d3d11);
++
++/* ---- ID3D11VideoProcessorEnumerator ---- */
++
++static struct d3d_video_processor_enum *impl_from_ID3D11VideoProcessorEnumerator(ID3D11VideoProcessorEnumerator *iface)
++{
++    return CONTAINING_RECORD(iface, struct d3d_video_processor_enum, ID3D11VideoProcessorEnumerator_iface);
++}
++
++static HRESULT STDMETHODCALLTYPE d3d11_video_processor_enum_QueryInterface(ID3D11VideoProcessorEnumerator *iface,
++        REFIID riid, void **object)
++{
++    TRACE("iface %p, riid %s, object %p.\n", iface, debugstr_guid(riid), object);
++
++    if (IsEqualGUID(riid, &IID_ID3D11VideoProcessorEnumerator)
++            || IsEqualGUID(riid, &IID_ID3D11DeviceChild)
++            || IsEqualGUID(riid, &IID_IUnknown))
++    {
++        ID3D11VideoProcessorEnumerator_AddRef(iface);
++        *object = iface;
++        return S_OK;
++    }
++
++    WARN("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(riid));
++
++    *object = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG STDMETHODCALLTYPE d3d11_video_processor_enum_AddRef(ID3D11VideoProcessorEnumerator *iface)
++{
++    struct d3d_video_processor_enum *e = impl_from_ID3D11VideoProcessorEnumerator(iface);
++    ULONG refcount = InterlockedIncrement(&e->refcount);
++
++    TRACE("%p increasing refcount to %lu.\n", e, refcount);
++
++    return refcount;
++}
++
++static ULONG STDMETHODCALLTYPE d3d11_video_processor_enum_Release(ID3D11VideoProcessorEnumerator *iface)
++{
++    struct d3d_video_processor_enum *e = impl_from_ID3D11VideoProcessorEnumerator(iface);
++    ULONG refcount = InterlockedDecrement(&e->refcount);
++
++    TRACE("%p decreasing refcount to %lu.\n", e, refcount);
++
++    if (!refcount)
++    {
++        ID3D11Device5_Release(&e->device->ID3D11Device5_iface);
++        wined3d_private_store_cleanup(&e->private_store);
++        free(e);
++    }
++
++    return refcount;
++}
++
++static void STDMETHODCALLTYPE d3d11_video_processor_enum_GetDevice(ID3D11VideoProcessorEnumerator *iface,
++        ID3D11Device **device)
++{
++    struct d3d_video_processor_enum *e = impl_from_ID3D11VideoProcessorEnumerator(iface);
++
++    TRACE("iface %p, device %p.\n", iface, device);
++
++    *device = (ID3D11Device *)e->device;
++    ID3D11Device_AddRef(*device);
++}
++
++static HRESULT STDMETHODCALLTYPE d3d11_video_processor_enum_GetPrivateData(ID3D11VideoProcessorEnumerator *iface,
++        REFGUID guid, UINT *data_size, void *data)
++{
++    struct d3d_video_processor_enum *e = impl_from_ID3D11VideoProcessorEnumerator(iface);
++
++    TRACE("iface %p, guid %s, data_size %p, data %p.\n", iface, debugstr_guid(guid), data_size, data);
++
++    return d3d_get_private_data(&e->private_store, guid, data_size, data);
++}
++
++static HRESULT STDMETHODCALLTYPE d3d11_video_processor_enum_SetPrivateData(ID3D11VideoProcessorEnumerator *iface,
++        REFGUID guid, UINT data_size, const void *data)
++{
++    struct d3d_video_processor_enum *e = impl_from_ID3D11VideoProcessorEnumerator(iface);
++
++    TRACE("iface %p, guid %s, data_size %u, data %p.\n", iface, debugstr_guid(guid), data_size, data);
++
++    return d3d_set_private_data(&e->private_store, guid, data_size, data);
++}
++
++static HRESULT STDMETHODCALLTYPE d3d11_video_processor_enum_SetPrivateDataInterface(
++        ID3D11VideoProcessorEnumerator *iface, REFGUID guid, const IUnknown *data)
++{
++    struct d3d_video_processor_enum *e = impl_from_ID3D11VideoProcessorEnumerator(iface);
++
++    TRACE("iface %p, guid %s, data %p.\n", iface, debugstr_guid(guid), data);
++
++    return d3d_set_private_data_interface(&e->private_store, guid, data);
++}
++
++static HRESULT STDMETHODCALLTYPE d3d11_video_processor_enum_GetVideoProcessorContentDesc(
++        ID3D11VideoProcessorEnumerator *iface, D3D11_VIDEO_PROCESSOR_CONTENT_DESC *desc)
++{
++    struct d3d_video_processor_enum *e = impl_from_ID3D11VideoProcessorEnumerator(iface);
++
++    TRACE("iface %p, desc %p.\n", iface, desc);
++
++    *desc = e->desc;
++    return S_OK;
++}
++
++static BOOL is_rgb_format(DXGI_FORMAT format)
++{
++    return format == DXGI_FORMAT_B8G8R8A8_UNORM || format == DXGI_FORMAT_B8G8R8X8_UNORM
++            || format == DXGI_FORMAT_R8G8B8A8_UNORM;
++}
++
++static HRESULT STDMETHODCALLTYPE d3d11_video_processor_enum_CheckVideoProcessorFormat(
++        ID3D11VideoProcessorEnumerator *iface, DXGI_FORMAT format, UINT *flags)
++{
++    TRACE("iface %p, format %#x, flags %p.\n", iface, format, flags);
++
++    if (!flags)
++        return E_INVALIDARG;
++
++    if (format == DXGI_FORMAT_NV12)
++        *flags = D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT;
++    else if (is_rgb_format(format))
++        *flags = D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT | D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT;
++    else
++        *flags = 0;
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE d3d11_video_processor_enum_GetVideoProcessorCaps(
++        ID3D11VideoProcessorEnumerator *iface, D3D11_VIDEO_PROCESSOR_CAPS *caps)
++{
++    TRACE("iface %p, caps %p.\n", iface, caps);
++
++    memset(caps, 0, sizeof(*caps));
++    caps->RateConversionCapsCount = 1;
++    caps->MaxInputStreams = 1;
++    caps->MaxStreamStates = 1;
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE d3d11_video_processor_enum_GetVideoProcessorRateConversionCaps(
++        ID3D11VideoProcessorEnumerator *iface, UINT type_idx, D3D11_VIDEO_PROCESSOR_RATE_CONVERSION_CAPS *caps)
++{
++    TRACE("iface %p, type_idx %u, caps %p.\n", iface, type_idx, caps);
++
++    if (type_idx)
++        return E_INVALIDARG;
++    memset(caps, 0, sizeof(*caps));
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE d3d11_video_processor_enum_GetVideoProcessorCustomRate(
++        ID3D11VideoProcessorEnumerator *iface, UINT type_idx, UINT rate_idx, D3D11_VIDEO_PROCESSOR_CUSTOM_RATE *rate)
++{
++    TRACE("iface %p, type_idx %u, rate_idx %u, rate %p: none.\n", iface, type_idx, rate_idx, rate);
++
++    return E_INVALIDARG;
++}
++
++static HRESULT STDMETHODCALLTYPE d3d11_video_processor_enum_GetVideoProcessorFilterRange(
++        ID3D11VideoProcessorEnumerator *iface, D3D11_VIDEO_PROCESSOR_FILTER filter,
++        D3D11_VIDEO_PROCESSOR_FILTER_RANGE *range)
++{
++    TRACE("iface %p, filter %#x, range %p: no filters.\n", iface, filter, range);
++
++    return E_INVALIDARG;
++}
++
++static const struct ID3D11VideoProcessorEnumeratorVtbl d3d11_video_processor_enum_vtbl =
++{
++    d3d11_video_processor_enum_QueryInterface,
++    d3d11_video_processor_enum_AddRef,
++    d3d11_video_processor_enum_Release,
++    d3d11_video_processor_enum_GetDevice,
++    d3d11_video_processor_enum_GetPrivateData,
++    d3d11_video_processor_enum_SetPrivateData,
++    d3d11_video_processor_enum_SetPrivateDataInterface,
++    d3d11_video_processor_enum_GetVideoProcessorContentDesc,
++    d3d11_video_processor_enum_CheckVideoProcessorFormat,
++    d3d11_video_processor_enum_GetVideoProcessorCaps,
++    d3d11_video_processor_enum_GetVideoProcessorRateConversionCaps,
++    d3d11_video_processor_enum_GetVideoProcessorCustomRate,
++    d3d11_video_processor_enum_GetVideoProcessorFilterRange,
++};
++
++HRESULT d3d_video_processor_enum_create(struct d3d_device *device, const D3D11_VIDEO_PROCESSOR_CONTENT_DESC *desc,
++        struct d3d_video_processor_enum **enumerator)
++{
++    struct d3d_video_processor_enum *object;
++
++    if (!(object = calloc(1, sizeof(*object))))
++        return E_OUTOFMEMORY;
++
++    object->ID3D11VideoProcessorEnumerator_iface.lpVtbl = &d3d11_video_processor_enum_vtbl;
++    object->refcount = 1;
++    object->desc = *desc;
++    wined3d_private_store_init(&object->private_store);
++    object->device = device;
++    ID3D11Device5_AddRef(&device->ID3D11Device5_iface);
++
++    TRACE("Created video processor enumerator %p, input %ux%u, output %ux%u.\n", object,
++            desc->InputWidth, desc->InputHeight, desc->OutputWidth, desc->OutputHeight);
++    *enumerator = object;
++
++    return S_OK;
++}
++
++/* ---- ID3D11VideoProcessor ---- */
++
++static struct d3d_video_processor *impl_from_ID3D11VideoProcessor(ID3D11VideoProcessor *iface)
++{
++    return CONTAINING_RECORD(iface, struct d3d_video_processor, ID3D11VideoProcessor_iface);
++}
++
++static HRESULT STDMETHODCALLTYPE d3d11_video_processor_QueryInterface(ID3D11VideoProcessor *iface,
++        REFIID riid, void **object)
++{
++    TRACE("iface %p, riid %s, object %p.\n", iface, debugstr_guid(riid), object);
++
++    if (IsEqualGUID(riid, &IID_ID3D11VideoProcessor)
++            || IsEqualGUID(riid, &IID_ID3D11DeviceChild)
++            || IsEqualGUID(riid, &IID_IUnknown))
++    {
++        ID3D11VideoProcessor_AddRef(iface);
++        *object = iface;
++        return S_OK;
++    }
++
++    WARN("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(riid));
++
++    *object = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG STDMETHODCALLTYPE d3d11_video_processor_AddRef(ID3D11VideoProcessor *iface)
++{
++    struct d3d_video_processor *processor = impl_from_ID3D11VideoProcessor(iface);
++    ULONG refcount = InterlockedIncrement(&processor->refcount);
++
++    TRACE("%p increasing refcount to %lu.\n", processor, refcount);
++
++    return refcount;
++}
++
++static ULONG STDMETHODCALLTYPE d3d11_video_processor_Release(ID3D11VideoProcessor *iface)
++{
++    struct d3d_video_processor *processor = impl_from_ID3D11VideoProcessor(iface);
++    ULONG refcount = InterlockedDecrement(&processor->refcount);
++
++    TRACE("%p decreasing refcount to %lu.\n", processor, refcount);
++
++    if (!refcount)
++    {
++        if (processor->staging)
++            ID3D11Texture2D_Release(processor->staging);
++        ID3D11Device5_Release(&processor->device->ID3D11Device5_iface);
++        wined3d_private_store_cleanup(&processor->private_store);
++        free(processor);
++    }
++
++    return refcount;
++}
++
++static void STDMETHODCALLTYPE d3d11_video_processor_GetDevice(ID3D11VideoProcessor *iface, ID3D11Device **device)
++{
++    struct d3d_video_processor *processor = impl_from_ID3D11VideoProcessor(iface);
++
++    TRACE("iface %p, device %p.\n", iface, device);
++
++    *device = (ID3D11Device *)processor->device;
++    ID3D11Device_AddRef(*device);
++}
++
++static HRESULT STDMETHODCALLTYPE d3d11_video_processor_GetPrivateData(ID3D11VideoProcessor *iface,
++        REFGUID guid, UINT *data_size, void *data)
++{
++    struct d3d_video_processor *processor = impl_from_ID3D11VideoProcessor(iface);
++
++    TRACE("iface %p, guid %s, data_size %p, data %p.\n", iface, debugstr_guid(guid), data_size, data);
++
++    return d3d_get_private_data(&processor->private_store, guid, data_size, data);
++}
++
++static HRESULT STDMETHODCALLTYPE d3d11_video_processor_SetPrivateData(ID3D11VideoProcessor *iface,
++        REFGUID guid, UINT data_size, const void *data)
++{
++    struct d3d_video_processor *processor = impl_from_ID3D11VideoProcessor(iface);
++
++    TRACE("iface %p, guid %s, data_size %u, data %p.\n", iface, debugstr_guid(guid), data_size, data);
++
++    return d3d_set_private_data(&processor->private_store, guid, data_size, data);
++}
++
++static HRESULT STDMETHODCALLTYPE d3d11_video_processor_SetPrivateDataInterface(ID3D11VideoProcessor *iface,
++        REFGUID guid, const IUnknown *data)
++{
++    struct d3d_video_processor *processor = impl_from_ID3D11VideoProcessor(iface);
++
++    TRACE("iface %p, guid %s, data %p.\n", iface, debugstr_guid(guid), data);
++
++    return d3d_set_private_data_interface(&processor->private_store, guid, data);
++}
++
++static void STDMETHODCALLTYPE d3d11_video_processor_GetContentDesc(ID3D11VideoProcessor *iface,
++        D3D11_VIDEO_PROCESSOR_CONTENT_DESC *desc)
++{
++    struct d3d_video_processor *processor = impl_from_ID3D11VideoProcessor(iface);
++
++    TRACE("iface %p, desc %p.\n", iface, desc);
++
++    *desc = processor->desc;
++}
++
++static void STDMETHODCALLTYPE d3d11_video_processor_GetRateConversionCaps(ID3D11VideoProcessor *iface,
++        D3D11_VIDEO_PROCESSOR_RATE_CONVERSION_CAPS *caps)
++{
++    TRACE("iface %p, caps %p.\n", iface, caps);
++
++    memset(caps, 0, sizeof(*caps));
++}
++
++static const struct ID3D11VideoProcessorVtbl d3d11_video_processor_vtbl =
++{
++    d3d11_video_processor_QueryInterface,
++    d3d11_video_processor_AddRef,
++    d3d11_video_processor_Release,
++    d3d11_video_processor_GetDevice,
++    d3d11_video_processor_GetPrivateData,
++    d3d11_video_processor_SetPrivateData,
++    d3d11_video_processor_SetPrivateDataInterface,
++    d3d11_video_processor_GetContentDesc,
++    d3d11_video_processor_GetRateConversionCaps,
++};
++
++HRESULT d3d_video_processor_create(struct d3d_device *device, ID3D11VideoProcessorEnumerator *enumerator,
++        struct d3d_video_processor **processor)
++{
++    struct d3d_video_processor *object;
++
++    if (!enumerator || enumerator->lpVtbl != &d3d11_video_processor_enum_vtbl)
++        return E_INVALIDARG;
++
++    if (!(object = calloc(1, sizeof(*object))))
++        return E_OUTOFMEMORY;
++
++    object->ID3D11VideoProcessor_iface.lpVtbl = &d3d11_video_processor_vtbl;
++    object->refcount = 1;
++    object->desc = impl_from_ID3D11VideoProcessorEnumerator(enumerator)->desc;
++    wined3d_private_store_init(&object->private_store);
++    object->device = device;
++    ID3D11Device5_AddRef(&device->ID3D11Device5_iface);
++
++    TRACE("Created video processor %p.\n", object);
++    *processor = object;
++
++    return S_OK;
++}
++
++static struct d3d_video_processor *unsafe_impl_from_ID3D11VideoProcessor(ID3D11VideoProcessor *iface)
++{
++    if (!iface || iface->lpVtbl != &d3d11_video_processor_vtbl)
++        return NULL;
++    return impl_from_ID3D11VideoProcessor(iface);
++}
++
++void d3d_video_processor_set_rect(ID3D11VideoProcessor *iface, enum d3d_video_processor_rect which,
++        UINT stream_idx, BOOL enable, const RECT *rect)
++{
++    struct d3d_video_processor *processor = unsafe_impl_from_ID3D11VideoProcessor(iface);
++    RECT empty = {0};
++
++    TRACE("processor %p, which %u, stream_idx %u, enable %d, rect %s.\n",
++            iface, which, stream_idx, enable, wine_dbgstr_rect(rect));
++
++    if (!processor || stream_idx)
++        return;
++    if (!rect)
++        rect = &empty;
++
++    switch (which)
++    {
++        case D3D_VIDEO_PROCESSOR_RECT_OUTPUT:
++            processor->output_rect_enabled = enable;
++            processor->output_rect = *rect;
++            break;
++        case D3D_VIDEO_PROCESSOR_RECT_SOURCE:
++            processor->src_rect_enabled = enable;
++            processor->src_rect = *rect;
++            break;
++        case D3D_VIDEO_PROCESSOR_RECT_DEST:
++            processor->dst_rect_enabled = enable;
++            processor->dst_rect = *rect;
++            break;
++    }
++}
++
++/* ---- ID3D11VideoProcessorInputView and ID3D11VideoProcessorOutputView ---- */
++
++static const struct ID3D11VideoProcessorInputViewVtbl d3d11_video_processor_input_view_vtbl;
++static const struct ID3D11VideoProcessorOutputViewVtbl d3d11_video_processor_output_view_vtbl;
++
++static struct d3d_video_processor_view *impl_from_view(void *iface)
++{
++    /* both interfaces sit at the start of the object */
++    return iface;
++}
++
++static HRESULT view_QueryInterface(struct d3d_video_processor_view *view, REFIID riid, void **object)
++{
++    TRACE("view %p, riid %s, object %p.\n", view, debugstr_guid(riid), object);
++
++    if ((view->output ? IsEqualGUID(riid, &IID_ID3D11VideoProcessorOutputView)
++                      : IsEqualGUID(riid, &IID_ID3D11VideoProcessorInputView))
++            || IsEqualGUID(riid, &IID_ID3D11View)
++            || IsEqualGUID(riid, &IID_ID3D11DeviceChild)
++            || IsEqualGUID(riid, &IID_IUnknown))
++    {
++        InterlockedIncrement(&view->refcount);
++        *object = view;
++        return S_OK;
++    }
++
++    WARN("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(riid));
++
++    *object = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG view_AddRef(struct d3d_video_processor_view *view)
++{
++    ULONG refcount = InterlockedIncrement(&view->refcount);
++
++    TRACE("%p increasing refcount to %lu.\n", view, refcount);
++
++    return refcount;
++}
++
++static ULONG view_Release(struct d3d_video_processor_view *view)
++{
++    ULONG refcount = InterlockedDecrement(&view->refcount);
++
++    TRACE("%p decreasing refcount to %lu.\n", view, refcount);
++
++    if (!refcount)
++    {
++        ID3D11Resource_Release(view->resource);
++        ID3D11Device5_Release(&view->device->ID3D11Device5_iface);
++        wined3d_private_store_cleanup(&view->private_store);
++        free(view);
++    }
++
++    return refcount;
++}
++
++static void view_GetDevice(struct d3d_video_processor_view *view, ID3D11Device **device)
++{
++    *device = (ID3D11Device *)view->device;
++    ID3D11Device_AddRef(*device);
++}
++
++static void view_GetResource(struct d3d_video_processor_view *view, ID3D11Resource **resource)
++{
++    *resource = view->resource;
++    ID3D11Resource_AddRef(*resource);
++}
++
++#define VIEW_METHODS(kind, iface_type) \
++static HRESULT STDMETHODCALLTYPE d3d11_video_processor_##kind##_view_QueryInterface(iface_type *iface, \
++        REFIID riid, void **object) \
++{ \
++    return view_QueryInterface(impl_from_view(iface), riid, object); \
++} \
++static ULONG STDMETHODCALLTYPE d3d11_video_processor_##kind##_view_AddRef(iface_type *iface) \
++{ \
++    return view_AddRef(impl_from_view(iface)); \
++} \
++static ULONG STDMETHODCALLTYPE d3d11_video_processor_##kind##_view_Release(iface_type *iface) \
++{ \
++    return view_Release(impl_from_view(iface)); \
++} \
++static void STDMETHODCALLTYPE d3d11_video_processor_##kind##_view_GetDevice(iface_type *iface, ID3D11Device **device) \
++{ \
++    view_GetDevice(impl_from_view(iface), device); \
++} \
++static HRESULT STDMETHODCALLTYPE d3d11_video_processor_##kind##_view_GetPrivateData(iface_type *iface, \
++        REFGUID guid, UINT *data_size, void *data) \
++{ \
++    return d3d_get_private_data(&impl_from_view(iface)->private_store, guid, data_size, data); \
++} \
++static HRESULT STDMETHODCALLTYPE d3d11_video_processor_##kind##_view_SetPrivateData(iface_type *iface, \
++        REFGUID guid, UINT data_size, const void *data) \
++{ \
++    return d3d_set_private_data(&impl_from_view(iface)->private_store, guid, data_size, data); \
++} \
++static HRESULT STDMETHODCALLTYPE d3d11_video_processor_##kind##_view_SetPrivateDataInterface(iface_type *iface, \
++        REFGUID guid, const IUnknown *data) \
++{ \
++    return d3d_set_private_data_interface(&impl_from_view(iface)->private_store, guid, data); \
++} \
++static void STDMETHODCALLTYPE d3d11_video_processor_##kind##_view_GetResource(iface_type *iface, \
++        ID3D11Resource **resource) \
++{ \
++    view_GetResource(impl_from_view(iface), resource); \
++}
++
++VIEW_METHODS(input, ID3D11VideoProcessorInputView)
++VIEW_METHODS(output, ID3D11VideoProcessorOutputView)
++
++static void STDMETHODCALLTYPE d3d11_video_processor_input_view_GetDesc(ID3D11VideoProcessorInputView *iface,
++        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC *desc)
++{
++    *desc = impl_from_view(iface)->input_desc;
++}
++
++static void STDMETHODCALLTYPE d3d11_video_processor_output_view_GetDesc(ID3D11VideoProcessorOutputView *iface,
++        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC *desc)
++{
++    *desc = impl_from_view(iface)->output_desc;
++}
++
++static const struct ID3D11VideoProcessorInputViewVtbl d3d11_video_processor_input_view_vtbl =
++{
++    d3d11_video_processor_input_view_QueryInterface,
++    d3d11_video_processor_input_view_AddRef,
++    d3d11_video_processor_input_view_Release,
++    d3d11_video_processor_input_view_GetDevice,
++    d3d11_video_processor_input_view_GetPrivateData,
++    d3d11_video_processor_input_view_SetPrivateData,
++    d3d11_video_processor_input_view_SetPrivateDataInterface,
++    d3d11_video_processor_input_view_GetResource,
++    d3d11_video_processor_input_view_GetDesc,
++};
++
++static const struct ID3D11VideoProcessorOutputViewVtbl d3d11_video_processor_output_view_vtbl =
++{
++    d3d11_video_processor_output_view_QueryInterface,
++    d3d11_video_processor_output_view_AddRef,
++    d3d11_video_processor_output_view_Release,
++    d3d11_video_processor_output_view_GetDevice,
++    d3d11_video_processor_output_view_GetPrivateData,
++    d3d11_video_processor_output_view_SetPrivateData,
++    d3d11_video_processor_output_view_SetPrivateDataInterface,
++    d3d11_video_processor_output_view_GetResource,
++    d3d11_video_processor_output_view_GetDesc,
++};
++
++HRESULT d3d_video_processor_view_create(struct d3d_device *device, ID3D11Resource *resource,
++        const D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC *input_desc,
++        const D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC *output_desc, struct d3d_video_processor_view **view)
++{
++    struct d3d_video_processor_view *object;
++    D3D11_RESOURCE_DIMENSION dimension;
++
++    if (!resource || (!input_desc == !output_desc))
++        return E_INVALIDARG;
++    ID3D11Resource_GetType(resource, &dimension);
++    if (dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D)
++    {
++        WARN("Resource dimension %u is not a 2D texture.\n", dimension);
++        return E_INVALIDARG;
++    }
++
++    if (!(object = calloc(1, sizeof(*object))))
++        return E_OUTOFMEMORY;
++
++    if (input_desc)
++    {
++        object->ID3D11VideoProcessorInputView_iface.lpVtbl = &d3d11_video_processor_input_view_vtbl;
++        object->input_desc = *input_desc;
++    }
++    else
++    {
++        object->ID3D11VideoProcessorOutputView_iface.lpVtbl = &d3d11_video_processor_output_view_vtbl;
++        object->output_desc = *output_desc;
++        object->output = TRUE;
++    }
++    object->refcount = 1;
++    wined3d_private_store_init(&object->private_store);
++    object->device = device;
++    ID3D11Device5_AddRef(&device->ID3D11Device5_iface);
++    object->resource = resource;
++    ID3D11Resource_AddRef(resource);
++
++    TRACE("Created video processor %s view %p.\n", object->output ? "output" : "input", object);
++    *view = object;
++
++    return S_OK;
++}
++
++static struct d3d_video_processor_view *unsafe_impl_from_view(void *iface, BOOL output)
++{
++    const void *vtbl = output ? (const void *)&d3d11_video_processor_output_view_vtbl
++                              : (const void *)&d3d11_video_processor_input_view_vtbl;
++
++    if (!iface || *(const void **)iface != vtbl)
++        return NULL;
++    return impl_from_view(iface);
++}
++
++/* ---- VideoProcessorBlt ---- */
++
++static inline UINT calc_subresource(UINT mip, UINT slice, UINT mip_levels)
++{
++    return mip + slice * mip_levels;
++}
++
++static inline BYTE clamp_byte(int v)
++{
++    return v < 0 ? 0 : v > 255 ? 255 : v;
++}
++
++static BOOL rect_is_empty(const RECT *r)
++{
++    return r->right <= r->left || r->bottom <= r->top;
++}
++
++/* d3d11 does not import user32 */
++static void set_rect(RECT *r, LONG left, LONG top, LONG right, LONG bottom)
++{
++    r->left = left;
++    r->top = top;
++    r->right = right;
++    r->bottom = bottom;
++}
++
++static void intersect_rect(RECT *dst, const RECT *a, const RECT *b)
++{
++    set_rect(dst, max(a->left, b->left), max(a->top, b->top), min(a->right, b->right), min(a->bottom, b->bottom));
++}
++
++/* the input subresource, copied to a CPU-readable texture of its own size */
++static HRESULT map_input(struct d3d_video_processor *processor, ID3D11DeviceContext *context,
++        struct d3d_video_processor_view *input, D3D11_TEXTURE2D_DESC *desc, D3D11_MAPPED_SUBRESOURCE *map)
++{
++    ID3D11Device *device = (ID3D11Device *)&processor->device->ID3D11Device5_iface;
++    UINT mip = input->input_desc.Texture2D.MipSlice, slice = input->input_desc.Texture2D.ArraySlice;
++    D3D11_TEXTURE2D_DESC staging_desc;
++    HRESULT hr;
++
++    ID3D11Texture2D_GetDesc((ID3D11Texture2D *)input->resource, desc);
++
++    staging_desc = *desc;
++    staging_desc.Width = max(1, desc->Width >> mip);
++    staging_desc.Height = max(1, desc->Height >> mip);
++    staging_desc.MipLevels = 1;
++    staging_desc.ArraySize = 1;
++    staging_desc.SampleDesc.Count = 1;
++    staging_desc.SampleDesc.Quality = 0;
++    staging_desc.Usage = D3D11_USAGE_STAGING;
++    staging_desc.BindFlags = 0;
++    staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
++    staging_desc.MiscFlags = 0;
++
++    if (processor->staging && memcmp(&processor->staging_desc, &staging_desc, sizeof(staging_desc)))
++    {
++        ID3D11Texture2D_Release(processor->staging);
++        processor->staging = NULL;
++    }
++    if (!processor->staging)
++    {
++        if (FAILED(hr = ID3D11Device_CreateTexture2D(device, &staging_desc, NULL, &processor->staging)))
++        {
++            WARN("Failed to create a staging texture, hr %#lx.\n", hr);
++            return hr;
++        }
++        processor->staging_desc = staging_desc;
++    }
++
++    ID3D11DeviceContext_CopySubresourceRegion(context, (ID3D11Resource *)processor->staging, 0, 0, 0, 0,
++            input->resource, calc_subresource(mip, slice, desc->MipLevels), NULL);
++    *desc = staging_desc;
++    return ID3D11DeviceContext_Map(context, (ID3D11Resource *)processor->staging, 0, D3D11_MAP_READ, 0, map);
++}
++
++HRESULT d3d_video_processor_blt(ID3D11DeviceContext *context, ID3D11VideoProcessor *iface,
++        ID3D11VideoProcessorOutputView *output_iface, UINT stream_count, const D3D11_VIDEO_PROCESSOR_STREAM *streams)
++{
++    struct d3d_video_processor *processor = unsafe_impl_from_ID3D11VideoProcessor(iface);
++    struct d3d_video_processor_view *output = unsafe_impl_from_view(output_iface, TRUE), *input;
++    D3D11_TEXTURE2D_DESC in_desc, out_desc;
++    RECT src, dst, target, out_bounds;
++    D3D11_MAPPED_SUBRESOURCE map;
++    int cr_r, cb_g, cr_g, cb_b;
++    UINT x, y, out_mip, out_slice;
++    BOOL bgra, nv12;
++    D3D11_BOX box;
++    BYTE *pixels;
++    HRESULT hr;
++
++    if (!processor || !output || !stream_count || !streams)
++        return E_INVALIDARG;
++    if (stream_count > 1)
++        FIXME("Ignoring %u streams after the first.\n", stream_count - 1);
++    if (!streams[0].Enable)
++        return S_OK;
++    if (!(input = unsafe_impl_from_view(streams[0].pInputSurface, FALSE)))
++        return E_INVALIDARG;
++
++    ID3D11Texture2D_GetDesc((ID3D11Texture2D *)output->resource, &out_desc);
++    if (!is_rgb_format(out_desc.Format))
++    {
++        FIXME("Unsupported output format %#x.\n", out_desc.Format);
++        return E_NOTIMPL;
++    }
++    bgra = out_desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM;
++    if (output->output_desc.ViewDimension == D3D11_VPOV_DIMENSION_TEXTURE2DARRAY)
++    {
++        out_mip = output->output_desc.Texture2DArray.MipSlice;
++        out_slice = output->output_desc.Texture2DArray.FirstArraySlice;
++    }
++    else
++    {
++        out_mip = output->output_desc.Texture2D.MipSlice;
++        out_slice = 0;
++    }
++    set_rect(&out_bounds, 0, 0, max(1, out_desc.Width >> out_mip), max(1, out_desc.Height >> out_mip));
++
++    if (FAILED(hr = map_input(processor, context, input, &in_desc, &map)))
++    {
++        WARN("Failed to read the input, hr %#lx.\n", hr);
++        return hr;
++    }
++    nv12 = in_desc.Format == DXGI_FORMAT_NV12;
++    if (!nv12 && !is_rgb_format(in_desc.Format))
++    {
++        FIXME("Unsupported input format %#x.\n", in_desc.Format);
++        ID3D11DeviceContext_Unmap(context, (ID3D11Resource *)processor->staging, 0);
++        return E_NOTIMPL;
++    }
++
++    set_rect(&src, 0, 0, in_desc.Width, in_desc.Height);
++    if (processor->src_rect_enabled)
++        intersect_rect(&src, &src, &processor->src_rect);
++    target = processor->output_rect_enabled ? processor->output_rect : out_bounds;
++    dst = processor->dst_rect_enabled ? processor->dst_rect : target;
++    intersect_rect(&dst, &dst, &target);
++    intersect_rect(&dst, &dst, &out_bounds);
++    if (rect_is_empty(&src) || rect_is_empty(&dst))
++    {
++        ID3D11DeviceContext_Unmap(context, (ID3D11Resource *)processor->staging, 0);
++        return S_OK;
++    }
++
++    /* studio-range YCbCr to RGB, coefficients scaled by 256 */
++    if (in_desc.Height >= 720)
++    {
++        cr_r = 459; cb_g = -55; cr_g = -136; cb_b = 541;   /* BT.709 */
++    }
++    else
++    {
++        cr_r = 409; cb_g = -100; cr_g = -208; cb_b = 516;  /* BT.601 */
++    }
++
++    if (!(pixels = malloc((dst.right - dst.left) * (dst.bottom - dst.top) * 4)))
++    {
++        ID3D11DeviceContext_Unmap(context, (ID3D11Resource *)processor->staging, 0);
++        return E_OUTOFMEMORY;
++    }
++
++    for (y = 0; y < dst.bottom - dst.top; ++y)
++    {
++        UINT sy = src.top + (UINT64)y * (src.bottom - src.top) / (dst.bottom - dst.top);
++        const BYTE *row = (const BYTE *)map.pData + sy * map.RowPitch;
++        const BYTE *uv_row = (const BYTE *)map.pData + map.RowPitch * (in_desc.Height + sy / 2);
++        BYTE *out = pixels + y * (dst.right - dst.left) * 4;
++
++        for (x = 0; x < dst.right - dst.left; ++x, out += 4)
++        {
++            UINT sx = src.left + (UINT64)x * (src.right - src.left) / (dst.right - dst.left);
++            BYTE r, g, b;
++
++            if (nv12)
++            {
++                int c = 298 * (row[sx] - 16), d = uv_row[sx & ~1u] - 128, e = uv_row[sx | 1u] - 128;
++
++                r = clamp_byte((c + cr_r * e + 128) >> 8);
++                g = clamp_byte((c + cb_g * d + cr_g * e + 128) >> 8);
++                b = clamp_byte((c + cb_b * d + 128) >> 8);
++            }
++            else if (in_desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM)
++            {
++                r = row[sx * 4]; g = row[sx * 4 + 1]; b = row[sx * 4 + 2];
++            }
++            else
++            {
++                b = row[sx * 4]; g = row[sx * 4 + 1]; r = row[sx * 4 + 2];
++            }
++
++            out[0] = bgra ? b : r;
++            out[1] = g;
++            out[2] = bgra ? r : b;
++            out[3] = 0xff;
++        }
++    }
++    ID3D11DeviceContext_Unmap(context, (ID3D11Resource *)processor->staging, 0);
++
++    box.left = dst.left;
++    box.top = dst.top;
++    box.right = dst.right;
++    box.bottom = dst.bottom;
++    box.front = 0;
++    box.back = 1;
++    ID3D11DeviceContext_UpdateSubresource(context, output->resource,
++            calc_subresource(out_mip, out_slice, out_desc.MipLevels), &box, pixels, (dst.right - dst.left) * 4, 0);
++    free(pixels);
++
++    TRACE("Converted %s %s to %s.\n", nv12 ? "NV12" : "RGB", wine_dbgstr_rect(&src), wine_dbgstr_rect(&dst));
++    return S_OK;
++}
+diff --git a/dlls/d3d11/view.c b/dlls/d3d11/view.c
+index 907b0177..11541a93 100644
+--- a/dlls/d3d11/view.c
++++ b/dlls/d3d11/view.c
+@@ -1366,6 +1366,7 @@ static HRESULT STDMETHODCALLTYPE d3d11_rendertarget_view_QueryInterface(ID3D11Re
+     TRACE("iface %p, riid %s, object %p.\n", iface, debugstr_guid(riid), object);
+ 
+     if (IsEqualGUID(riid, &IID_ID3D11RenderTargetView)
++            || IsEqualGUID(riid, &IID_ID3D11RenderTargetView1)
+             || IsEqualGUID(riid, &IID_ID3D11View)
+             || IsEqualGUID(riid, &IID_ID3D11DeviceChild)
+             || IsEqualGUID(riid, &IID_IUnknown))
+@@ -1485,8 +1486,42 @@ static void STDMETHODCALLTYPE d3d11_rendertarget_view_GetDesc(ID3D11RenderTarget
+     *desc = view->desc;
+ }
+ 
+-static const struct ID3D11RenderTargetViewVtbl d3d11_rendertarget_view_vtbl =
++/* ID3D11RenderTargetView1 */
++static void STDMETHODCALLTYPE d3d11_rendertarget_view_GetDesc1(ID3D11RenderTargetView *iface,
++        D3D11_RENDER_TARGET_VIEW_DESC1 *desc)
+ {
++    struct d3d_rendertarget_view *view = impl_from_ID3D11RenderTargetView(iface);
++
++    TRACE("iface %p, desc %p.\n", iface, desc);
++
++    memset(desc, 0, sizeof(*desc));
++    desc->Format = view->desc.Format;
++    desc->ViewDimension = view->desc.ViewDimension;
++    switch (view->desc.ViewDimension)
++    {
++        case D3D11_RTV_DIMENSION_TEXTURE2D:
++            desc->Texture2D.MipSlice = view->desc.Texture2D.MipSlice;
++            break;
++        case D3D11_RTV_DIMENSION_TEXTURE2DARRAY:
++            desc->Texture2DArray.MipSlice = view->desc.Texture2DArray.MipSlice;
++            desc->Texture2DArray.FirstArraySlice = view->desc.Texture2DArray.FirstArraySlice;
++            desc->Texture2DArray.ArraySize = view->desc.Texture2DArray.ArraySize;
++            break;
++        default:
++            memcpy(&desc->Buffer, &view->desc.Buffer, sizeof(view->desc) - offsetof(D3D11_RENDER_TARGET_VIEW_DESC, Buffer));
++            break;
++    }
++}
++
++/* The vtable carries ID3D11RenderTargetView1's extra slot; the interface pointer stays an ID3D11RenderTargetView. */
++static const struct
++{
++    struct ID3D11RenderTargetViewVtbl base;
++    void (STDMETHODCALLTYPE *GetDesc1)(ID3D11RenderTargetView *iface, D3D11_RENDER_TARGET_VIEW_DESC1 *desc);
++}
++d3d11_rendertarget_view1_vtbl =
++{
++    {
+     /* IUnknown methods */
+     d3d11_rendertarget_view_QueryInterface,
+     d3d11_rendertarget_view_AddRef,
+@@ -1500,7 +1535,10 @@ static const struct ID3D11RenderTargetViewVtbl d3d11_rendertarget_view_vtbl =
+     d3d11_rendertarget_view_GetResource,
+     /* ID3D11RenderTargetView methods */
+     d3d11_rendertarget_view_GetDesc,
++    },
++    d3d11_rendertarget_view_GetDesc1,
+ };
++#define d3d11_rendertarget_view_vtbl d3d11_rendertarget_view1_vtbl.base
+ 
+ /* ID3D10RenderTargetView methods */
+ 

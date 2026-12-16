@@ -1,0 +1,95 @@
+diff --git a/dlls/wininet/internet.c b/dlls/wininet/internet.c
+index 210301b6..4bc6eacd 100644
+--- a/dlls/wininet/internet.c
++++ b/dlls/wininet/internet.c
+@@ -3168,10 +3168,27 @@ DWORD INET_QueryOption(object_header_t *hdr, DWORD option, void *buffer, DWORD *
+         *size = sizeof(DWORD);
+         return ERROR_INTERNET_INCORRECT_HANDLE_TYPE;
+ 
++    /* Global settings, but Windows answers them on any handle too: Windows.Web.Http reads the
++     * limit from each connection handle and dropped the connection when this failed. */
+     case INTERNET_OPTION_MAX_CONNS_PER_SERVER:
+     case INTERNET_OPTION_MAX_CONNS_PER_1_0_SERVER:
+-        WARN("Called on global option %lu\n", option);
+-        return ERROR_INTERNET_INVALID_OPERATION;
++        TRACE("global option %lu on handle %p\n", option, hdr);
++        if (*size < sizeof(ULONG))
++            return ERROR_INSUFFICIENT_BUFFER;
++        *(ULONG *)buffer = option == INTERNET_OPTION_MAX_CONNS_PER_SERVER ? max_conns : max_1_0_conns;
++        *size = sizeof(ULONG);
++        return ERROR_SUCCESS;
++
++    /* Which protocol the request actually went over. We only speak HTTP/1.x, so no
++     * HTTP_PROTOCOL_FLAG_HTTP2. Windows.Web.Http asks on every response and fails the request
++     * when this errors, after the server has already answered. */
++    case INTERNET_OPTION_HTTP_PROTOCOL_USED:
++        TRACE("INTERNET_OPTION_HTTP_PROTOCOL_USED on handle %p\n", hdr);
++        if (*size < sizeof(DWORD))
++            return ERROR_INSUFFICIENT_BUFFER;
++        *(DWORD *)buffer = 0;
++        *size = sizeof(DWORD);
++        return ERROR_SUCCESS;
+ 
+     case INTERNET_OPTION_CONNECT_TIMEOUT:
+         TRACE("INTERNET_OPTION_CONNECT_TIMEOUT\n");
+@@ -3305,10 +3322,12 @@ DWORD INET_SetOption(object_header_t *hdr, DWORD option, void *buf, DWORD size)
+     case INTERNET_OPTION_CALLBACK:
+         WARN("Not settable option %lu\n", option);
+         return ERROR_INTERNET_OPTION_NOT_SETTABLE;
++    /* Windows.Web.Http sets the per-server limit on each connection handle; Windows accepts that,
++     * and failing it made the client drop the connection. Wine's pool is global: keep its limit. */
+     case INTERNET_OPTION_MAX_CONNS_PER_SERVER:
+     case INTERNET_OPTION_MAX_CONNS_PER_1_0_SERVER:
+-        WARN("Called on global option %lu\n", option);
+-        return ERROR_INTERNET_INVALID_OPERATION;
++        TRACE("per-handle %lu on %p accepted; the connection pool limit is global\n", option, hdr);
++        return ERROR_SUCCESS;
+     case INTERNET_OPTION_REFRESH:
+         return ERROR_INTERNET_INCORRECT_HANDLE_TYPE;
+     case INTERNET_OPTION_CONNECT_TIMEOUT:
+@@ -3604,6 +3623,24 @@ BOOL WINAPI InternetSetOptionW(HINTERNET hInternet, DWORD dwOption,
+         else
+             lpwhh->decoding = *(BOOL *)lpBuffer;
+         break;
++    /* Which HTTP versions the caller allows. Windows.Web.Http's HttpClient sets HTTP/2 on every
++     * session and closes it again when this fails, so no request was ever sent. The protocol is
++     * negotiated per connection anyway, and HTTP/1.1 is always a valid outcome of that. */
++    case INTERNET_OPTION_ENABLE_HTTP_PROTOCOL:
++        if (!lpBuffer || dwBufferLength != sizeof(DWORD))
++        {
++            SetLastError(ERROR_INVALID_PARAMETER);
++            ret = FALSE;
++        }
++        else
++            TRACE("INTERNET_OPTION_ENABLE_HTTP_PROTOCOL %#lx: HTTP/1.1 only\n", *(DWORD *)lpBuffer);
++        break;
++    /* 128 is undocumented: Windows.Web.Http's HttpSession::MtaReference::Initialize hands the
++     * session a pointer that keeps its COM apartment alive while requests are in flight. Nothing
++     * here depends on it; refusing it made the client drop the session before connecting. */
++    case 128:
++        TRACE("option 128 (apartment reference %p) accepted and ignored\n", lpBuffer);
++        break;
+     case INTERNET_OPTION_COOKIES_3RD_PARTY:
+         FIXME("INTERNET_OPTION_COOKIES_3RD_PARTY; STUB\n");
+         SetLastError(ERROR_INTERNET_INVALID_OPTION);
+@@ -3619,10 +3656,17 @@ BOOL WINAPI InternetSetOptionW(HINTERNET hInternet, DWORD dwOption,
+         SetLastError(ERROR_INTERNET_INVALID_OPTION);
+         ret = FALSE;
+         break;
++    /* Per-request switches newer than this header, and CODEPAGE_EXTRA, which Windows.Web.Http's
++     * HttpRequestContext::ConfigureRequestHandle sets on every request (142, 155, 159, 169 and
++     * 193 are what it passes). Refusing any of them made it abandon the request before sending it.
++     * They tune encoding and enterprise-context details this implementation does not have. */
+     case INTERNET_OPTION_CODEPAGE_EXTRA:
+-        FIXME("INTERNET_OPTION_CODEPAGE_EXTRA; STUB\n");
+-        SetLastError(ERROR_INTERNET_INVALID_OPTION);
+-        ret = FALSE;
++    case 142:
++    case 155:
++    case 159:
++    case 169:
++    case 193:
++        FIXME("option %lu (buffer %p, %lu bytes) accepted and ignored\n", dwOption, lpBuffer, dwBufferLength);
+         break;
+     case INTERNET_OPTION_IDN:
+         FIXME("INTERNET_OPTION_IDN; STUB\n");

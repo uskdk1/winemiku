@@ -1,8 +1,8 @@
 diff --git a/dlls/win32u/dce.c b/dlls/win32u/dce.c
-index 67d3dc8..6580831 100644
+index 0aa02b3c..2710fd7c 100644
 --- a/dlls/win32u/dce.c
 +++ b/dlls/win32u/dce.c
-@@ -43,10 +43,35 @@ struct dce
+@@ -45,10 +45,35 @@ struct dce
      UINT        flags;
      LONG        count;         /* usage count; 0 or 1 for cache DCEs, always 1 for window DCEs,
                                    always >= 1 for class DCEs */
@@ -38,7 +38,7 @@ index 67d3dc8..6580831 100644
  #define DCE_CACHE_SIZE 64
  
  static struct list window_surfaces = LIST_INIT( window_surfaces );
-@@ -809,6 +834,16 @@ static void dump_rdw_flags(UINT flags)
+@@ -812,6 +837,16 @@ static void dump_rdw_flags(UINT flags)
  #undef RDW_FLAGS
  }
  
@@ -55,7 +55,7 @@ index 67d3dc8..6580831 100644
  /***********************************************************************
   *           update_visible_region
   *
-@@ -818,6 +853,7 @@ static void dump_rdw_flags(UINT flags)
+@@ -821,6 +856,7 @@ static void dump_rdw_flags(UINT flags)
  static void update_visible_region( struct dce *dce )
  {
      struct window_surface *surface = NULL;
@@ -63,7 +63,7 @@ index 67d3dc8..6580831 100644
      NTSTATUS status;
      HRGN vis_rgn = 0;
      HWND top_win = 0;
-@@ -877,10 +913,18 @@ static void update_visible_region( struct dce *dce )
+@@ -878,12 +914,20 @@ static void update_visible_region( struct dce *dce )
              if (surface) window_surface_add_ref( surface );
              release_win_ptr( win );
          }
@@ -76,13 +76,23 @@ index 67d3dc8..6580831 100644
 +        }
      }
  
-     if (!surface) SetRectEmpty( &top_rect );
-     set_visible_region( dce->hdc, vis_rgn, &win_rect, &top_rect, surface );
-+    set_dce_foreign_surface( dce, is_foreign ? surface : NULL );
-     if (surface) window_surface_release( surface );
+     if (surface)
+     {
+         user_driver->pGetDC( dce->hdc, dce->hwnd, top_win, &win_rect, &top_rect, flags );
+         set_visible_region( dce->hdc, vis_rgn, &win_rect, &top_rect, surface, 0, no_dpi );
++        set_dce_foreign_surface( dce, is_foreign ? surface : NULL );
+         window_surface_release( surface );
+     }
+     else
+@@ -900,6 +944,7 @@ static void update_visible_region( struct dce *dce )
+ 
+         SetRectEmpty( &top_rect );
+         set_visible_region( dce->hdc, vis_rgn, &win_rect, &top_rect, NULL, dpi, scale );
++        set_dce_foreign_surface( dce, NULL );
+     }
  }
  
-@@ -891,6 +935,11 @@ static void release_dce( struct dce *dce )
+@@ -910,6 +955,11 @@ static void release_dce( struct dce *dce )
  {
      if (!dce->hwnd) return;  /* already released */
  
@@ -91,10 +101,10 @@ index 67d3dc8..6580831 100644
 +        window_surface_release( dce->foreign );
 +        dce->foreign = NULL;
 +    }
-     set_visible_region( dce->hdc, 0, &dummy_surface.rect, &dummy_surface.rect, &dummy_surface );
+     set_visible_region( dce->hdc, 0, &dummy_surface.rect, &dummy_surface.rect, &dummy_surface, 0, no_dpi );
      user_driver->pReleaseDC( dce->hwnd, dce->hdc );
  
-@@ -975,6 +1024,7 @@ static struct dce *alloc_dce(void)
+@@ -994,6 +1044,7 @@ static struct dce *alloc_dce(void)
          return 0;
      }
      dce->hwnd      = 0;
@@ -102,7 +112,7 @@ index 67d3dc8..6580831 100644
      dce->clip_rgn  = 0;
      dce->flags     = 0;
      dce->count     = 1;
-@@ -1230,6 +1280,7 @@ void invalidate_dce( WND *win, const RECT *old_rect )
+@@ -1249,6 +1300,7 @@ void invalidate_dce( WND *win, const RECT *old_rect )
   */
  static INT release_dc( HWND hwnd, HDC hdc, BOOL end_paint )
  {
@@ -110,7 +120,7 @@ index 67d3dc8..6580831 100644
      struct list drawables = LIST_INIT( drawables );
      struct dce *dce;
      BOOL ret = FALSE;
-@@ -1240,6 +1291,8 @@ static INT release_dc( HWND hwnd, HDC hdc, BOOL end_paint )
+@@ -1259,6 +1311,8 @@ static INT release_dc( HWND hwnd, HDC hdc, BOOL end_paint )
      dce = get_dc_dce( hdc );
      if (dce && dce->count && dce->hwnd)
      {
@@ -119,7 +129,7 @@ index 67d3dc8..6580831 100644
          if (!(dce->flags & DCX_NORESETATTRS)) set_dce_flags( dce->hdc, DCHF_RESETDC );
          if (end_paint || (dce->flags & DCX_CACHE)) delete_clip_rgn( dce );
          if (dce->flags & DCX_CACHE)
-@@ -1252,6 +1305,11 @@ static INT release_dc( HWND hwnd, HDC hdc, BOOL end_paint )
+@@ -1271,6 +1325,11 @@ static INT release_dc( HWND hwnd, HDC hdc, BOOL end_paint )
      }
      user_unlock();
  
@@ -133,7 +143,7 @@ index 67d3dc8..6580831 100644
  }
 diff --git a/dlls/winewayland.drv/hwnd_frames.c b/dlls/winewayland.drv/hwnd_frames.c
 new file mode 100644
-index 0000000..ff9432f
+index 00000000..ff9432fd
 --- /dev/null
 +++ b/dlls/winewayland.drv/hwnd_frames.c
 @@ -0,0 +1,1092 @@
@@ -1230,7 +1240,7 @@ index 0000000..ff9432f
 +    pthread_mutex_unlock(&consumer_mutex);
 +}
 diff --git a/dlls/winewayland.drv/window_surface.c b/dlls/winewayland.drv/window_surface.c
-index 36a825a..0c55cd7 100644
+index 36a825a7..0c55cd7b 100644
 --- a/dlls/winewayland.drv/window_surface.c
 +++ b/dlls/winewayland.drv/window_surface.c
 @@ -46,8 +46,15 @@ struct wayland_window_surface
@@ -1434,10 +1444,10 @@ index 36a825a..0c55cd7 100644
      if (!(data = wayland_win_data_get(hwnd))) return TRUE; /* use default surface */
      if (previous) window_surface_release(previous);
 diff --git a/include/Makefile.in b/include/Makefile.in
-index edda06b..1e21cbc 100644
+index 1c419138..bb5cf607 100644
 --- a/include/Makefile.in
 +++ b/include/Makefile.in
-@@ -1126,6 +1126,7 @@ SOURCES = \
+@@ -1137,6 +1137,7 @@ SOURCES = \
  	wine/exception.h \
  	wine/fil_data.idl \
  	wine/gdi_driver.h \
@@ -1446,7 +1456,7 @@ index edda06b..1e21cbc 100644
  	wine/hid.h \
  	wine/http.h \
 diff --git a/include/wine/gdi_driver.h b/include/wine/gdi_driver.h
-index 1b431fe..43d086b 100644
+index efc43dbe..e3c9697d 100644
 --- a/include/wine/gdi_driver.h
 +++ b/include/wine/gdi_driver.h
 @@ -335,6 +335,11 @@ W32KAPI struct window_surface *window_surface_create( const struct window_surfac
@@ -1463,7 +1473,7 @@ index 1b431fe..43d086b 100644
  
 diff --git a/include/wine/hwnd_dmabuf.h b/include/wine/hwnd_dmabuf.h
 new file mode 100644
-index 0000000..cf7f6ef
+index 00000000..cf7f6ef0
 --- /dev/null
 +++ b/include/wine/hwnd_dmabuf.h
 @@ -0,0 +1,140 @@
@@ -1607,221 +1617,11 @@ index 0000000..cf7f6ef
 +}
 +
 +#endif /* __WINE_HWND_DMABUF_H */
-diff --git a/include/wine/server_protocol.h b/include/wine/server_protocol.h
-index dae25d0..72698e9 100644
---- a/include/wine/server_protocol.h
-+++ b/include/wine/server_protocol.h
-@@ -271,6 +271,81 @@ struct rectangle
-     int  bottom;
- };
- 
-+/* Cross-process HWND frames, after the hwnd_dmabuf bridge of wine-wineland by Erhan Bilgili:
-+ * a process drawing into a window of another process' toplevel sends its frames over
-+ * a socket pair kept by the server, and the toplevel's process shows them. */
-+#define HWND_DMABUF_DESC_VERSION_V1       1
-+#define HWND_DMABUF_MAX_DIRTY_RECTS       7
-+#define HWND_DMABUF_MAX_PLANES            4
-+
-+enum hwnd_dmabuf_status
-+{
-+    HWND_DMABUF_OK = 0,
-+    HWND_DMABUF_INVALID_ARGS = 1,
-+    HWND_DMABUF_NOT_FOUND = 2,
-+    HWND_DMABUF_NO_FRAME = 3,
-+    HWND_DMABUF_BUSY = 4
-+};
-+
-+
-+#define HWND_DMABUF_RELEASE_PRESENTED     0x00000001
-+#define HWND_DMABUF_RELEASE_FAILED        0x00000002
-+#define HWND_DMABUF_RELEASE_DROPPED       0x00000004
-+#define HWND_DMABUF_RELEASE_ORPHANED      0x00000008
-+
-+
-+#define HWND_DMABUF_FLAG_STABLE_SLOT      0x00000001
-+#define HWND_DMABUF_FLAG_SHM              0x00000002
-+
-+
-+#define HWND_DMABUF_FRAME_OPENED          0x00000001
-+#define HWND_DMABUF_FRAME_POPUP           0x00000002 /* a popup owned by the host, a toplevel of another process: window and visible are
-+                                                      * relative to the host's client area too, the frame is not limited to it */
-+
-+typedef struct
-+{
-+    unsigned int     version;
-+    unsigned int     flags;
-+    unsigned int     width;
-+    unsigned int     height;
-+    unsigned int     fourcc;
-+    unsigned int     stride;
-+    unsigned int     offset;
-+    unsigned int     frame_seq;
-+    unsigned int     ring_generation;
-+    unsigned int     image_id;
-+    unsigned int     sync_fd_kind;
-+    unsigned int     dirty_count;
-+    unsigned short   dirty_rects[HWND_DMABUF_MAX_DIRTY_RECTS][4];
-+    unsigned __int64 modifier;
-+    unsigned __int64 producer_unique_id;
-+    unsigned __int64 sync_timeline_point;
-+    unsigned __int64 release_token;
-+    unsigned int     dxgi_format;
-+    unsigned int     alpha_mode;
-+    unsigned int     color_space;
-+    unsigned int     plane_count;
-+    unsigned int     plane_offsets[HWND_DMABUF_MAX_PLANES];
-+    unsigned int     plane_strides[HWND_DMABUF_MAX_PLANES];
-+} hwnd_dmabuf_frame_desc_t;
-+
-+typedef struct
-+{
-+    user_handle_t    hwnd;
-+    user_handle_t    host_hwnd;
-+    struct rectangle window;
-+    struct rectangle client;
-+    unsigned int     style;
-+    unsigned int     ex_style;
-+    unsigned int     dpi;
-+    unsigned int     alpha;
-+    unsigned int     frame_seq;
-+    unsigned int     opened;
-+    struct rectangle visible;
-+    unsigned int     visible_rects;
-+    unsigned int     reserved;
-+} hwnd_dmabuf_frame_info_t;
-+
- 
- struct async_data
- {
-@@ -6331,6 +6406,84 @@ struct dcomp_get_shared_visual_info_reply
- };
- 
- 
-+
-+struct hwnd_list_dmabuf_frames_request
-+{
-+    struct request_header __header;
-+    user_handle_t  host_hwnd;
-+};
-+struct hwnd_list_dmabuf_frames_reply
-+{
-+    struct reply_header __header;
-+    unsigned int   status;
-+    unsigned int   count;
-+    /* VARARG(frames,bytes); */
-+};
-+
-+
-+
-+struct hwnd_dmabuf_get_channel_request
-+{
-+    struct request_header __header;
-+    user_handle_t  hwnd;
-+    unsigned int   flags;
-+    char __pad_20[4];
-+};
-+struct hwnd_dmabuf_get_channel_reply
-+{
-+    struct reply_header __header;
-+    unsigned int   status;
-+    obj_handle_t   channel_handle;
-+};
-+
-+
-+
-+struct hwnd_dmabuf_claim_channel_request
-+{
-+    struct request_header __header;
-+    user_handle_t  hwnd;
-+    unsigned int   flags;
-+    char __pad_20[4];
-+};
-+struct hwnd_dmabuf_claim_channel_reply
-+{
-+    struct reply_header __header;
-+    unsigned int   status;
-+    obj_handle_t   channel_handle;
-+};
-+
-+
-+
-+struct hwnd_dmabuf_release_channel_request
-+{
-+    struct request_header __header;
-+    user_handle_t  hwnd;
-+    unsigned int   flags;
-+    char __pad_20[4];
-+};
-+struct hwnd_dmabuf_release_channel_reply
-+{
-+    struct reply_header __header;
-+    unsigned int   status;
-+    char __pad_12[4];
-+};
-+
-+
-+
-+struct hwnd_dmabuf_get_visible_region_request
-+{
-+    struct request_header __header;
-+    user_handle_t  hwnd;
-+};
-+struct hwnd_dmabuf_get_visible_region_reply
-+{
-+    struct reply_header __header;
-+    data_size_t    total_size;
-+    /* VARARG(region,rectangles); */
-+    char __pad_12[4];
-+};
-+
-+
- enum request
- {
-     REQ_new_process,
-@@ -6647,6 +6800,11 @@ enum request
-     REQ_dcomp_create_shared_visual,
-     REQ_dcomp_set_shared_visual_info,
-     REQ_dcomp_get_shared_visual_info,
-+    REQ_hwnd_list_dmabuf_frames,
-+    REQ_hwnd_dmabuf_get_channel,
-+    REQ_hwnd_dmabuf_claim_channel,
-+    REQ_hwnd_dmabuf_release_channel,
-+    REQ_hwnd_dmabuf_get_visible_region,
-     REQ_NB_REQUESTS
- };
- 
-@@ -6968,6 +7126,11 @@ union generic_request
-     struct dcomp_create_shared_visual_request dcomp_create_shared_visual_request;
-     struct dcomp_set_shared_visual_info_request dcomp_set_shared_visual_info_request;
-     struct dcomp_get_shared_visual_info_request dcomp_get_shared_visual_info_request;
-+    struct hwnd_list_dmabuf_frames_request hwnd_list_dmabuf_frames_request;
-+    struct hwnd_dmabuf_get_channel_request hwnd_dmabuf_get_channel_request;
-+    struct hwnd_dmabuf_claim_channel_request hwnd_dmabuf_claim_channel_request;
-+    struct hwnd_dmabuf_release_channel_request hwnd_dmabuf_release_channel_request;
-+    struct hwnd_dmabuf_get_visible_region_request hwnd_dmabuf_get_visible_region_request;
- };
- union generic_reply
- {
-@@ -7287,8 +7450,13 @@ union generic_reply
-     struct dcomp_create_shared_visual_reply dcomp_create_shared_visual_reply;
-     struct dcomp_set_shared_visual_info_reply dcomp_set_shared_visual_info_reply;
-     struct dcomp_get_shared_visual_info_reply dcomp_get_shared_visual_info_reply;
-+    struct hwnd_list_dmabuf_frames_reply hwnd_list_dmabuf_frames_reply;
-+    struct hwnd_dmabuf_get_channel_reply hwnd_dmabuf_get_channel_reply;
-+    struct hwnd_dmabuf_claim_channel_reply hwnd_dmabuf_claim_channel_reply;
-+    struct hwnd_dmabuf_release_channel_reply hwnd_dmabuf_release_channel_reply;
-+    struct hwnd_dmabuf_get_visible_region_reply hwnd_dmabuf_get_visible_region_reply;
- };
- 
--#define SERVER_PROTOCOL_VERSION 972
-+#define SERVER_PROTOCOL_VERSION 974
- 
- #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
 diff --git a/server/protocol.def b/server/protocol.def
-index 0c240c8..40d583a 100644
+index dcadf549..48ab10b4 100644
 --- a/server/protocol.def
 +++ b/server/protocol.def
-@@ -287,6 +287,81 @@ struct rectangle
+@@ -288,6 +288,81 @@ struct rectangle
      int  bottom;
  };
  
@@ -1903,9 +1703,9 @@ index 0c240c8..40d583a 100644
  /* structure for parameters of async I/O calls */
  struct async_data
  {
-@@ -4391,3 +4466,51 @@ enum inproc_sync_type
- @REPLY
-     client_ptr_t  target_root;                /* root IDCompositionVisual pointer for the target created from this shared visual */
+@@ -4493,3 +4568,51 @@ struct fd_desc
+ /* The thread drained its queue completions: allow the next one to be posted */
+ @REQ(drain_queue_completion)
  @END
 +
 +
@@ -1955,171 +1755,8 @@ index 0c240c8..40d583a 100644
 +    data_size_t    total_size;          /* total size of the rectangles */
 +    VARARG(region,rectangles);          /* visible region */
 +@END
-diff --git a/server/request_handlers.h b/server/request_handlers.h
-index ff30a78..50ea945 100644
---- a/server/request_handlers.h
-+++ b/server/request_handlers.h
-@@ -321,6 +321,11 @@ DECL_HANDLER(alpc_create_port);
- DECL_HANDLER(dcomp_create_shared_visual);
- DECL_HANDLER(dcomp_set_shared_visual_info);
- DECL_HANDLER(dcomp_get_shared_visual_info);
-+DECL_HANDLER(hwnd_list_dmabuf_frames);
-+DECL_HANDLER(hwnd_dmabuf_get_channel);
-+DECL_HANDLER(hwnd_dmabuf_claim_channel);
-+DECL_HANDLER(hwnd_dmabuf_release_channel);
-+DECL_HANDLER(hwnd_dmabuf_get_visible_region);
- 
- typedef void (*req_handler)( const void *req, void *reply );
- static const req_handler req_handlers[REQ_NB_REQUESTS] =
-@@ -639,6 +644,11 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
-     (req_handler)req_dcomp_create_shared_visual,
-     (req_handler)req_dcomp_set_shared_visual_info,
-     (req_handler)req_dcomp_get_shared_visual_info,
-+    (req_handler)req_hwnd_list_dmabuf_frames,
-+    (req_handler)req_hwnd_dmabuf_get_channel,
-+    (req_handler)req_hwnd_dmabuf_claim_channel,
-+    (req_handler)req_hwnd_dmabuf_release_channel,
-+    (req_handler)req_hwnd_dmabuf_get_visible_region,
- };
- 
- C_ASSERT( sizeof(abstime_t) == 8 );
-@@ -2429,3 +2439,29 @@ C_ASSERT( offsetof(struct dcomp_get_shared_visual_info_request, handle) == 12 );
- C_ASSERT( sizeof(struct dcomp_get_shared_visual_info_request) == 16 );
- C_ASSERT( offsetof(struct dcomp_get_shared_visual_info_reply, target_root) == 8 );
- C_ASSERT( sizeof(struct dcomp_get_shared_visual_info_reply) == 16 );
-+C_ASSERT( offsetof(struct hwnd_list_dmabuf_frames_request, host_hwnd) == 12 );
-+C_ASSERT( sizeof(struct hwnd_list_dmabuf_frames_request) == 16 );
-+C_ASSERT( offsetof(struct hwnd_list_dmabuf_frames_reply, status) == 8 );
-+C_ASSERT( offsetof(struct hwnd_list_dmabuf_frames_reply, count) == 12 );
-+C_ASSERT( sizeof(struct hwnd_list_dmabuf_frames_reply) == 16 );
-+C_ASSERT( offsetof(struct hwnd_dmabuf_get_channel_request, hwnd) == 12 );
-+C_ASSERT( offsetof(struct hwnd_dmabuf_get_channel_request, flags) == 16 );
-+C_ASSERT( sizeof(struct hwnd_dmabuf_get_channel_request) == 24 );
-+C_ASSERT( offsetof(struct hwnd_dmabuf_get_channel_reply, status) == 8 );
-+C_ASSERT( offsetof(struct hwnd_dmabuf_get_channel_reply, channel_handle) == 12 );
-+C_ASSERT( sizeof(struct hwnd_dmabuf_get_channel_reply) == 16 );
-+C_ASSERT( offsetof(struct hwnd_dmabuf_claim_channel_request, hwnd) == 12 );
-+C_ASSERT( offsetof(struct hwnd_dmabuf_claim_channel_request, flags) == 16 );
-+C_ASSERT( sizeof(struct hwnd_dmabuf_claim_channel_request) == 24 );
-+C_ASSERT( offsetof(struct hwnd_dmabuf_claim_channel_reply, status) == 8 );
-+C_ASSERT( offsetof(struct hwnd_dmabuf_claim_channel_reply, channel_handle) == 12 );
-+C_ASSERT( sizeof(struct hwnd_dmabuf_claim_channel_reply) == 16 );
-+C_ASSERT( offsetof(struct hwnd_dmabuf_release_channel_request, hwnd) == 12 );
-+C_ASSERT( offsetof(struct hwnd_dmabuf_release_channel_request, flags) == 16 );
-+C_ASSERT( sizeof(struct hwnd_dmabuf_release_channel_request) == 24 );
-+C_ASSERT( offsetof(struct hwnd_dmabuf_release_channel_reply, status) == 8 );
-+C_ASSERT( sizeof(struct hwnd_dmabuf_release_channel_reply) == 16 );
-+C_ASSERT( offsetof(struct hwnd_dmabuf_get_visible_region_request, hwnd) == 12 );
-+C_ASSERT( sizeof(struct hwnd_dmabuf_get_visible_region_request) == 16 );
-+C_ASSERT( offsetof(struct hwnd_dmabuf_get_visible_region_reply, total_size) == 8 );
-+C_ASSERT( sizeof(struct hwnd_dmabuf_get_visible_region_reply) == 16 );
-diff --git a/server/request_trace.h b/server/request_trace.h
-index a2b2b91..c8b3bea 100644
---- a/server/request_trace.h
-+++ b/server/request_trace.h
-@@ -3588,6 +3588,64 @@ static void dump_dcomp_get_shared_visual_info_reply( const struct dcomp_get_shar
-     dump_uint64( " target_root=", &req->target_root );
- }
- 
-+static void dump_hwnd_list_dmabuf_frames_request( const struct hwnd_list_dmabuf_frames_request *req )
-+{
-+    fprintf( stderr, " host_hwnd=%08x", req->host_hwnd );
-+}
-+
-+static void dump_hwnd_list_dmabuf_frames_reply( const struct hwnd_list_dmabuf_frames_reply *req )
-+{
-+    fprintf( stderr, " status=%08x", req->status );
-+    fprintf( stderr, ", count=%08x", req->count );
-+    dump_varargs_bytes( ", frames=", cur_size );
-+}
-+
-+static void dump_hwnd_dmabuf_get_channel_request( const struct hwnd_dmabuf_get_channel_request *req )
-+{
-+    fprintf( stderr, " hwnd=%08x", req->hwnd );
-+    fprintf( stderr, ", flags=%08x", req->flags );
-+}
-+
-+static void dump_hwnd_dmabuf_get_channel_reply( const struct hwnd_dmabuf_get_channel_reply *req )
-+{
-+    fprintf( stderr, " status=%08x", req->status );
-+    fprintf( stderr, ", channel_handle=%04x", req->channel_handle );
-+}
-+
-+static void dump_hwnd_dmabuf_claim_channel_request( const struct hwnd_dmabuf_claim_channel_request *req )
-+{
-+    fprintf( stderr, " hwnd=%08x", req->hwnd );
-+    fprintf( stderr, ", flags=%08x", req->flags );
-+}
-+
-+static void dump_hwnd_dmabuf_claim_channel_reply( const struct hwnd_dmabuf_claim_channel_reply *req )
-+{
-+    fprintf( stderr, " status=%08x", req->status );
-+    fprintf( stderr, ", channel_handle=%04x", req->channel_handle );
-+}
-+
-+static void dump_hwnd_dmabuf_release_channel_request( const struct hwnd_dmabuf_release_channel_request *req )
-+{
-+    fprintf( stderr, " hwnd=%08x", req->hwnd );
-+    fprintf( stderr, ", flags=%08x", req->flags );
-+}
-+
-+static void dump_hwnd_dmabuf_release_channel_reply( const struct hwnd_dmabuf_release_channel_reply *req )
-+{
-+    fprintf( stderr, " status=%08x", req->status );
-+}
-+
-+static void dump_hwnd_dmabuf_get_visible_region_request( const struct hwnd_dmabuf_get_visible_region_request *req )
-+{
-+    fprintf( stderr, " hwnd=%08x", req->hwnd );
-+}
-+
-+static void dump_hwnd_dmabuf_get_visible_region_reply( const struct hwnd_dmabuf_get_visible_region_reply *req )
-+{
-+    fprintf( stderr, " total_size=%u", req->total_size );
-+    dump_varargs_rectangles( ", region=", cur_size );
-+}
-+
- typedef void (*dump_func)( const void *req );
- 
- static const dump_func req_dumpers[REQ_NB_REQUESTS] =
-@@ -3906,6 +3964,11 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
-     (dump_func)dump_dcomp_create_shared_visual_request,
-     (dump_func)dump_dcomp_set_shared_visual_info_request,
-     (dump_func)dump_dcomp_get_shared_visual_info_request,
-+    (dump_func)dump_hwnd_list_dmabuf_frames_request,
-+    (dump_func)dump_hwnd_dmabuf_get_channel_request,
-+    (dump_func)dump_hwnd_dmabuf_claim_channel_request,
-+    (dump_func)dump_hwnd_dmabuf_release_channel_request,
-+    (dump_func)dump_hwnd_dmabuf_get_visible_region_request,
- };
- 
- static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
-@@ -4224,6 +4287,11 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
-     (dump_func)dump_dcomp_create_shared_visual_reply,
-     NULL,
-     (dump_func)dump_dcomp_get_shared_visual_info_reply,
-+    (dump_func)dump_hwnd_list_dmabuf_frames_reply,
-+    (dump_func)dump_hwnd_dmabuf_get_channel_reply,
-+    (dump_func)dump_hwnd_dmabuf_claim_channel_reply,
-+    (dump_func)dump_hwnd_dmabuf_release_channel_reply,
-+    (dump_func)dump_hwnd_dmabuf_get_visible_region_reply,
- };
- 
- static const char * const req_names[REQ_NB_REQUESTS] =
-@@ -4542,6 +4610,11 @@ static const char * const req_names[REQ_NB_REQUESTS] =
-     "dcomp_create_shared_visual",
-     "dcomp_set_shared_visual_info",
-     "dcomp_get_shared_visual_info",
-+    "hwnd_list_dmabuf_frames",
-+    "hwnd_dmabuf_get_channel",
-+    "hwnd_dmabuf_claim_channel",
-+    "hwnd_dmabuf_release_channel",
-+    "hwnd_dmabuf_get_visible_region",
- };
- 
- static const struct
 diff --git a/server/window.c b/server/window.c
-index 3cd82b0..b61a9fd 100644
+index 086a77b3..b009ba5d 100644
 --- a/server/window.c
 +++ b/server/window.c
 @@ -22,6 +22,8 @@
@@ -2139,7 +1776,7 @@ index 3cd82b0..b61a9fd 100644
  #include "request.h"
  #include "thread.h"
  #include "process.h"
-@@ -90,12 +93,16 @@ struct window
+@@ -86,12 +89,16 @@ struct window
      int              prop_alloc;      /* number of allocated window properties */
      struct property *properties;      /* window properties array */
      window_shm_t    *shared;          /* window in session shared memory */
@@ -2156,7 +1793,7 @@ index 3cd82b0..b61a9fd 100644
  
  static const struct object_ops window_ops =
  {
-@@ -154,6 +161,7 @@ static void window_destroy( struct object *obj )
+@@ -149,6 +156,7 @@ static void window_destroy( struct object *obj )
  
      if (win->win_region) free_region( win->win_region );
      if (win->update_region) free_region( win->update_region );
@@ -2164,7 +1801,7 @@ index 3cd82b0..b61a9fd 100644
      if (win->class) release_class( win->class );
      free( win->text );
  
-@@ -680,6 +688,9 @@ static struct window *create_window( struct window *parent, struct window *owner
+@@ -750,6 +758,9 @@ static struct window *create_window( struct window *parent, struct window *owner
      win->prop_alloc     = 0;
      win->properties     = NULL;
      win->shared         = NULL;
@@ -2174,7 +1811,7 @@ index 3cd82b0..b61a9fd 100644
      win->window_rect = win->visible_rect = win->surface_rect = win->client_rect = empty_rect;
      list_init( &win->children );
      list_init( &win->unlinked );
-@@ -2181,6 +2192,7 @@ void free_window_handle( struct window *win )
+@@ -2245,6 +2256,7 @@ void free_window_handle( struct window *win )
      if (win == win->desktop->taskman_window) win->desktop->taskman_window = NULL;
      free_hotkeys( win->desktop, win->handle );
      cleanup_clipboard_window( win->desktop, win->handle );
@@ -2182,7 +1819,7 @@ index 3cd82b0..b61a9fd 100644
      destroy_properties( win );
      if (is_desktop_window(win))
      {
-@@ -3327,3 +3339,288 @@ DECL_HANDLER(set_window_layered_info)
+@@ -3429,3 +3441,288 @@ DECL_HANDLER(set_window_layered_info)
      }
      else set_win32_error( ERROR_INVALID_WINDOW_HANDLE );
  }
@@ -2242,15 +1879,15 @@ index 3cd82b0..b61a9fd 100644
 +    struct window *parent = win->parent;
 +    unsigned int flags = 0;
 +
-+    if (win->style & WS_CLIPSIBLINGS) flags |= DCX_CLIPSIBLINGS;
++    if (win->shared->info.style.ws & WS_CLIPSIBLINGS) flags |= DCX_CLIPSIBLINGS;
 +    if (win->class && (get_class_style( win->class ) & CS_PARENTDC)) flags |= DCX_PARENTCLIP;
-+    if ((win->style & WS_CLIPCHILDREN) && !(win->style & WS_MINIMIZE)) flags |= DCX_CLIPCHILDREN;
++    if ((win->shared->info.style.ws & WS_CLIPCHILDREN) && !(win->shared->info.style.ws & WS_MINIMIZE)) flags |= DCX_CLIPCHILDREN;
 +    if (!parent || is_desktop_window( parent )) flags = (flags & ~DCX_PARENTCLIP) | DCX_CLIPSIBLINGS;
 +    if (flags & (DCX_CLIPSIBLINGS | DCX_CLIPCHILDREN)) flags &= ~DCX_PARENTCLIP;
-+    if ((flags & DCX_PARENTCLIP) && (win->style & WS_VISIBLE) && (parent->style & WS_VISIBLE))
++    if ((flags & DCX_PARENTCLIP) && (win->shared->info.style.ws & WS_VISIBLE) && (parent->shared->info.style.ws & WS_VISIBLE))
 +    {
 +        flags &= ~DCX_CLIPCHILDREN;
-+        if (parent->style & WS_CLIPSIBLINGS) flags |= DCX_CLIPSIBLINGS;
++        if (parent->shared->info.style.ws & WS_CLIPSIBLINGS) flags |= DCX_CLIPSIBLINGS;
 +    }
 +    if (flags & DCX_PARENTCLIP) flags &= ~DCX_CLIPSIBLINGS;
 +    return flags;
@@ -2288,11 +1925,11 @@ index 3cd82b0..b61a9fd 100644
 +    client_to_screen_rect( win->parent, &info->client );
 +    offset_rect( &info->window, -host_x, -host_y );
 +    offset_rect( &info->client, -host_x, -host_y );
-+    info->style = win->style;
-+    info->ex_style = win->ex_style;
-+    info->dpi = get_window_dpi( win ).num;
++    info->style = win->shared->info.style.ws;
++    info->ex_style = win->shared->info.style.ex;
++    info->dpi = get_window_dpi( win );
 +    info->alpha = 255;
-+    if ((win->ex_style & WS_EX_LAYERED) && win->is_layered && (win->layered_flags & LWA_ALPHA))
++    if ((win->shared->info.style.ex & WS_EX_LAYERED) && win->is_layered && (win->layered_flags & LWA_ALPHA))
 +        info->alpha = win->alpha & 0xff;
 +    if (win->frame_producers) info->opened |= HWND_DMABUF_FRAME_OPENED;
 +
@@ -2314,7 +1951,7 @@ index 3cd82b0..b61a9fd 100644
 +
 +    LIST_FOR_EACH_ENTRY( win, &parent->children, struct window, entry )
 +    {
-+        if (!(win->style & WS_VISIBLE)) continue;
++        if (!(win->shared->info.style.ws & WS_VISIBLE)) continue;
 +        /* children are above their parent */
 +        count = collect_frames( host, win, frames, max, count );
 +        if (win->frame_producers)
@@ -2373,7 +2010,7 @@ index 3cd82b0..b61a9fd 100644
 +    {
 +        unsigned int first = count, i;
 +
-+        if (win == host || !(win->style & WS_VISIBLE) || get_popup_host( win ) != host) continue;
++        if (win == host || !(win->shared->info.style.ws & WS_VISIBLE) || get_popup_host( win ) != host) continue;
 +        /* the windows below the popup drawn by other processes (a web view's own GPU window) are above it */
 +        count = collect_frames( host, win, frames, max, count );
 +        if (win->frame_producers)

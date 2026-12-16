@@ -1,0 +1,18 @@
+diff --git a/dlls/shlwapi/path.c b/dlls/shlwapi/path.c
+index 307631b4..e19b5b74 100644
+--- a/dlls/shlwapi/path.c
++++ b/dlls/shlwapi/path.c
+@@ -285,8 +285,12 @@ static BOOL SHLWAPI_PathFindInOtherDirs(LPWSTR lpszFile, DWORD dwWhich)
+ 
+     while (*lpszEnd == ' ')
+       lpszEnd++;
++    /* A %PATH% segment can be longer than buff: copy only what fits, never past buff. */
+     while (*lpszEnd && *lpszEnd != ';')
+-      *pBuff++ = *lpszEnd++;
++    {
++      if (pBuff < buff + MAX_PATH - 1) *pBuff++ = *lpszEnd;
++      lpszEnd++;
++    }
+     *pBuff = '\0';
+ 
+     if (*lpszEnd)

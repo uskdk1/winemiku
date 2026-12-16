@@ -1,0 +1,31 @@
+diff --git a/dlls/msctf/msctf.c b/dlls/msctf/msctf.c
+index e2dde836..4b465ea8 100644
+--- a/dlls/msctf/msctf.c
++++ b/dlls/msctf/msctf.c
+@@ -675,3 +675,16 @@ HRESULT WINAPI TF_InitMlngInfo(void)
+     FIXME("stub\n");
+     return S_OK;
+ }
++
++/***********************************************************************
++ *      HasDeferredInputForCoreDispatcher (MSCTF.@)
++ *
++ * Asked by Windows.UI.dll's CoreDispatcher before dispatching; there is no text services input
++ * pending in this host.
++ */
++BOOL WINAPI HasDeferredInputForCoreDispatcher( void *dispatcher )
++{
++    static int once;
++    if (!once++) FIXME( "%p: stub\n", dispatcher );
++    return FALSE;
++}
+diff --git a/dlls/msctf/msctf.spec b/dlls/msctf/msctf.spec
+index c3d909cc..34457bf0 100644
+--- a/dlls/msctf/msctf.spec
++++ b/dlls/msctf/msctf.spec
+@@ -32,3 +32,5 @@
+ @ stub TF_IsInMarshaling
+ @ stub TF_MlngInfoCount
+ @ stub TF_RunInputCPL
++# Private, reached through ext-ms-win-tsf-msctf (Windows.UI CoreDispatcher input integration)
++@ stdcall HasDeferredInputForCoreDispatcher(ptr)

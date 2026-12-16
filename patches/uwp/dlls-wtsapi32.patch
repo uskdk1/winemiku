@@ -1,0 +1,64 @@
+diff --git a/dlls/wtsapi32/wtsapi32.c b/dlls/wtsapi32/wtsapi32.c
+index 5a7e799a..d973ac86 100644
+--- a/dlls/wtsapi32/wtsapi32.c
++++ b/dlls/wtsapi32/wtsapi32.c
+@@ -881,3 +881,47 @@ BOOL WINAPI WTSWaitSystemEvent(HANDLE hServer, DWORD Mask, DWORD* Flags)
+     FIXME("Stub %p 0x%08lx %p\n", hServer, Mask, Flags);
+     return FALSE;
+ }
++
++/* ext-ms-win-session-usermgr-l1-1-0 (usermgrcli.dll on Windows): the OneCore user manager, which has no service here.
++ * Windows.AccountsControl.dll delay-loads these for AccountsSettingsPane; the missing import was a fail-fast in the
++ * Microsoft Store's "Sign in". Its callers handle a failing HRESULT. */
++
++/***********************************************************************
++ *              UMgrQueryUserContext  (WTSAPI32.@)
++ */
++HRESULT WINAPI UMgrQueryUserContext( HANDLE token, ULONGLONG *context )
++{
++    FIXME( "token %p, context %p: no user manager.\n", token, context );
++    if (context) *context = 0;
++    return HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED );
++}
++
++/***********************************************************************
++ *              UMgrQueryUserToken  (WTSAPI32.@)
++ */
++HRESULT WINAPI UMgrQueryUserToken( ULONGLONG context, HANDLE *token )
++{
++    FIXME( "context %#I64x, token %p: no user manager.\n", context, token );
++    if (token) *token = NULL;
++    return HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED );
++}
++
++/***********************************************************************
++ *              UMgrGetConstrainedUserToken  (WTSAPI32.@)
++ */
++HRESULT WINAPI UMgrGetConstrainedUserToken( HANDLE token, ULONGLONG context, void *security, HANDLE *out )
++{
++    FIXME( "token %p, context %#I64x, security %p, out %p: no user manager.\n", token, context, security, out );
++    if (out) *out = NULL;
++    return HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED );
++}
++
++/***********************************************************************
++ *              UMgrOpenProcessTokenForQuery  (WTSAPI32.@)
++ */
++HRESULT WINAPI UMgrOpenProcessTokenForQuery( DWORD pid, HANDLE *token )
++{
++    FIXME( "pid %lu, token %p: no user manager.\n", pid, token );
++    if (token) *token = NULL;
++    return HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED );
++}
+diff --git a/dlls/wtsapi32/wtsapi32.spec b/dlls/wtsapi32/wtsapi32.spec
+index 37838d5e..f2b83e87 100644
+--- a/dlls/wtsapi32/wtsapi32.spec
++++ b/dlls/wtsapi32/wtsapi32.spec
+@@ -50,3 +50,7 @@
+ @ stdcall WTSVirtualChannelRead(long long ptr long ptr)
+ @ stdcall WTSVirtualChannelWrite(long ptr long ptr)
+ @ stdcall WTSWaitSystemEvent(long long ptr)
++@ stdcall UMgrGetConstrainedUserToken(long int64 ptr ptr)
++@ stdcall UMgrOpenProcessTokenForQuery(long ptr)
++@ stdcall UMgrQueryUserContext(long ptr)
++@ stdcall UMgrQueryUserToken(int64 ptr)

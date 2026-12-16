@@ -1,0 +1,29 @@
+diff --git a/dlls/urlmon/urlmon.spec b/dlls/urlmon/urlmon.spec
+index 4be72c59..7df5b131 100644
+--- a/dlls/urlmon/urlmon.spec
++++ b/dlls/urlmon/urlmon.spec
+@@ -114,3 +114,7 @@
+ 445 stdcall -noname MapBrowserEmulationModeToUserAgent(ptr ptr)
+ 446 stdcall @(long) CoInternetGetBrowserProfile
+ 455 stdcall @() FlushUrlmonZonesCache
++505 stub CreateAppxProtocolClassFactory
++507 stub CreateAppxUrlHelper
++517 stub CreateAppxSecurityManager
++@ stdcall UnregisterWebPlatformPermanentSecurityManager()
+diff --git a/dlls/urlmon/urlmon_main.c b/dlls/urlmon/urlmon_main.c
+index 6901dc87..520245bb 100644
+--- a/dlls/urlmon/urlmon_main.c
++++ b/dlls/urlmon/urlmon_main.c
+@@ -847,3 +847,12 @@ HRESULT WINAPI GetIUriPriv(IUri *uri, void **p)
+     *p = NULL;
+     return E_NOTIMPL;
+ }
++
++/***********************************************************************
++ *      UnregisterWebPlatformPermanentSecurityManager (URLMON.@)
++ */
++HRESULT WINAPI UnregisterWebPlatformPermanentSecurityManager( void )
++{
++    FIXME( "stub\n" );
++    return S_OK;
++}

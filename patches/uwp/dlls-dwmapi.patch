@@ -1,0 +1,100 @@
+diff --git a/dlls/dwmapi/Makefile.in b/dlls/dwmapi/Makefile.in
+index cf889cb1..2be9ba36 100644
+--- a/dlls/dwmapi/Makefile.in
++++ b/dlls/dwmapi/Makefile.in
+@@ -1,5 +1,5 @@
+ MODULE    = dwmapi.dll
+-IMPORTS   = user32
++IMPORTS   = user32 advapi32
+ IMPORTLIB = dwmapi
+ 
+ VER_FILEDESCRIPTION_STR = "Desktop Window Manager API"
+diff --git a/dlls/dwmapi/dwmapi.spec b/dlls/dwmapi/dwmapi.spec
+index e69c3e3e..a25c240d 100644
+--- a/dlls/dwmapi/dwmapi.spec
++++ b/dlls/dwmapi/dwmapi.spec
+@@ -20,7 +20,7 @@
+ 124 stub -noname DwmpRegisterThumbnail
+ 125 stub DwmpDxBindSwapChain
+ 126 stub DwmpDxUnbindSwapChain
+-127 stdcall -noname DwmpGetColorizationParameters(ptr)
++127 stdcall DwmpGetColorizationParameters(ptr)
+ 128 stub DwmpDxgiIsThreadDesktopComposited
+ 129 stub -noname DwmpDxgiDisableRedirection
+ 130 stub -noname DwmpDxgiEnableRedirection
+diff --git a/dlls/dwmapi/dwmapi_main.c b/dlls/dwmapi/dwmapi_main.c
+index 49e05cd2..e1d1ea1a 100644
+--- a/dlls/dwmapi/dwmapi_main.c
++++ b/dlls/dwmapi/dwmapi_main.c
+@@ -73,14 +73,55 @@ HRESULT WINAPI DwmExtendFrameIntoClientArea(HWND hwnd, const MARGINS* margins)
+     return S_OK;
+ }
+ 
++/* The undocumented layout Windows.UI.Xaml and the shell read, one field per value DWM keeps
++ * under HKCU\Software\Microsoft\Windows\DWM. */
++struct colorization_params
++{
++    COLORREF color;
++    COLORREF afterglow;
++    UINT     color_balance;
++    UINT     afterglow_balance;
++    UINT     blur_balance;
++    UINT     glass_reflection_intensity;
++    BOOL     opaque_blend;
++};
++
++static DWORD get_dwm_value(const WCHAR *name, DWORD def)
++{
++    DWORD value, size = sizeof(value);
++
++    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\DWM", name, RRF_RT_REG_DWORD,
++                     NULL, &value, &size))
++        return def;
++    return value;
++}
++
++/* Windows' out-of-box values: the default blue accent (#0078D4) at the stock alpha */
++static void get_colorization(struct colorization_params *params)
++{
++    params->color = get_dwm_value(L"ColorizationColor", 0xc40078d4);
++    params->afterglow = get_dwm_value(L"ColorizationAfterglow", 0xc40078d4);
++    params->color_balance = get_dwm_value(L"ColorizationColorBalance", 89);
++    params->afterglow_balance = get_dwm_value(L"ColorizationAfterglowBalance", 10);
++    params->blur_balance = get_dwm_value(L"ColorizationBlurBalance", 1);
++    params->glass_reflection_intensity = get_dwm_value(L"ColorizationGlassReflectionIntensity", 0);
++    params->opaque_blend = get_dwm_value(L"ColorizationOpaqueBlend", 0);
++}
++
+ /**********************************************************************
+  *           DwmGetColorizationColor      (DWMAPI.@)
+  */
+ HRESULT WINAPI DwmGetColorizationColor(DWORD *colorization, BOOL *opaque_blend)
+ {
+-    FIXME("(%p, %p) stub\n", colorization, opaque_blend);
++    struct colorization_params params;
+ 
+-    return E_NOTIMPL;
++    TRACE("(%p, %p)\n", colorization, opaque_blend);
++
++    if (!colorization || !opaque_blend) return E_INVALIDARG;
++    get_colorization(&params);
++    *colorization = params.color;
++    *opaque_blend = params.opaque_blend;
++    return S_OK;
+ }
+ 
+ /**********************************************************************
+@@ -373,8 +414,11 @@ HRESULT WINAPI DwmSetIconicThumbnail(HWND hwnd, HBITMAP hbmp, DWORD flags)
+  */
+ HRESULT WINAPI DwmpGetColorizationParameters(void *params)
+ {
+-    FIXME("(%p) stub\n", params);
+-    return E_NOTIMPL;
++    TRACE("(%p)\n", params);
++
++    if (!params) return E_INVALIDARG;
++    get_colorization(params);
++    return S_OK;
+ }
+ 
+ /**********************************************************************

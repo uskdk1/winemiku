@@ -1,0 +1,148 @@
+diff --git a/dlls/windows.ui/inputpane.c b/dlls/windows.ui/inputpane.c
+index 9a34f041..f295c446 100644
+--- a/dlls/windows.ui/inputpane.c
++++ b/dlls/windows.ui/inputpane.c
+@@ -25,13 +25,62 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(ui);
+ 
++#define MAX_INPUTPANE_HANDLERS 8
++
+ struct inputpane
+ {
+     IInputPane IInputPane_iface;
+     IInputPane2 IInputPane2_iface;
+     LONG ref;
++
++    CRITICAL_SECTION cs;
++    ITypedEventHandler_InputPane_InputPaneVisibilityEventArgs *showing[MAX_INPUTPANE_HANDLERS];
++    ITypedEventHandler_InputPane_InputPaneVisibilityEventArgs *hiding[MAX_INPUTPANE_HANDLERS];
+ };
+ 
++/* The input pane is never shown, so the handlers are only ever stored: what matters is that
++ * registering one succeeds.  DirectUI::AutoSuggestBox::PrepareState() registers Showing and
++ * Hiding while constructing the control and propagates a failure, so returning E_NOTIMPL here
++ * makes every AutoSuggestBox in a XAML tree fail to be created. */
++static HRESULT inputpane_add_handler( struct inputpane *impl,
++        ITypedEventHandler_InputPane_InputPaneVisibilityEventArgs **handlers,
++        ITypedEventHandler_InputPane_InputPaneVisibilityEventArgs *handler, EventRegistrationToken *token )
++{
++    HRESULT hr = E_OUTOFMEMORY;
++    unsigned int i;
++
++    if (!handler || !token) return E_POINTER;
++
++    EnterCriticalSection( &impl->cs );
++    for (i = 0; i < MAX_INPUTPANE_HANDLERS; i++)
++    {
++        if (handlers[i]) continue;
++        ITypedEventHandler_InputPane_InputPaneVisibilityEventArgs_AddRef( (handlers[i] = handler) );
++        token->value = i + 1;
++        hr = S_OK;
++        break;
++    }
++    LeaveCriticalSection( &impl->cs );
++
++    return hr;
++}
++
++static HRESULT inputpane_remove_handler( struct inputpane *impl,
++        ITypedEventHandler_InputPane_InputPaneVisibilityEventArgs **handlers, EventRegistrationToken token )
++{
++    ITypedEventHandler_InputPane_InputPaneVisibilityEventArgs *handler = NULL;
++
++    if (token.value < 1 || token.value > MAX_INPUTPANE_HANDLERS) return E_INVALIDARG;
++
++    EnterCriticalSection( &impl->cs );
++    handler = handlers[token.value - 1];
++    handlers[token.value - 1] = NULL;
++    LeaveCriticalSection( &impl->cs );
++
++    if (handler) ITypedEventHandler_InputPane_InputPaneVisibilityEventArgs_Release( handler );
++    return S_OK;
++}
++
+ static inline struct inputpane *impl_from_IInputPane( IInputPane *iface )
+ {
+     return CONTAINING_RECORD( iface, struct inputpane, IInputPane_iface );
+@@ -82,7 +131,19 @@ static ULONG WINAPI inputpane_Release( IInputPane *iface )
+ 
+     TRACE( "iface %p, ref %lu.\n", iface, ref );
+ 
+-    if (!ref) free( impl );
++    if (!ref)
++    {
++        unsigned int i;
++
++        for (i = 0; i < MAX_INPUTPANE_HANDLERS; i++)
++        {
++            if (impl->showing[i]) ITypedEventHandler_InputPane_InputPaneVisibilityEventArgs_Release( impl->showing[i] );
++            if (impl->hiding[i]) ITypedEventHandler_InputPane_InputPaneVisibilityEventArgs_Release( impl->hiding[i] );
++        }
++        impl->cs.DebugInfo->Spare[0] = 0;
++        DeleteCriticalSection( &impl->cs );
++        free( impl );
++    }
+     return ref;
+ }
+ 
+@@ -106,32 +167,40 @@ static HRESULT WINAPI inputpane_GetTrustLevel( IInputPane *iface, TrustLevel *tr
+ 
+ static HRESULT WINAPI inputpane_add_Showing( IInputPane *iface, ITypedEventHandler_InputPane_InputPaneVisibilityEventArgs *handler, EventRegistrationToken *token )
+ {
+-    FIXME( "iface %p, handler %p, token %p stub!\n", iface, handler, token);
+-    return E_NOTIMPL;
++    struct inputpane *impl = impl_from_IInputPane( iface );
++    TRACE( "iface %p, handler %p, token %p.\n", iface, handler, token );
++    return inputpane_add_handler( impl, impl->showing, handler, token );
+ }
+ 
+ static HRESULT WINAPI inputpane_remove_Showing( IInputPane *iface, EventRegistrationToken token )
+ {
+-    FIXME( "iface %p, token %#I64x stub!\n", iface, token.value );
+-    return E_NOTIMPL;
++    struct inputpane *impl = impl_from_IInputPane( iface );
++    TRACE( "iface %p, token %#I64x.\n", iface, token.value );
++    return inputpane_remove_handler( impl, impl->showing, token );
+ }
+ 
+ static HRESULT WINAPI inputpane_add_Hiding( IInputPane *iface, ITypedEventHandler_InputPane_InputPaneVisibilityEventArgs *handler, EventRegistrationToken *token )
+ {
+-    FIXME( "iface %p, handler %p, token %p stub!\n", iface, handler, token);
+-    return E_NOTIMPL;
++    struct inputpane *impl = impl_from_IInputPane( iface );
++    TRACE( "iface %p, handler %p, token %p.\n", iface, handler, token );
++    return inputpane_add_handler( impl, impl->hiding, handler, token );
+ }
+ 
+ static HRESULT WINAPI inputpane_remove_Hiding( IInputPane *iface, EventRegistrationToken token )
+ {
+-    FIXME( "iface %p, token %#I64x stub!\n", iface, token.value );
+-    return E_NOTIMPL;
++    struct inputpane *impl = impl_from_IInputPane( iface );
++    TRACE( "iface %p, token %#I64x.\n", iface, token.value );
++    return inputpane_remove_handler( impl, impl->hiding, token );
+ }
+ 
+ static HRESULT WINAPI inputpane_OccludedRect( IInputPane *iface, Rect *value )
+ {
+-    FIXME( "iface %p, value %p stub!\n", iface, value );
+-    return E_NOTIMPL;
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    if (!value) return E_POINTER;
++    /* The input pane is never shown, so it occludes nothing. */
++    value->X = value->Y = value->Width = value->Height = 0.0f;
++    return S_OK;
+ }
+ 
+ static const struct IInputPaneVtbl inputpane_vtbl =
+@@ -284,6 +353,8 @@ static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInsp
+     impl->IInputPane_iface.lpVtbl = &inputpane_vtbl;
+     impl->IInputPane2_iface.lpVtbl = &inputpane2_vtbl;
+     impl->ref = 1;
++    InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
++    impl->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": inputpane.cs");
+ 
+     *instance = (IInspectable *)&impl->IInputPane_iface;
+     return S_OK;

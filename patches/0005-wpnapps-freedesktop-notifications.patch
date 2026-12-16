@@ -1,22 +1,25 @@
 diff --git a/dlls/wpnapps/Makefile.in b/dlls/wpnapps/Makefile.in
-index 60b26a2..adafddc 100644
+index 0f62444e..a82a910d 100644
 --- a/dlls/wpnapps/Makefile.in
 +++ b/dlls/wpnapps/Makefile.in
-@@ -1,7 +1,10 @@
+@@ -1,6 +1,13 @@
  MODULE    = wpnapps.dll
 -IMPORTS   = combase
 +UNIXLIB   = wpnapps.so
 +IMPORTS   = combase advapi32 user32
 +UNIX_LIBS = -lwpnapps_rs $(PTHREAD_LIBS) -ldl -lm
  
++# winemiku: classes.idl registers ToastNotification(Manager) and XmlDocument here, for the
++# freedesktop notification bridge. wine-uwp left it out on purpose: a builtin wpnapps takes over
++# every class Windows registers to its own wpnapps (ScheduledToastNotification), see TODO.md.
  SOURCES = \
- 	classes.idl \
++	classes.idl \
  	main.c \
 -	toast_notification.c
 +	toast_notification.c \
 +	unixlib.c
 diff --git a/dlls/wpnapps/classes.idl b/dlls/wpnapps/classes.idl
-index 542b46d..89d889f 100644
+index 542b46d9..89d889fc 100644
 --- a/dlls/wpnapps/classes.idl
 +++ b/dlls/wpnapps/classes.idl
 @@ -19,8 +19,14 @@
@@ -35,10 +38,10 @@ index 542b46d..89d889f 100644
  {
      runtimeclass ToastNotificationManager;
 diff --git a/dlls/wpnapps/main.c b/dlls/wpnapps/main.c
-index 9a34398..acac6cc 100644
+index cf84333b..c9ea687f 100644
 --- a/dlls/wpnapps/main.c
 +++ b/dlls/wpnapps/main.c
-@@ -22,11 +22,22 @@
+@@ -34,6 +34,7 @@
  #include <winstring.h>
  
  #include "private.h"
@@ -46,7 +49,9 @@ index 9a34398..acac6cc 100644
  
  #include <wine/debug.h>
  
- WINE_DEFAULT_DEBUG_CHANNEL(wpnapps);
+@@ -269,6 +270,16 @@ static void init_vtables(void)
+     v[9] = info_Cancel; v[10] = info_Close;
+ }
  
 +BOOL WINAPI DllMain( HINSTANCE instance, DWORD reason, void *reserved )
 +{
@@ -61,9 +66,9 @@ index 9a34398..acac6cc 100644
  HRESULT WINAPI DllGetClassObject( const CLSID *clsid, const IID *riid, void **out )
  {
      FIXME( "(%s, %s, %p): stub!\n", debugstr_guid( clsid ), debugstr_guid( riid ), out );
-@@ -39,6 +50,8 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
+@@ -281,6 +292,8 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
  
-     FIXME( "(%s, %p): semi-stub!\n", debugstr_hstring( classid ), factory );
+     TRACE( "(%s, %p)\n", debugstr_hstring( classid ), factory );
  
 +    if (!wcscmp( nameW, RuntimeClass_Windows_Data_Xml_Dom_XmlDocument ))
 +        return IActivationFactory_QueryInterface( xml_document_factory, &IID_IActivationFactory, (void **)factory );
@@ -71,7 +76,7 @@ index 9a34398..acac6cc 100644
          return IActivationFactory_QueryInterface( toast_manager_factory, &IID_IActivationFactory, (void **)factory );
      if (!wcscmp( nameW, RuntimeClass_Windows_UI_Notifications_ToastNotification ))
 diff --git a/dlls/wpnapps/private.h b/dlls/wpnapps/private.h
-index bc8c045..0b38c0c 100644
+index bc8c0455..0b38c0c3 100644
 --- a/dlls/wpnapps/private.h
 +++ b/dlls/wpnapps/private.h
 @@ -20,8 +20,11 @@
@@ -95,7 +100,7 @@ index bc8c045..0b38c0c 100644
  #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
      static inline impl_type *impl_from( iface_type *iface )                                        \
 diff --git a/dlls/wpnapps/toast_notification.c b/dlls/wpnapps/toast_notification.c
-index 1c4c08b..4f6aaf7 100644
+index be7b8165..d632929e 100644
 --- a/dlls/wpnapps/toast_notification.c
 +++ b/dlls/wpnapps/toast_notification.c
 @@ -17,11 +17,15 @@
@@ -114,7 +119,7 @@ index 1c4c08b..4f6aaf7 100644
  
  WINE_DEFAULT_DEBUG_CHANNEL(wpnapps);
  
-@@ -113,18 +117,18 @@ static const IActivationFactoryVtbl toast_manager_factory_vtbl =
+@@ -119,18 +123,18 @@ static const IActivationFactoryVtbl toast_manager_factory_vtbl =
  
  DEFINE_IINSPECTABLE( toast_manager_statics, IToastNotificationManagerStatics, struct toast_manager_statics, IActivationFactory_iface );
  
@@ -139,7 +144,7 @@ index 1c4c08b..4f6aaf7 100644
  }
  
  static const char *debugstr_ToastTemplateType( ToastTemplateType type )
-@@ -263,10 +267,13 @@ static const IActivationFactoryVtbl toast_act_factory_vtbl =
+@@ -431,10 +435,13 @@ static const IActivationFactoryVtbl toast_act_factory_vtbl =
  
  DEFINE_IINSPECTABLE( toast_factory, IToastNotificationFactory, struct toast_factory, IActivationFactory_iface );
  
@@ -155,7 +160,7 @@ index 1c4c08b..4f6aaf7 100644
  }
  
  static const IToastNotificationFactoryVtbl toast_factory_vtbl =
-@@ -292,89 +299,1543 @@ static struct toast_factory toast_factory =
+@@ -460,89 +467,1543 @@ static struct toast_factory toast_factory =
  
  IActivationFactory *toast_notification_factory = &toast_factory.IActivationFactory_iface;
  
@@ -458,12 +463,11 @@ index 1c4c08b..4f6aaf7 100644
 +}
 +
 +static HRESULT WINAPI xml_document_serializer_put_InnerText( IXmlNodeSerializer *iface, HSTRING value )
- {
--    FIXME( "(%p, %p): stub!\n", iface, setting );
++{
 +    FIXME( "(%p, %s): stub!\n", iface, debugstr_hstring( value ) );
-     return E_NOTIMPL;
- }
- 
++    return E_NOTIMPL;
++}
++
 +static const IXmlNodeSerializerVtbl xml_document_serializer_vtbl =
 +{
 +    xml_document_serializer_QueryInterface,
@@ -648,10 +652,11 @@ index 1c4c08b..4f6aaf7 100644
 +}
 +
 +static HRESULT WINAPI toast_notif_GetIids( IToastNotification *iface, ULONG *count, IID **iids )
-+{
-+    return E_NOTIMPL;
-+}
-+
+ {
+-    FIXME( "(%p, %p): stub!\n", iface, setting );
+     return E_NOTIMPL;
+ }
+ 
 +static HRESULT WINAPI toast_notif_GetRuntimeClassName( IToastNotification *iface, HSTRING *name )
 +{
 +    return WindowsCreateString( RuntimeClass_Windows_UI_Notifications_ToastNotification,
@@ -1729,7 +1734,7 @@ index 1c4c08b..4f6aaf7 100644
  static HRESULT WINAPI toast_notifier_AddToSchedule( IToastNotifier *iface, IScheduledToastNotification *scheduled )
  {
      FIXME( "(%p, %p): stub!\n", iface, scheduled );
-@@ -412,14 +1873,16 @@ static const IToastNotifierVtbl toast_notifier_vtbl =
+@@ -580,14 +2041,16 @@ static const IToastNotifierVtbl toast_notifier_vtbl =
      toast_notifier_GetScheduledToastNotifications
  };
  
@@ -1749,7 +1754,7 @@ index 1c4c08b..4f6aaf7 100644
  }
 diff --git a/dlls/wpnapps/unixlib.c b/dlls/wpnapps/unixlib.c
 new file mode 100644
-index 0000000..f841e50
+index 00000000..f841e50c
 --- /dev/null
 +++ b/dlls/wpnapps/unixlib.c
 @@ -0,0 +1,122 @@
@@ -1877,7 +1882,7 @@ index 0000000..f841e50
 +#endif
 diff --git a/dlls/wpnapps/unixlib.h b/dlls/wpnapps/unixlib.h
 new file mode 100644
-index 0000000..1ebd239
+index 00000000..1ebd2398
 --- /dev/null
 +++ b/dlls/wpnapps/unixlib.h
 @@ -0,0 +1,67 @@

@@ -1,0 +1,60 @@
+diff --git a/dlls/wow64win/user.c b/dlls/wow64win/user.c
+index 0d549da8..34a9eee5 100644
+--- a/dlls/wow64win/user.c
++++ b/dlls/wow64win/user.c
+@@ -2917,6 +2917,16 @@ static void pointer_info_list_64to32( UINT size, UINT count, void *out, const vo
+     }
+ }
+ 
++extern NTSTATUS WINAPI NtQueryCompositionInputSinkLuid( HANDLE sink, LUID *luid );
++
++NTSTATUS WINAPI wow64_NtQueryCompositionInputSinkLuid( UINT *args )
++{
++    HANDLE sink = get_handle( &args );
++    LUID *luid = get_ptr( &args );
++
++    return NtQueryCompositionInputSinkLuid( sink, luid );
++}
++
+ NTSTATUS WINAPI wow64_NtUserGetPointerInfoList( UINT *args )
+ {
+     NTSTATUS ret;
+@@ -4256,6 +4266,38 @@ NTSTATUS WINAPI wow64_NtUserReplyMessage( UINT *args )
+     return NtUserReplyMessage( result );
+ }
+ 
++NTSTATUS WINAPI wow64_NtUserInitThreadCoreMessagingIocp( UINT *args )
++{
++    HANDLE iocp = get_handle( &args );
++    void *params = get_ptr( &args );
++    return HandleToULong( NtUserInitThreadCoreMessagingIocp( iocp, params ));
++}
++
++NTSTATUS WINAPI wow64_NtUserInitThreadCoreMessagingIocp2( UINT *args )
++{
++    HANDLE iocp = get_handle( &args );
++    void *params = get_ptr( &args );
++    return HandleToULong( NtUserInitThreadCoreMessagingIocp2( iocp, params ));
++}
++
++NTSTATUS WINAPI wow64_NtUserDrainThreadCoreMessagingCompletions( UINT *args )
++{
++    void *cookie = get_ptr( &args );
++    return NtUserDrainThreadCoreMessagingCompletions( cookie );
++}
++
++NTSTATUS WINAPI wow64_NtUserDrainThreadCoreMessagingCompletions2( UINT *args )
++{
++    void *cookie = get_ptr( &args );
++    return NtUserDrainThreadCoreMessagingCompletions2( cookie );
++}
++
++NTSTATUS WINAPI wow64_NtUserGetQueueStatusReadonly( UINT *args )
++{
++    UINT flags = get_ulong( &args );
++    return NtUserGetQueueStatusReadonly( flags );
++}
++
+ NTSTATUS WINAPI wow64_NtUserScheduleDispatchNotification( UINT *args )
+ {
+     HWND hwnd = get_handle( &args );

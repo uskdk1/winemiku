@@ -1,0 +1,29 @@
+diff --git a/dlls/ws2_32/socket.c b/dlls/ws2_32/socket.c
+index 35f4a6db..1cb0fd0f 100644
+--- a/dlls/ws2_32/socket.c
++++ b/dlls/ws2_32/socket.c
+@@ -1162,9 +1162,13 @@ static int WS2_sendto( SOCKET s, WSABUF *buffers, DWORD buffer_count, DWORD *ret
+     void *cvalue = NULL;
+     NTSTATUS status;
+ 
+-    TRACE( "socket %#Ix, buffers %p, buffer_count %lu, flags %#lx, addr %p, "
++    TRACE( "socket %#Ix, buffers %p, buffer_count %lu, flags %#lx, addr %s, "
+            "addr_len %d, overlapped %p, completion %p\n",
+-           s, buffers, buffer_count, flags, addr, addr_len, overlapped, completion );
++           s, buffers, buffer_count, flags, debugstr_sockaddr( addr ), addr_len,
++           overlapped, completion );
++    if (buffers && buffer_count)
++        TRACE( "  first buffer len %lu head %s\n", buffers[0].len,
++               wine_dbgstr_an( buffers[0].buf, min( (int)buffers[0].len, 16 ) ) );
+ 
+     if (!is_valid_socket( s ))
+     {
+@@ -4066,7 +4070,7 @@ BOOL WINAPI WSAGetOverlappedResult( SOCKET s, LPWSAOVERLAPPED lpOverlapped,
+         *lpdwFlags = lpOverlapped->Offset;
+ 
+     SetLastError( NtStatusToWSAError(status) );
+-    TRACE( "status %#lx.\n", status );
++    TRACE( "status %#lx, transfer %#Ix.\n", status, lpOverlapped->InternalHigh );
+     return NT_SUCCESS( status );
+ }
+ 

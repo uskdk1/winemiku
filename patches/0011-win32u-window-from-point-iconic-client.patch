@@ -1,8 +1,8 @@
 diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
-index 101e33c..3b804d5 100644
+index d4eba513..21934be5 100644
 --- a/dlls/win32u/window.c
 +++ b/dlls/win32u/window.c
-@@ -2910,7 +2910,9 @@ HWND WINAPI NtUserWindowFromPoint( LONG x, LONG y )
+@@ -2955,7 +2955,9 @@ HWND WINAPI NtUserWindowFromPoint( LONG x, LONG y )
  {
      POINT pt = { .x = x, .y = y };
      INT hittest;
@@ -13,7 +13,7 @@ index 101e33c..3b804d5 100644
  }
  
  /*******************************************************************
-@@ -3896,7 +3898,11 @@ static UINT calc_ncsize( WINDOWPOS *winpos, const struct window_rects *old_rects
+@@ -3939,7 +3941,11 @@ static UINT calc_ncsize( WINDOWPOS *winpos, const struct window_rects *old_rects
  
          wvr_flags |= send_message( winpos->hwnd, WM_NCCALCSIZE, TRUE, (LPARAM)&params );
  

@@ -1,0 +1,62 @@
+diff --git a/dlls/apisetschema/apisetschema.spec b/dlls/apisetschema/apisetschema.spec
+index 1f40225a..602ce928 100644
+--- a/dlls/apisetschema/apisetschema.spec
++++ b/dlls/apisetschema/apisetschema.spec
+@@ -1,5 +1,16 @@
++apiset api-ms-win-appmodel-advertisingid-l1-1-0 = kernelbase.dll
++apiset api-ms-win-net-isolation-l1-1-1 = firewallapi.dll
++apiset ext-ms-win-devmgmt-policy-l1-1-1 = policymanager.dll
+ apiset api-ms-win-appmodel-runtime-internal-l1-1-1 = kernelbase.dll
+ apiset api-ms-win-appmodel-runtime-l1-1-2 = kernelbase.dll
++apiset api-ms-win-appmodel-state-l1-2-0 = kernelbase.dll
++apiset api-ms-win-appmodel-unlock-l1-1-0 = kernelbase.dll
++apiset ext-ms-win-appmodel-state-ext-l1-2-0 = kernelbase.dll
++apiset ext-ms-onecore-appmodel-staterepository-cache-l1-1-0 = windows.staterepositorycore.dll
++apiset ext-ms-win-resources-deployment-l1-1-0 = mrmdeploy.dll
++apiset ext-ms-win-edputil-policy-l1-1-0 = edputil.dll
++apiset ext-ms-win-mrmcorer-resmanager-l1-1-0 = mrmcorer.dll
++apiset ext-ms-win-com-psmregister-l1-1-0 = kernelbase.dll
+ apiset api-ms-win-audiocore-spatial-config-l1-1-0 = windows.media.devices.dll
+ apiset api-ms-win-base-bootconfig-l1-1-0 = advapi32.dll
+ apiset api-ms-win-base-util-l1-1-0 = advapi32.dll
+@@ -427,12 +438,15 @@ apiset ext-ms-win-feclient-encryptedfile-l1-1-3 = feclient.dll
+ apiset ext-ms-win-fs-vssapi-l1-1-0 = vssapi.dll
+ apiset ext-ms-win-gaming-devicefamily-l1-1-0 =
+ apiset ext-ms-win-gaming-xinput-l1-1-0 = xinputuap.dll
++apiset ext-ms-win-globalization-input-l1-1-0 = globinputhost.dll
+ apiset ext-ms-win-gdi-clipping-l1-1-0 = gdi32.dll
+ apiset ext-ms-win-gdi-dc-create-l1-1-1 = gdi32.dll
+ apiset ext-ms-win-gdi-dc-l1-2-0 = gdi32.dll
+ apiset ext-ms-win-gdi-devcaps-l1-1-0 = gdi32.dll
+ apiset ext-ms-win-gdi-draw-l1-1-1 = gdi32.dll
+ apiset ext-ms-win-gdi-edgegdi-l1-1-0 =
++apiset api-ms-win-privacy-coreprivacysettingsstore-l1-1-0 = coreprivacysettingsstore.dll
++apiset ext-ms-win-font-fontgroups-l1-1-0 = fontgroupsoverride.dll
+ apiset ext-ms-win-gdi-font-l1-1-1 = gdi32.dll
+ apiset ext-ms-win-gdi-gdiplus-l1-1-0 = gdiplus.dll
+ apiset ext-ms-win-gdi-internal-desktop-l1-1-4 = gdi32.dll
+@@ -569,7 +583,7 @@ apiset ext-ms-win-rtcore-minuser-display-l1-1-0 =
+ apiset ext-ms-win-rtcore-minuser-host-l1-1-0 =
+ apiset ext-ms-win-rtcore-minuser-input-l1-1-4 =
+ apiset ext-ms-win-rtcore-minuser-internal-l1-1-0 =
+-apiset ext-ms-win-rtcore-minuser-private-ext-l1-1-3 =
++apiset ext-ms-win-rtcore-minuser-private-ext-l1-1-3 = user32.dll
+ apiset ext-ms-win-rtcore-ntuser-cursor-l1-1-0 = user32.dll
+ apiset ext-ms-win-rtcore-ntuser-dc-access-l1-1-0 = user32.dll
+ apiset ext-ms-win-rtcore-ntuser-dialogbox-l1-1-0 =
+@@ -614,6 +628,7 @@ apiset ext-ms-win-security-deviceid-l1-1-0 =
+ apiset ext-ms-win-security-kerberos-l1-1-0 = kerberos.dll
+ apiset ext-ms-win-security-slc-l1-1-0 = slc.dll
+ apiset ext-ms-win-security-winscard-l1-1-1 = winscard.dll
++apiset ext-ms-win-session-usermgr-l1-1-0 = wtsapi32.dll
+ apiset ext-ms-win-session-usertoken-l1-1-0 = wtsapi32.dll
+ apiset ext-ms-win-session-winlogon-notify-l1-1-0 =
+ apiset ext-ms-win-session-winsta-l1-1-4 = winsta.dll
+@@ -643,6 +658,7 @@ apiset ext-ms-win-shell32-shellfolders-l1-1-1 = windows.storage.dll
+ apiset ext-ms-win-shell32-shellfolders-l1-2-1 = windows.storage.dll
+ apiset ext-ms-win-storage-iscsidsc-l1-1-0 =
+ apiset ext-ms-win-sxs-oleautomation-l1-1-0 = sxs.dll
++apiset ext-ms-win-sysmain-pfsapi-l1-1-0 = wineuwp.dll
+ apiset ext-ms-win-sysmain-sfltapi-l1-1-0 =
+ apiset ext-ms-win-system-metrics-override-l1-1-1 =
+ apiset ext-ms-win-test-sys1-l1-1-0 =

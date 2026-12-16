@@ -1,5 +1,5 @@
 diff --git a/dlls/winewayland.drv/wayland_pointer.c b/dlls/winewayland.drv/wayland_pointer.c
-index 0c190a9..3677b57 100644
+index 0c190a9a..3677b57f 100644
 --- a/dlls/winewayland.drv/wayland_pointer.c
 +++ b/dlls/winewayland.drv/wayland_pointer.c
 @@ -122,6 +122,41 @@ static HWND wayland_pointer_get_focused_hwnd(void)

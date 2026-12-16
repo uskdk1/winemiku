@@ -1,0 +1,120 @@
+diff --git a/dlls/uxtheme/system.c b/dlls/uxtheme/system.c
+index b5f659d0..7c92f10b 100644
+--- a/dlls/uxtheme/system.c
++++ b/dlls/uxtheme/system.c
+@@ -1381,3 +1381,94 @@ const WCHAR ** WINAPI GetImmersiveColorNamedTypeByIndex(UINT index)
+     FIXME("%u: stub\n", index);
+     return NULL;
+ }
++
++/***********************************************************************
++ * Private immersive/animation APIs used by Windows.UI.Xaml through ext-ms-win-uxtheme-themes.
++ */
++typedef struct
++{
++    COLORREF crStartColor;
++    COLORREF crAccentColor;
++} IMMERSIVE_COLOR_PREFERENCE;
++
++/***********************************************************************
++ *      GetUserColorPreference (UXTHEME.@)
++ */
++HRESULT WINAPI GetUserColorPreference( IMMERSIVE_COLOR_PREFERENCE *pref, BOOL force_reload )
++{
++    static int once;
++    if (!once++) FIXME( "%p %d: semi-stub, Windows default accent\n", pref, force_reload );
++    if (!pref) return E_POINTER;
++    /* Immersive colours carry alpha in the top byte; without it XAML's accent brushes are
++     * transparent (Calculator's "=" button had no fill). */
++    pref->crStartColor  = 0xff000000 | RGB( 0x00, 0x78, 0xd4 );
++    pref->crAccentColor = 0xff000000 | RGB( 0x00, 0x78, 0xd4 );
++    return S_OK;
++}
++
++/***********************************************************************
++ *      GetColorFromPreference (UXTHEME.@)
++ */
++COLORREF WINAPI GetColorFromPreference( const IMMERSIVE_COLOR_PREFERENCE *pref, int color_type, BOOL high_contrast, int mode )
++{
++    /* Windows 11 default accent palette (#0078D4): Light3..Light1, accent, Dark1..Dark3, in
++     * the colour-type order Windows.UI.Xaml's SystemThemingInterop::GetSystemVariantAccentColor
++     * passes (1..7). XAML swaps red and blue itself. */
++    static const COLORREF palette[] =
++    {
++        0xff000000 | RGB( 0x99, 0xeb, 0xff ),  /* 1: SystemAccentColorLight3 */
++        0xff000000 | RGB( 0x4c, 0xc2, 0xff ),  /* 2: SystemAccentColorLight2 */
++        0xff000000 | RGB( 0x00, 0x91, 0xf8 ),  /* 3: SystemAccentColorLight1 */
++        0xff000000 | RGB( 0x00, 0x78, 0xd4 ),  /* 4: SystemAccentColor */
++        0xff000000 | RGB( 0x00, 0x5e, 0xb7 ),  /* 5: SystemAccentColorDark1 */
++        0xff000000 | RGB( 0x00, 0x3d, 0x92 ),  /* 6: SystemAccentColorDark2 */
++        0xff000000 | RGB( 0x00, 0x1a, 0x68 ),  /* 7: SystemAccentColorDark3 */
++    };
++    static int once;
++    if (!once++) FIXME( "%p %d %d %d: semi-stub\n", pref, color_type, high_contrast, mode );
++    if (color_type >= 1 && color_type <= 7) return palette[color_type - 1];
++    return pref ? pref->crAccentColor : 0xff000000 | RGB( 0x00, 0x78, 0xd4 );
++}
++
++/***********************************************************************
++ *      GetThemeAnimationProperty (UXTHEME.@)
++ */
++HRESULT WINAPI GetThemeAnimationProperty( HTHEME theme, int storyboard, int target, int property, void *buffer, DWORD size, DWORD *ret_size )
++{
++    static int once;
++    if (!once++) FIXME( "%p %d %d %d %p %lu %p: stub\n", theme, storyboard, target, property, buffer, size, ret_size );
++    if (ret_size) *ret_size = 0;
++    return HRESULT_FROM_WIN32( ERROR_NOT_FOUND );
++}
++
++/***********************************************************************
++ *      GetThemeAnimationTransform (UXTHEME.@)
++ */
++HRESULT WINAPI GetThemeAnimationTransform( HTHEME theme, int storyboard, int target, DWORD index, void *buffer, DWORD size, DWORD *ret_size )
++{
++    static int once;
++    if (!once++) FIXME( "%p %d %d %lu %p %lu %p: stub\n", theme, storyboard, target, index, buffer, size, ret_size );
++    if (ret_size) *ret_size = 0;
++    return HRESULT_FROM_WIN32( ERROR_NOT_FOUND );
++}
++
++/***********************************************************************
++ *      GetThemeTimingFunction (UXTHEME.@)
++ */
++HRESULT WINAPI GetThemeTimingFunction( HTHEME theme, int timing_function, void *buffer, DWORD size, DWORD *ret_size )
++{
++    static int once;
++    if (!once++) FIXME( "%p %d %p %lu %p: stub\n", theme, timing_function, buffer, size, ret_size );
++    if (ret_size) *ret_size = 0;
++    return HRESULT_FROM_WIN32( ERROR_NOT_FOUND );
++}
++
++/***********************************************************************
++ *      GetIsImmersiveColorUsingHighContrast (UXTHEME.106)
++ */
++BOOL WINAPI GetIsImmersiveColorUsingHighContrast( int cache_mode )
++{
++    static int once;
++    if (!once++) FIXME( "%d: stub\n", cache_mode );
++    return FALSE;
++}
+diff --git a/dlls/uxtheme/uxtheme.spec b/dlls/uxtheme/uxtheme.spec
+index dec298c0..e781b16f 100644
+--- a/dlls/uxtheme/uxtheme.spec
++++ b/dlls/uxtheme/uxtheme.spec
+@@ -48,6 +48,7 @@
+ 98 stdcall GetImmersiveUserColorSetPreference(long long)
+ 100 stdcall -noname GetImmersiveColorNamedTypeByIndex(long)
+ 104 stdcall -noname RefreshImmersiveColorPolicyState()
++106 stdcall -noname GetIsImmersiveColorUsingHighContrast(long)
+ 132 stdcall -noname ShouldAppsUseDarkMode()
+ 133 stdcall -noname AllowDarkModeForWindow(ptr long)
+ 135 stdcall -noname SetPreferredAppMode(long)
+@@ -124,3 +125,8 @@
+ @ stdcall SetThemeAppProperties(long)
+ @ stdcall SetWindowTheme(ptr wstr wstr)
+ @ stdcall SetWindowThemeAttribute(ptr long ptr long)
++120 stdcall GetUserColorPreference(ptr long)
++121 stdcall GetColorFromPreference(ptr long long long)
++@ stdcall GetThemeAnimationProperty(ptr long long long ptr long ptr)
++@ stdcall GetThemeAnimationTransform(ptr long long long ptr long ptr)
++@ stdcall GetThemeTimingFunction(ptr long ptr long ptr)

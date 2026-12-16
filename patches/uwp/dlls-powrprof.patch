@@ -1,0 +1,42 @@
+diff --git a/dlls/powrprof/powrprof.c b/dlls/powrprof/powrprof.c
+index 505e07f6..0260b75c 100644
+--- a/dlls/powrprof/powrprof.c
++++ b/dlls/powrprof/powrprof.c
+@@ -368,10 +368,23 @@ DWORD WINAPI PowerWriteACValueIndex(HKEY key, const GUID *scheme, const GUID *su
+    return ERROR_SUCCESS;
+ }
+ 
++/* There is no power policy to follow here: a registration reports Balanced once, as Windows reports the current
++ * mode straight after registering, and nothing changes after that. */
+ HRESULT WINAPI PowerRegisterForEffectivePowerModeNotifications(ULONG version, EFFECTIVE_POWER_MODE_CALLBACK *callback, void *context, void **handle)
+ {
+-    FIXME("(%lu,%p,%p,%p) stub!\n", version, callback, context, handle);
+-    return E_NOTIMPL;
++    FIXME("(%lu,%p,%p,%p) semi-stub, always balanced\n", version, callback, context, handle);
++    if (!callback || !handle) return E_INVALIDARG;
++    if (!(*handle = HeapAlloc( GetProcessHeap(), 0, 1 ))) return E_OUTOFMEMORY;
++    callback( EffectivePowerModeBalanced, context );
++    return S_OK;
++}
++
++HRESULT WINAPI PowerUnregisterFromEffectivePowerModeNotifications(void *handle)
++{
++    TRACE("(%p)\n", handle);
++    if (!handle) return E_INVALIDARG;
++    HeapFree( GetProcessHeap(), 0, handle );
++    return S_OK;
+ }
+ 
+ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved)
+diff --git a/dlls/powrprof/powrprof.spec b/dlls/powrprof/powrprof.spec
+index 24c6d1d1..5ba7c46d 100644
+--- a/dlls/powrprof/powrprof.spec
++++ b/dlls/powrprof/powrprof.spec
+@@ -18,6 +18,7 @@
+ @ stdcall PowerReadDCValue (ptr ptr ptr ptr ptr ptr ptr)
+ @ stdcall PowerReadFriendlyName (ptr ptr ptr ptr ptr ptr)
+ @ stdcall PowerRegisterForEffectivePowerModeNotifications(long ptr ptr ptr)
++@ stdcall PowerUnregisterFromEffectivePowerModeNotifications(ptr)
+ @ stdcall PowerRegisterSuspendResumeNotification(long ptr ptr)
+ @ stdcall PowerUnregisterSuspendResumeNotification(ptr)
+ @ stdcall PowerSettingRegisterNotification(ptr long ptr ptr)

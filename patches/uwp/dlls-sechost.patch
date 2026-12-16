@@ -1,0 +1,284 @@
+diff --git a/dlls/sechost/sechost.spec b/dlls/sechost/sechost.spec
+index de4f1f3f..b01395bd 100644
+--- a/dlls/sechost/sechost.spec
++++ b/dlls/sechost/sechost.spec
+@@ -17,7 +17,7 @@
+ @ stub AuditSetSystemPolicy
+ @ stub BuildSecurityDescriptorForSharingAccess
+ @ stub BuildSecurityDescriptorForSharingAccessEx
+-@ stub CapabilityCheck
++@ stdcall CapabilityCheck(long wstr ptr)
+ @ stub CapabilityCheckForSingleSessionSku
+ @ stdcall ChangeServiceConfig2A(long long ptr)
+ @ stdcall ChangeServiceConfig2W(long long ptr)
+@@ -94,7 +94,7 @@
+ @ stub EventAccessControl
+ @ stub EventAccessQuery
+ @ stub EventAccessRemove
+-@ stub FreeTransientObjectSecurityDescriptor
++@ stdcall FreeTransientObjectSecurityDescriptor(ptr)
+ @ stub GetDefaultIdentityProvider
+ @ stub GetIdentityProviderInfoByGUID
+ @ stub GetIdentityProviderInfoByName
+@@ -137,17 +137,17 @@
+ @ stub LsaICLookupNamesWithCreds
+ @ stub LsaICLookupSids
+ @ stub LsaICLookupSidsWithCreds
+-@ stub LsaLookupClose
+-@ stub LsaLookupFreeMemory
+-@ stub LsaLookupGetDomainInfo
++@ stdcall LsaLookupClose(ptr)
++@ stdcall LsaLookupFreeMemory(ptr)
++@ stdcall LsaLookupGetDomainInfo(ptr ptr ptr ptr)
+ @ stub LsaLookupManageSidNameMapping
+ @ stdcall LsaLookupNames2(ptr long long ptr ptr ptr) advapi32.LsaLookupNames2
+-@ stub LsaLookupOpenLocalPolicy
++@ stdcall LsaLookupOpenLocalPolicy(ptr) advapi32.LsaLookupOpenLocalPolicy
+ @ stdcall LsaLookupSids(ptr long ptr ptr ptr) advapi32.LsaLookupSids
+-@ stub LsaLookupSids2
+-@ stub LsaLookupTranslateNames
+-@ stub LsaLookupTranslateSids
+-@ stub LsaLookupUserAccountType
++@ stdcall LsaLookupSids2(ptr long long ptr ptr ptr)
++@ stdcall LsaLookupTranslateNames(ptr ptr ptr ptr ptr)
++@ stdcall LsaLookupTranslateSids(ptr ptr ptr ptr ptr)
++@ stdcall LsaLookupUserAccountType(ptr ptr)
+ @ stdcall LsaOpenPolicy(long ptr long long) advapi32.LsaOpenPolicy
+ @ stub LsaOpenSecret
+ @ stdcall LsaQueryInformationPolicy(ptr long ptr) advapi32.LsaQueryInformationPolicy
+@@ -178,7 +178,7 @@
+ @ stdcall QueryServiceStatus(long ptr)
+ @ stdcall QueryServiceStatusEx(long long ptr long ptr)
+ @ stub QueryTraceProcessingHandle
+-@ stub QueryTransientObjectSecurityDescriptor
++@ stdcall QueryTransientObjectSecurityDescriptor(long wstr ptr)
+ @ stub QueryUserServiceName
+ @ stub QueryUserServiceNameForContext
+ @ stdcall RegisterServiceCtrlHandlerA(str ptr)
+@@ -205,4 +205,4 @@
+ @ stub TraceQueryInformation
+ @ stdcall TraceSetInformation(int64 long ptr long)
+ @ stub UnsubscribeServiceChangeNotifications
+-@ stub WaitServiceState
++@ stdcall WaitServiceState(long long long long)
+diff --git a/dlls/sechost/security.c b/dlls/sechost/security.c
+index 17e0f31c..9b4a11a2 100644
+--- a/dlls/sechost/security.c
++++ b/dlls/sechost/security.c
+@@ -26,6 +26,8 @@
+ #include "winbase.h"
+ #include "sddl.h"
+ #include "iads.h"
++#include "winternl.h"
++#include "ntsecapi.h"
+ 
+ #include "wine/debug.h"
+ 
+@@ -845,6 +847,8 @@ static BYTE parse_ace_type( const WCHAR **string_ptr )
+     {
+         { L"AL", SYSTEM_ALARM_ACE_TYPE },
+         { L"AU", SYSTEM_AUDIT_ACE_TYPE },
++        { L"XA", ACCESS_ALLOWED_CALLBACK_ACE_TYPE },
++        { L"XD", ACCESS_DENIED_CALLBACK_ACE_TYPE },
+         { L"A",  ACCESS_ALLOWED_ACE_TYPE },
+         { L"D",  ACCESS_DENIED_ACE_TYPE },
+         { L"ML", SYSTEM_MANDATORY_LABEL_ACE_TYPE },
+@@ -1036,6 +1040,43 @@ static BOOL parse_acl( const WCHAR *string, DWORD *flags, ACL *acl, DWORD *ret_s
+         while (*string == ' ')
+             string++;
+ 
++        /* Callback ACEs (XA/XD) append ;(condition). The binary condition
++         * encoding is not implemented; skip the text so the SD still parses. */
++        if (*string == ';')
++        {
++            int depth = 0;
++            BOOL in_quote = FALSE;
++
++            string++;
++            while (*string == ' ')
++                string++;
++            if (*string == '(')
++            {
++                FIXME( "ignoring callback ACE condition %s\n", debugstr_w(string) );
++                do
++                {
++                    if (*string == '"') in_quote = !in_quote;
++                    else if (!in_quote)
++                    {
++                        if (*string == '(') depth++;
++                        else if (*string == ')') depth--;
++                    }
++                    string++;
++                } while (*string && depth > 0);
++            }
++            while (*string == ' ')
++                string++;
++            /* No binary condition blob is stored, so the ACE must be a plain
++             * allow/deny or wineserver rejects the descriptor. */
++            if (ace)
++            {
++                if (ace->Header.AceType == ACCESS_ALLOWED_CALLBACK_ACE_TYPE)
++                    ace->Header.AceType = ACCESS_ALLOWED_ACE_TYPE;
++                else if (ace->Header.AceType == ACCESS_DENIED_CALLBACK_ACE_TYPE)
++                    ace->Header.AceType = ACCESS_DENIED_ACE_TYPE;
++            }
++        }
++
+         if (*string != ')')
+             goto err;
+         string++;
+@@ -1114,10 +1155,24 @@ static BOOL parse_sd( const WCHAR *string, SECURITY_DESCRIPTOR_RELATIVE *sd, DWO
+         }
+         string++;
+ 
+-        /* Extract token */
++        /* Extract token. Colons inside ACE parentheses (conditional ACEs use
++         * WIN://SYSAPPID) are not section separators. */
+         lptoken = string;
+-        while (*lptoken && *lptoken != ':')
+-            lptoken++;
++        {
++            int depth = 0;
++            BOOL in_quote = FALSE;
++            while (*lptoken)
++            {
++                if (*lptoken == '"') in_quote = !in_quote;
++                else if (!in_quote)
++                {
++                    if (*lptoken == '(') depth++;
++                    else if (*lptoken == ')' && depth) depth--;
++                    else if (*lptoken == ':' && !depth) break;
++                }
++                lptoken++;
++            }
++        }
+ 
+         if (*lptoken)
+             lptoken--;
+@@ -1270,3 +1325,50 @@ BOOL WINAPI DECLSPEC_HOTPATCH ConvertStringSecurityDescriptorToSecurityDescripto
+     if (ret_size) *ret_size = size;
+     return TRUE;
+ }
++
++/******************************************************************************
++ * The LsaLookup* family sechost exports for name resolution is undocumented. Wine has no LSA
++ * lookup service behind it, and the point of implementing these rather than leaving them as spec
++ * stubs is that a stub *aborts the process* while a failing call is something callers handle -
++ * the Feedback Hub walks straight through this on startup.
++ */
++NTSTATUS WINAPI LsaLookupGetDomainInfo( void *policy, void *a, void *b, void *c )
++{
++    FIXME( "(%p %p %p %p): stub\n", policy, a, b, c );
++    return (NTSTATUS)0xc00000bb /* STATUS_NOT_SUPPORTED */;
++}
++
++NTSTATUS WINAPI LsaLookupTranslateNames( void *policy, void *a, void *b, void *c, void *d )
++{
++    FIXME( "(%p %p %p %p %p): stub\n", policy, a, b, c, d );
++    return (NTSTATUS)0xc00000bb /* STATUS_NOT_SUPPORTED */;
++}
++
++NTSTATUS WINAPI LsaLookupTranslateSids( void *policy, void *a, void *b, void *c, void *d )
++{
++    FIXME( "(%p %p %p %p %p): stub\n", policy, a, b, c, d );
++    return (NTSTATUS)0xc00000bb /* STATUS_NOT_SUPPORTED */;
++}
++
++NTSTATUS WINAPI LsaLookupUserAccountType( void *sid, void *type )
++{
++    FIXME( "(%p %p): stub\n", sid, type );
++    return (NTSTATUS)0xc00000bb /* STATUS_NOT_SUPPORTED */;
++}
++
++NTSTATUS WINAPI LsaLookupSids2( void *policy, ULONG flags, ULONG count, void *sids, void *domains, void *names )
++{
++    FIXME( "(%p %#lx %lu %p %p %p): stub\n", policy, flags, count, sids, domains, names );
++    return (NTSTATUS)0xc00000bb /* STATUS_NOT_SUPPORTED */;
++}
++
++void WINAPI LsaLookupFreeMemory( void *buffer )
++{
++    FIXME( "(%p): stub\n", buffer );
++}
++
++NTSTATUS WINAPI LsaLookupClose( void *handle )
++{
++    FIXME( "(%p): stub\n", handle );
++    return 0;
++}
+diff --git a/dlls/sechost/service.c b/dlls/sechost/service.c
+index f05fd2d7..99e2c0e0 100644
+--- a/dlls/sechost/service.c
++++ b/dlls/sechost/service.c
+@@ -28,6 +28,7 @@
+ #include "winternl.h"
+ #include "winuser.h"
+ #include "dbt.h"
++#include "sddl.h"
+ 
+ #include "wine/debug.h"
+ #include "wine/exception.h"
+@@ -2224,3 +2225,63 @@ BOOL WINAPI I_ScUnregisterDeviceNotification( HDEVNOTIFY handle )
+     LeaveCriticalSection(&service_cs);
+     return ret;
+ }
++
++/******************************************************************************
++ *     WaitServiceState   (sechost.@)
++ *
++ * Undocumented, used by CoreMessaging.dll to wait for the CoreMessagingRegistrar service.
++ * Polls the service status until it reaches the desired state or the timeout expires.
++ */
++DWORD WINAPI WaitServiceState( SC_HANDLE service, DWORD desired_state, DWORD timeout, HANDLE cancel_event )
++{
++    DWORD start = GetTickCount();
++    SERVICE_STATUS status;
++
++    FIXME( "%p %lu %lu %p: semi-stub\n", service, desired_state, timeout, cancel_event );
++    for (;;)
++    {
++        if (!QueryServiceStatus( service, &status )) return GetLastError();
++        if (status.dwCurrentState == desired_state) return ERROR_SUCCESS;
++        if (timeout != INFINITE && GetTickCount() - start >= timeout) return ERROR_TIMEOUT;
++        if (cancel_event && WaitForSingleObject( cancel_event, 100 ) == WAIT_OBJECT_0) return ERROR_CANCELLED;
++        if (!cancel_event) Sleep( 100 );
++    }
++}
++
++/******************************************************************************
++ *     QueryTransientObjectSecurityDescriptor   (sechost.@)
++ *
++ * Undocumented. Returns the default security descriptor for a transient kernel object of the given
++ * type (CoreMessaging asks for type 8 when creating its ALPC registrar port). We hand out a
++ * descriptor granting everyone full access; there is no AppContainer isolation to honour here.
++ */
++DWORD WINAPI QueryTransientObjectSecurityDescriptor( DWORD type, const WCHAR *name, PSECURITY_DESCRIPTOR *sd )
++{
++    FIXME( "%lu %s %p: semi-stub\n", type, debugstr_w(name), sd );
++    if (!sd) return ERROR_INVALID_PARAMETER;
++    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW( L"D:(A;;GA;;;WD)", SDDL_REVISION_1, sd, NULL ))
++        return GetLastError();
++    return ERROR_SUCCESS;
++}
++
++/******************************************************************************
++ *     FreeTransientObjectSecurityDescriptor   (sechost.@)
++ */
++void WINAPI FreeTransientObjectSecurityDescriptor( PSECURITY_DESCRIPTOR sd )
++{
++    TRACE( "%p\n", sd );
++    LocalFree( sd );
++}
++
++/******************************************************************************
++ *     CapabilityCheck   (sechost.@)
++ *
++ * Full-trust hosting: every capability is granted.
++ */
++BOOL WINAPI CapabilityCheck( HANDLE token, const WCHAR *capability, BOOL *has_capability )
++{
++    static int once;
++    if (!once++) FIXME( "%p %s %p: semi-stub, granting\n", token, debugstr_w(capability), has_capability );
++    if (has_capability) *has_capability = TRUE;
++    return TRUE;
++}

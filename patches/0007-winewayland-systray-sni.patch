@@ -1,5 +1,5 @@
 diff --git a/dlls/winewayland.drv/Makefile.in b/dlls/winewayland.drv/Makefile.in
-index 411d045..dd50d42 100644
+index 411d045f..dd50d421 100644
 --- a/dlls/winewayland.drv/Makefile.in
 +++ b/dlls/winewayland.drv/Makefile.in
 @@ -1,7 +1,7 @@
@@ -34,7 +34,7 @@ index 411d045..dd50d42 100644
  	xdg-shell.xml \
  	xdg-toplevel-icon-v1.xml
 diff --git a/dlls/winewayland.drv/dllmain.c b/dlls/winewayland.drv/dllmain.c
-index 8055d88..0932ca4 100644
+index 8055d883..0932ca44 100644
 --- a/dlls/winewayland.drv/dllmain.c
 +++ b/dlls/winewayland.drv/dllmain.c
 @@ -38,6 +38,13 @@ static DWORD WINAPI wayland_read_events_thread(void *arg)
@@ -62,7 +62,7 @@ index 8055d88..0932ca4 100644
      return TRUE;
  }
 diff --git a/dlls/winewayland.drv/unixlib.h b/dlls/winewayland.drv/unixlib.h
-index d9378fe..0ca88d3 100644
+index d9378fe8..0ca88d37 100644
 --- a/dlls/winewayland.drv/unixlib.h
 +++ b/dlls/winewayland.drv/unixlib.h
 @@ -28,6 +28,8 @@ enum waylanddrv_unix_func
@@ -75,7 +75,7 @@ index d9378fe..0ca88d3 100644
  };
  
 diff --git a/dlls/winewayland.drv/wayland.c b/dlls/winewayland.drv/wayland.c
-index 118ee2d..f88c640 100644
+index 118ee2d6..f88c6409 100644
 --- a/dlls/winewayland.drv/wayland.c
 +++ b/dlls/winewayland.drv/wayland.c
 @@ -184,6 +184,11 @@ static void registry_handle_global(void *data, struct wl_registry *registry,
@@ -92,7 +92,7 @@ index 118ee2d..f88c640 100644
          process_wayland.wl_data_device_manager =
 diff --git a/dlls/winewayland.drv/wayland_systray.c b/dlls/winewayland.drv/wayland_systray.c
 new file mode 100644
-index 0000000..e5cd6cd
+index 00000000..e5cd6cd6
 --- /dev/null
 +++ b/dlls/winewayland.drv/wayland_systray.c
 @@ -0,0 +1,421 @@
@@ -518,7 +518,7 @@ index 0000000..e5cd6cd
 +    return STATUS_UNSUCCESSFUL;
 +}
 diff --git a/dlls/winewayland.drv/waylanddrv_main.c b/dlls/winewayland.drv/waylanddrv_main.c
-index 275a390..75857ed 100644
+index 275a3907..75857ed5 100644
 --- a/dlls/winewayland.drv/waylanddrv_main.c
 +++ b/dlls/winewayland.drv/waylanddrv_main.c
 @@ -35,11 +35,13 @@ char *process_name = NULL;
@@ -571,7 +571,7 @@ index 275a390..75857ed 100644
  C_ASSERT(ARRAYSIZE(__wine_unix_call_wow64_funcs) == waylanddrv_unix_func_count);
 diff --git a/dlls/winewayland.drv/wlr-layer-shell-unstable-v1.xml b/dlls/winewayland.drv/wlr-layer-shell-unstable-v1.xml
 new file mode 100644
-index 0000000..d62fd51
+index 00000000..d62fd51e
 --- /dev/null
 +++ b/dlls/winewayland.drv/wlr-layer-shell-unstable-v1.xml
 @@ -0,0 +1,390 @@

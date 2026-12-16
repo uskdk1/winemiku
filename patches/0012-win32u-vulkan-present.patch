@@ -1,5 +1,5 @@
 diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
-index 3265d74..e931d29 100644
+index 045a53ac..269c3336 100644
 --- a/dlls/win32u/vulkan.c
 +++ b/dlls/win32u/vulkan.c
 @@ -155,6 +155,7 @@ struct swapchain
@@ -10,18 +10,18 @@ index 3265d74..e931d29 100644
  };
  
  static struct swapchain *swapchain_from_handle( VkSwapchainKHR handle )
-@@ -1623,7 +1624,9 @@ static void adjust_surface_capabilities( struct vulkan_instance *instance, struc
+@@ -1637,7 +1638,9 @@ static void adjust_surface_capabilities( struct vulkan_instance *instance, struc
  
      /* Update the image extents to match what the Win32 WSI would provide. */
      /* FIXME: handle DPI scaling, somehow */
--    get_surface_rect( surface->hwnd, &client_rect, get_dpi_for_window( surface->hwnd ) );
+-    get_surface_rect( surface->hwnd, &client_rect, FALSE );
 +    if (client_surface_is_unmapped( surface->hwnd ) ||
-+        !get_surface_rect( surface->hwnd, &client_rect, get_dpi_for_window( surface->hwnd ) ))
++        !get_surface_rect( surface->hwnd, &client_rect, FALSE ))
 +        SetRectEmpty( &client_rect );
      capabilities->minImageExtent.width = client_rect.right - client_rect.left;
      capabilities->minImageExtent.height = client_rect.bottom - client_rect.top;
      capabilities->maxImageExtent.width = client_rect.right - client_rect.left;
-@@ -1931,6 +1934,7 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
+@@ -1943,6 +1946,7 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
      vulkan_object_init( &swapchain->obj.obj, host_swapchain );
      swapchain->surface = surface;
      swapchain->extents = create_info->imageExtent;
@@ -29,7 +29,7 @@ index 3265d74..e931d29 100644
      instance->p_insert_object( instance, &swapchain->obj.obj );
  
      *ret = swapchain->obj.client.swapchain;
-@@ -1965,6 +1969,12 @@ static VkResult win32u_vkAcquireNextImage2KHR( VkDevice client_device, const VkA
+@@ -1977,6 +1981,12 @@ static VkResult win32u_vkAcquireNextImage2KHR( VkDevice client_device, const VkA
      RECT client_rect;
      VkResult res;
  
@@ -42,7 +42,7 @@ index 3265d74..e931d29 100644
      acquire_info_host.swapchain = swapchain->obj.host.swapchain;
      acquire_info_host.semaphore = semaphore ? semaphore->host.semaphore : 0;
      acquire_info_host.fence = fence ? fence->host.fence : 0;
-@@ -1992,6 +2002,12 @@ static VkResult win32u_vkAcquireNextImageKHR( VkDevice client_device, VkSwapchai
+@@ -2004,6 +2014,12 @@ static VkResult win32u_vkAcquireNextImageKHR( VkDevice client_device, VkSwapchai
      RECT client_rect;
      VkResult res;
  
@@ -55,7 +55,7 @@ index 3265d74..e931d29 100644
      res = device->p_vkAcquireNextImageKHR( device->host.device, swapchain->obj.host.swapchain, timeout,
                                                semaphore ? semaphore->host.semaphore : 0, fence ? fence->host.fence : 0,
                                                image_index );
-@@ -2014,6 +2030,7 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
+@@ -2026,6 +2042,7 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
      VkSwapchainKHR swapchains_buffer[16], *swapchains = swapchains_buffer;
      struct vulkan_device *device = queue->device;
      const VkSwapchainKHR *client_swapchains;
@@ -63,7 +63,7 @@ index 3265d74..e931d29 100644
      VkResult res;
  
      TRACE( "queue %p, present_info %p\n", queue, present_info );
-@@ -2045,7 +2062,50 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
+@@ -2057,7 +2074,50 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
          client_surface_update( surface->client );
      }
  
@@ -114,14 +114,14 @@ index 3265d74..e931d29 100644
  
      for (uint32_t i = 0; i < present_info->swapchainCount; i++)
      {
-@@ -2057,9 +2117,12 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
+@@ -2069,9 +2129,12 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
          client_surface_present( surface->client );
  
          if (swapchain_res < VK_SUCCESS) continue;
--        if (!get_surface_rect( surface->hwnd, &client_rect, get_dpi_for_window( surface->hwnd ) ))
+-        if (!get_surface_rect( surface->hwnd, &client_rect, FALSE ))
 +        if (client_surface_is_unmapped( surface->hwnd ) ||
 +            swapchain->unmap_serial != client_surface_get_unmap_serial( surface->hwnd ) ||
-+            !get_surface_rect( surface->hwnd, &client_rect, get_dpi_for_window( surface->hwnd ) ) ||
++            !get_surface_rect( surface->hwnd, &client_rect, FALSE ) ||
 +            IsRectEmpty( &client_rect ))
          {
 -            WARN( "Swapchain window %p is invalid, returning VK_ERROR_OUT_OF_DATE_KHR\n", surface->hwnd );
@@ -130,10 +130,10 @@ index 3265d74..e931d29 100644
              if (res >= VK_SUCCESS) res = VK_ERROR_OUT_OF_DATE_KHR;
          }
 diff --git a/dlls/win32u/win32u_private.h b/dlls/win32u/win32u_private.h
-index 16493b6..39b45c7 100644
+index aa42913c..996fa1b8 100644
 --- a/dlls/win32u/win32u_private.h
 +++ b/dlls/win32u/win32u_private.h
-@@ -344,6 +344,10 @@ extern HWND get_progman_window(void);
+@@ -351,6 +351,10 @@ extern HWND get_progman_window(void);
  extern HWND get_taskman_window(void);
  extern HWND get_client_surface_window( struct client_surface *surface );
  extern void client_surface_update( struct client_surface *surface );
@@ -145,7 +145,7 @@ index 16493b6..39b45c7 100644
  extern BOOL client_surface_get_size( struct client_surface *surface, SIZE *virtual_size, SIZE *monitor_size );
  extern void use_window_client_surface( struct client_surface *surface, BOOL use );
 diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
-index 3b804d5..2185beb 100644
+index 21934be5..49cd1a50 100644
 --- a/dlls/win32u/window.c
 +++ b/dlls/win32u/window.c
 @@ -24,6 +24,8 @@
@@ -157,7 +157,7 @@ index 3b804d5..2185beb 100644
  
  #include "ntstatus.h"
  #include "ntgdi_private.h"
-@@ -292,9 +294,179 @@ void *free_user_handle( HANDLE handle, unsigned short type )
+@@ -290,9 +292,179 @@ void *free_user_handle( HANDLE handle, unsigned short type )
  }
  
  static pthread_mutex_t surfaces_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -337,7 +337,7 @@ index 3b804d5..2185beb 100644
  static void client_surface_detach_locked( struct client_surface *surface )
  {
      if (!surface->hwnd) return;
-@@ -321,6 +493,10 @@ static void client_surface_release_locked( struct client_surface *surface )
+@@ -319,6 +491,10 @@ static void client_surface_release_locked( struct client_surface *surface )
  void detach_client_surfaces( HWND hwnd )
  {
      struct client_surface *surface, *next;
@@ -348,7 +348,7 @@ index 3b804d5..2185beb 100644
  
      pthread_mutex_lock( &surfaces_lock );
  
-@@ -330,6 +506,8 @@ void detach_client_surfaces( HWND hwnd )
+@@ -328,6 +504,8 @@ void detach_client_surfaces( HWND hwnd )
          if (surface->hwnd == hwnd) client_surface_release_locked( surface );
  
      pthread_mutex_unlock( &surfaces_lock );
@@ -357,15 +357,15 @@ index 3b804d5..2185beb 100644
  }
  
  static RECT get_client_surface_rects( HWND toplevel, HWND hwnd, RECT *monitor_rect )
-@@ -2331,6 +2509,7 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
-     HWND owner_hint, surface_win = 0, toplevel;
-     struct ratio raw_dpi, dpi = get_thread_dpi();
+@@ -2357,6 +2535,7 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
+     struct ratio scale;
+     UINT dpi = get_thread_dpi();
      BOOL ret, is_layered, is_child, need_icons = FALSE;
 +    DWORD old_style = 0, new_style = 0;
      struct window_rects old_rects;
      RECT extra_rects[3];
      struct window_surface *old_surface;
-@@ -2348,6 +2527,7 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
+@@ -2374,6 +2553,7 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
      if (IsRectEmpty( &valid_rects[0] ) || is_layered) valid_rects = NULL;
  
      if (!(win = get_win_ptr( hwnd )) || win == WND_DESKTOP || win == WND_OTHER_PROCESS) return FALSE;
@@ -373,7 +373,7 @@ index 3b804d5..2185beb 100644
      old_surface = win->surface;
      if (old_surface != new_surface) swp_flags |= SWP_FRAMECHANGED;  /* force refreshing non-client area */
  
-@@ -2435,6 +2615,7 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
+@@ -2460,6 +2640,7 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
              if (is_fullscreen( &monitor_info, &new_rects->window )) swp_flags &= ~WINE_SWP_RESIZABLE;
              monitor_rects = map_window_rects_virt_to_raw( *new_rects, dpi );
          }
@@ -381,12 +381,13 @@ index 3b804d5..2185beb 100644
      }
  
      release_win_ptr( win );
-@@ -2502,9 +2683,20 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
+@@ -2534,10 +2715,21 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
          if (!owner_hint) owner_hint = NtUserWindowFromPoint(new_rects->window.left - 1, new_rects->window.top - 1);
          if (owner_hint) owner_hint = NtUserGetAncestor(owner_hint, GA_ROOT);
  
 -        user_driver->pWindowPosChanged( hwnd, insert_after, owner_hint, swp_flags, &monitor_rects,
--                                        get_driver_window_surface( new_surface, raw_dpi ) );
+-                                        get_driver_window_surface( new_surface, scale ) );
+-        invalidate_opengl_swapchains( toplevel, hwnd );
 -        update_client_surfaces( toplevel );
 +        {
 +            BOOL unmapping = (swp_flags & SWP_HIDEWINDOW) ||
@@ -397,7 +398,8 @@ index 3b804d5..2185beb 100644
 +            if (unmapping) client_surfaces_begin_unmap( unmap_target );
 +
 +            user_driver->pWindowPosChanged( hwnd, insert_after, owner_hint, swp_flags, &monitor_rects,
-+                                            get_driver_window_surface( new_surface, raw_dpi ) );
++                                            get_driver_window_surface( new_surface, scale ) );
++            invalidate_opengl_swapchains( toplevel, hwnd );
 +            update_client_surfaces( toplevel );
 +
 +            if (unmapping) client_surfaces_end_unmap( unmap_target, FALSE );

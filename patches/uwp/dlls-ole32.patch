@@ -1,0 +1,260 @@
+diff --git a/dlls/ole32/Makefile.in b/dlls/ole32/Makefile.in
+index d91833b1..f9f2caf6 100644
+--- a/dlls/ole32/Makefile.in
++++ b/dlls/ole32/Makefile.in
+@@ -25,6 +25,7 @@ SOURCES = \
+ 	filemoniker.c \
+ 	ftmarshal.c \
+ 	git.c \
++	inspectable_guid.c \
+ 	irot.idl \
+ 	itemmoniker.c \
+ 	marshal.c \
+@@ -32,10 +33,13 @@ SOURCES = \
+ 	nodrop.svg \
+ 	ole2.c \
+ 	ole2stubs.c \
++	ole32_activation.idl \
++	ole32_inspectable.idl \
+ 	ole32_main.c \
+ 	ole32_objidl.idl \
+ 	ole32_oleidl.idl \
+ 	ole32_unknwn.idl \
++	ole32_weakreference.idl \
+ 	ole32res.rc \
+ 	oleobj.c \
+ 	oleproxy.c \
+@@ -45,4 +49,4 @@ SOURCES = \
+ 	storage32.c \
+ 	usrmarshal.c
+ 
+-dlldata_EXTRADEFS = -DENTRY_PREFIX=OLE32_ -DPROXY_CLSID=CLSID_PSFactoryBuffer -DWINE_REGISTER_DLL
++dlldata_EXTRADEFS = -DENTRY_PREFIX=OLE32_ -DPROXY_CLSID=CLSID_PSFactoryBuffer -DWINE_REGISTER_DLL -DPROXY_DELEGATION
+diff --git a/dlls/ole32/git.c b/dlls/ole32/git.c
+index 4e432723..9f6225af 100644
+--- a/dlls/ole32/git.c
++++ b/dlls/ole32/git.c
+@@ -54,7 +54,8 @@ typedef struct StdGITEntry
+ {
+   DWORD cookie;
+   IID iid;         /* IID of the interface */
+-  IStream* stream; /* Holds the marshalled interface */
++  IStream* stream; /* Holds the marshalled interface, NULL for an agile object */
++  IUnknown* agile; /* An agile object is handed out as itself, see below */
+ 
+   struct list entry;
+ } StdGITEntry;
+@@ -159,6 +160,7 @@ StdGlobalInterfaceTable_RegisterInterfaceInGlobal(
+ {
+   StdGlobalInterfaceTableImpl* const This = impl_from_IGlobalInterfaceTable(iface);
+   IStream* stream = NULL;
++  IUnknown* agile = NULL;
+   HRESULT hres;
+   StdGITEntry* entry;
+   LARGE_INTEGER zero;
+@@ -166,27 +168,58 @@ StdGlobalInterfaceTable_RegisterInterfaceInGlobal(
+   TRACE("iface=%p, pUnk=%p, riid=%s, pdwCookie=0x%p\n", iface, pUnk, debugstr_guid(riid), pdwCookie);
+ 
+   if (pUnk == NULL) return E_INVALIDARG;
+-  
+-  /* marshal the interface */
+-  TRACE("About to marshal the interface\n");
+ 
+-  hres = CreateStreamOnHGlobal(0, TRUE, &stream);
+-  if (hres != S_OK) return hres;
+-  hres = CoMarshalInterface(stream, riid, pUnk, MSHCTX_INPROC, NULL, MSHLFLAGS_TABLESTRONG);
+-  if (hres != S_OK)
++  /* An object that declares itself agile is valid in every apartment as it stands, so keep it
++   * as it is instead of marshalling it. WinRT relies on this: its parameterized delegates are
++   * agile and have no proxy registered, so marshalling one would fail outright. */
++  if (SUCCEEDED(IUnknown_QueryInterface(pUnk, &IID_IAgileObject, (void **)&agile)))
+   {
+-    IStream_Release(stream);
+-    return hres;
++    IUnknown_Release(agile);
++    agile = NULL;
++    hres = IUnknown_QueryInterface(pUnk, riid, (void **)&agile);
++    if (hres != S_OK) return hres;
++    TRACE("Object is agile, registering it directly.\n");
+   }
++  else
++  {
++    /* marshal the interface */
++    TRACE("About to marshal the interface\n");
++
++    hres = CreateStreamOnHGlobal(0, TRUE, &stream);
++    if (hres != S_OK) return hres;
++    hres = CoMarshalInterface(stream, riid, pUnk, MSHCTX_INPROC, NULL, MSHLFLAGS_TABLESTRONG);
++    if (hres == E_NOINTERFACE)
++    {
++      /* No proxy is registered for the interface. WinRT hits this with parameterized delegates,
++       * which Windows marshals from metadata; in process there is nothing to send over the wire,
++       * so hold a direct reference rather than failing the caller. */
++      FIXME("No proxy for %s, registering the object directly.\n", debugstr_guid(riid));
++      IStream_Release(stream);
++      stream = NULL;
++      hres = IUnknown_QueryInterface(pUnk, riid, (void **)&agile);
++    }
++    if (hres != S_OK)
++    {
++      if (stream) IStream_Release(stream);
++      return hres;
++    }
+ 
+-  zero.QuadPart = 0;
+-  IStream_Seek(stream, zero, STREAM_SEEK_SET, NULL);
++    if (stream)
++    {
++      zero.QuadPart = 0;
++      IStream_Seek(stream, zero, STREAM_SEEK_SET, NULL);
++    }
++  }
+ 
+   entry = malloc(sizeof(*entry));
+   if (!entry)
+   {
+-      CoReleaseMarshalData(stream);
+-      IStream_Release(stream);
++      if (agile) IUnknown_Release(agile);
++      if (stream)
++      {
++        CoReleaseMarshalData(stream);
++        IStream_Release(stream);
++      }
+       return E_OUTOFMEMORY;
+   }
+ 
+@@ -194,6 +227,7 @@ StdGlobalInterfaceTable_RegisterInterfaceInGlobal(
+   
+   entry->iid = *riid;
+   entry->stream = stream;
++  entry->agile = agile;
+   entry->cookie = This->nextCookie;
+   This->nextCookie++; /* inc the cookie count */
+ 
+@@ -231,7 +265,14 @@ StdGlobalInterfaceTable_RevokeInterfaceFromGlobal(
+   list_remove(&entry->entry);
+ 
+   LeaveCriticalSection(&git_section);
+-  
++
++  if (entry->agile)
++  {
++    IUnknown_Release(entry->agile);
++    free(entry);
++    return S_OK;
++  }
++
+   /* Free the stream */
+   hr = CoReleaseMarshalData(entry->stream);
+   if (hr != S_OK)
+@@ -268,6 +309,13 @@ StdGlobalInterfaceTable_GetInterfaceFromGlobal(
+ 
+   TRACE("entry=%p\n", entry);
+ 
++  if (entry->agile)
++  {
++    hres = IUnknown_QueryInterface(entry->agile, riid, ppv);
++    LeaveCriticalSection(&git_section);
++    return hres;
++  }
++
+   hres = IStream_Clone(entry->stream, &stream);
+ 
+   LeaveCriticalSection(&git_section);
+diff --git a/dlls/ole32/inspectable_guid.c b/dlls/ole32/inspectable_guid.c
+new file mode 100644
+index 00000000..838e47fa
+--- /dev/null
++++ b/dlls/ole32/inspectable_guid.c
+@@ -0,0 +1,20 @@
++/*
++ * IID_IInspectable for ole32's built-in IInspectable proxy/stub
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++#include "windef.h"
++#include "guiddef.h"
++const GUID IID_IInspectable = { 0xaf86e2e0, 0xb12d, 0x4c6a, { 0x9c, 0x5a, 0xd7, 0xaa, 0x65, 0x10, 0x1e, 0x90 } };
+diff --git a/dlls/ole32/ole32_activation.idl b/dlls/ole32/ole32_activation.idl
+new file mode 100644
+index 00000000..a155805a
+--- /dev/null
++++ b/dlls/ole32/ole32_activation.idl
+@@ -0,0 +1,18 @@
++/*
++ * Proxy/stub for IActivationFactory. Windows registers it under the standard PSFactoryBuffer
++ * CLSID, so a WinRT class served out of process (a packaged com:ExeServer such as the Xbox app's
++ * XboxPcAppFT.exe) can hand its activation factory across the apartment boundary.
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ */
++
++#pragma makedep ident
++#pragma makedep proxy
++#pragma makedep register
++
++#include "activation.idl"
+diff --git a/dlls/ole32/ole32_inspectable.idl b/dlls/ole32/ole32_inspectable.idl
+new file mode 100644
+index 00000000..be4d224d
+--- /dev/null
++++ b/dlls/ole32/ole32_inspectable.idl
+@@ -0,0 +1,16 @@
++/*
++ * Proxy/stub for IInspectable, the base of every WinRT interface. Windows registers it under the
++ * standard PSFactoryBuffer CLSID; delegating proxies for WinRT interfaces need it.
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ */
++
++#pragma makedep proxy
++#pragma makedep register
++
++#include "inspectable.idl"
+diff --git a/dlls/ole32/ole32_weakreference.idl b/dlls/ole32/ole32_weakreference.idl
+new file mode 100644
+index 00000000..1676623e
+--- /dev/null
++++ b/dlls/ole32/ole32_weakreference.idl
+@@ -0,0 +1,18 @@
++/*
++ * Proxies/stubs for IWeakReference and IWeakReferenceSource. Windows registers them under the
++ * standard PSFactoryBuffer CLSID; C++/WinRT takes a weak_ref to objects that live in another
++ * process (the Xbox app does to its full-trust server's interop objects).
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ */
++
++#pragma makedep ident
++#pragma makedep proxy
++#pragma makedep register
++
++#include "weakreference.idl"

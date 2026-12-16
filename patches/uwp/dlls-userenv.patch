@@ -1,0 +1,35 @@
+diff --git a/dlls/userenv/userenv.spec b/dlls/userenv/userenv.spec
+index 6395bba1..782cad3b 100644
+--- a/dlls/userenv/userenv.spec
++++ b/dlls/userenv/userenv.spec
+@@ -22,3 +22,4 @@
+ @ stdcall RegisterGPNotification(long long)
+ @ stdcall UnloadUserProfile(ptr ptr)
+ @ stdcall UnregisterGPNotification(long)
++@ stdcall DeriveAppContainerSidFromAppContainerName(wstr ptr)
+diff --git a/dlls/userenv/userenv_main.c b/dlls/userenv/userenv_main.c
+index 6070ec1e..c44677b3 100644
+--- a/dlls/userenv/userenv_main.c
++++ b/dlls/userenv/userenv_main.c
+@@ -725,3 +725,21 @@ HRESULT WINAPI CreateAppContainerProfile(PCWSTR container_name, PCWSTR display_n
+ 
+     return E_NOTIMPL;
+ }
++
++/***********************************************************************
++ *           DeriveAppContainerSidFromAppContainerName   (USERENV.@)
++ *
++ * Windows derives S-1-15-2-<8 words of SHA-256(lowercase name)>. Only a stable per-name SID is needed here.
++ */
++HRESULT WINAPI DeriveAppContainerSidFromAppContainerName( const WCHAR *name, PSID *sid )
++{
++    SID_IDENTIFIER_AUTHORITY authority = { { 0, 0, 0, 0, 0, 15 } };   /* SECURITY_APP_PACKAGE_AUTHORITY */
++    DWORD words[8] = { 0 }, i;
++
++    TRACE( "%s %p\n", debugstr_w(name), sid );
++    if (!name || !sid) return E_INVALIDARG;
++    for (i = 0; name[i]; i++) words[i % 8] = words[i % 8] * 31 + towlower( name[i] );
++    if (!AllocateAndInitializeSid( &authority, 8, 2, words[0], words[1], words[2], words[3], words[4], words[5], words[6], sid ))
++        return HRESULT_FROM_WIN32( GetLastError() );
++    return S_OK;
++}

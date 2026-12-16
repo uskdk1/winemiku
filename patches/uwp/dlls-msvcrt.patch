@@ -1,0 +1,244 @@
+diff --git a/dlls/msvcrt/exit.c b/dlls/msvcrt/exit.c
+index 153e8439..c7a27359 100644
+--- a/dlls/msvcrt/exit.c
++++ b/dlls/msvcrt/exit.c
+@@ -251,7 +251,46 @@ void CDECL _amsg_exit(int errnum)
+  */
+ void CDECL abort(void)
+ {
++  /* WINE_UWP_TRACE_EXIT: name the caller. A crash reporter (Sentry/crashpad) catches SIGABRT and
++   * kills the process from outside, so an abort otherwise leaves no trace at all. */
++  void (WINAPI *trace_exit)( const char *, DWORD ) =
++      (void *)GetProcAddress( GetModuleHandleW( L"ntdll.dll" ), "__wine_trace_exit" );
++
+   TRACE("()\n");
++  if (trace_exit)
++  {
++      trace_exit( "abort", 3 );
++#ifdef __x86_64__
++      {
++          CONTEXT ctx;
++          unsigned int i;
++
++          RtlCaptureContext( &ctx );
++          for (i = 0; i < 40; i++)
++          {
++              RUNTIME_FUNCTION *func;
++              ULONG64 base, frame;
++              void *handler_data;
++              HMODULE mod;
++              WCHAR name[MAX_PATH];
++
++              if (GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
++                                      (void *)ctx.Rip, &mod ) && GetModuleFileNameW( mod, name, MAX_PATH ))
++                  ERR( "abort frame %u: %s+%#Ix\n", i, debugstr_w( wcsrchr( name, '\\' ) + 1 ), (ULONG_PTR)(ctx.Rip - (ULONG64)mod) );
++              else
++                  ERR( "abort frame %u: %#Ix\n", i, (ULONG_PTR)ctx.Rip );
++              if (!(func = RtlLookupFunctionEntry( ctx.Rip, &base, NULL )))
++              {
++                  /* leaf: the return address is at rsp */
++                  ctx.Rip = *(ULONG64 *)ctx.Rsp;
++                  ctx.Rsp += 8;
++              }
++              else RtlVirtualUnwind( UNW_FLAG_NHANDLER, base, ctx.Rip, func, &ctx, &handler_data, &frame, NULL );
++              if (!ctx.Rip) break;
++          }
++      }
++#endif
++  }
+ 
+ #if (_MSVCR_VER > 0 && _MSVCR_VER < 100) || _MSVCR_VER == 120 || defined(_DEBUG)
+   if (MSVCRT_abort_behavior & _WRITE_ABORT_MSG)
+diff --git a/dlls/msvcrt/mbcs.c b/dlls/msvcrt/mbcs.c
+index 4dac29d5..29031471 100644
+--- a/dlls/msvcrt/mbcs.c
++++ b/dlls/msvcrt/mbcs.c
+@@ -3611,3 +3611,168 @@ int CDECL _ismbcl2(unsigned int c)
+ {
+     return _ismbcl2_l(c, NULL);
+ }
++
++#if _MSVCR_VER>=140
++
++/* The UCRT's char16_t/char32_t conversions are UTF-8 whatever the locale. The state word holds
++ * either a partial UTF-8 sequence (bits 24-25: bytes still to come, low 21 bits: the code point so
++ * far), a high surrogate waiting for its pair (c16rtomb), or a low surrogate still to be returned
++ * (mbrtoc16). */
++#define C16_PENDING_HIGH 0x40000000
++#define C16_PENDING_LOW  0x80000000
++#define UTF8_MORE_SHIFT  24
++
++static size_t utf8_put(char *dst, unsigned int c)
++{
++    if (c < 0x80) { dst[0] = c; return 1; }
++    if (c < 0x800) { dst[0] = 0xc0 | (c >> 6); dst[1] = 0x80 | (c & 0x3f); return 2; }
++    if (c < 0x10000)
++    {
++        dst[0] = 0xe0 | (c >> 12); dst[1] = 0x80 | ((c >> 6) & 0x3f); dst[2] = 0x80 | (c & 0x3f);
++        return 3;
++    }
++    dst[0] = 0xf0 | (c >> 18); dst[1] = 0x80 | ((c >> 12) & 0x3f);
++    dst[2] = 0x80 | ((c >> 6) & 0x3f); dst[3] = 0x80 | (c & 0x3f);
++    return 4;
++}
++
++/*********************************************************************
++ *              c32rtomb (UCRTBASE.@)
++ */
++size_t CDECL c32rtomb(char *dst, unsigned int c, mbstate_t *state)
++{
++    char buf[4];
++
++    if (!dst) { dst = buf; c = 0; }
++    if (c > 0x10ffff || (c >= 0xd800 && c <= 0xdfff))
++    {
++        *_errno() = EILSEQ;
++        return -1;
++    }
++    if (state) *state = 0;
++    return utf8_put(dst, c);
++}
++
++/*********************************************************************
++ *              c16rtomb (UCRTBASE.@)
++ */
++size_t CDECL c16rtomb(char *dst, unsigned short c, mbstate_t *state)
++{
++    static mbstate_t internal;
++    char buf[4];
++
++    if (!state) state = &internal;
++    if (!dst) { dst = buf; c = 0; }
++    if (*state & C16_PENDING_HIGH)
++    {
++        unsigned int high = *state & 0xffff;
++
++        *state = 0;
++        if (c < 0xdc00 || c > 0xdfff) goto invalid;
++        return utf8_put(dst, 0x10000 + ((high - 0xd800) << 10) + (c - 0xdc00));
++    }
++    if (c >= 0xd800 && c <= 0xdbff)
++    {
++        *state = C16_PENDING_HIGH | c;
++        return 0;
++    }
++    if (c >= 0xdc00 && c <= 0xdfff) goto invalid;
++    *state = 0;
++    return utf8_put(dst, c);
++
++invalid:
++    *_errno() = EILSEQ;
++    return -1;
++}
++
++/* Decode one UTF-8 character; returns bytes consumed, (size_t)-2 for an incomplete one (kept in
++ * the state), or (size_t)-1 for an invalid one. */
++static size_t utf8_get(unsigned int *out, const char *str, size_t n, mbstate_t *state)
++{
++    unsigned int more = ((unsigned int)*state >> UTF8_MORE_SHIFT) & 3, c = *state & 0x1fffff;
++    size_t i = 0;
++
++    if (!more)
++    {
++        unsigned char b;
++
++        if (!n) return -2;
++        b = str[i++];
++        if (b < 0x80) { c = b; more = 0; }
++        else if ((b & 0xe0) == 0xc0 && b >= 0xc2) { c = b & 0x1f; more = 1; }
++        else if ((b & 0xf0) == 0xe0) { c = b & 0x0f; more = 2; }
++        else if ((b & 0xf8) == 0xf0 && b <= 0xf4) { c = b & 0x07; more = 3; }
++        else goto invalid;
++    }
++    while (more && i < n)
++    {
++        unsigned char b = str[i++];
++
++        if ((b & 0xc0) != 0x80) goto invalid;
++        c = (c << 6) | (b & 0x3f);
++        more--;
++    }
++    if (more)
++    {
++        *state = (more << UTF8_MORE_SHIFT) | c;
++        return -2;
++    }
++    *state = 0;
++    if (c > 0x10ffff || (c >= 0xd800 && c <= 0xdfff)) goto invalid;
++    *out = c;
++    return i;
++
++invalid:
++    *state = 0;
++    *_errno() = EILSEQ;
++    return -1;
++}
++
++/*********************************************************************
++ *              mbrtoc32 (UCRTBASE.@)
++ */
++size_t CDECL mbrtoc32(unsigned int *dst, const char *str, size_t n, mbstate_t *state)
++{
++    static mbstate_t internal;
++    unsigned int c = 0;
++    size_t ret;
++
++    if (!state) state = &internal;
++    if (!str) { dst = NULL; str = ""; n = 1; }
++    ret = utf8_get(&c, str, n, state);
++    if (ret == (size_t)-1 || ret == (size_t)-2) return ret;
++    if (dst) *dst = c;
++    return c ? ret : 0;
++}
++
++/*********************************************************************
++ *              mbrtoc16 (UCRTBASE.@)
++ */
++size_t CDECL mbrtoc16(unsigned short *dst, const char *str, size_t n, mbstate_t *state)
++{
++    static mbstate_t internal;
++    unsigned int c = 0;
++    size_t ret;
++
++    if (!state) state = &internal;
++    if (*state & C16_PENDING_LOW)
++    {
++        if (dst) *dst = *state & 0xffff;
++        *state = 0;
++        return -3;
++    }
++    if (!str) { dst = NULL; str = ""; n = 1; }
++    ret = utf8_get(&c, str, n, state);
++    if (ret == (size_t)-1 || ret == (size_t)-2) return ret;
++    if (c >= 0x10000)
++    {
++        c -= 0x10000;
++        if (dst) *dst = 0xd800 | (c >> 10);
++        *state = C16_PENDING_LOW | 0xdc00 | (c & 0x3ff);
++        return ret;
++    }
++    if (dst) *dst = c;
++    return c ? ret : 0;
++}
++
++#endif /* _MSVCR_VER>=140 */
+diff --git a/dlls/msvcrt/msvcrt.spec b/dlls/msvcrt/msvcrt.spec
+index 43db4a5f..24d4b420 100644
+--- a/dlls/msvcrt/msvcrt.spec
++++ b/dlls/msvcrt/msvcrt.spec
+@@ -176,6 +176,7 @@
+ @ cdecl _XcptFilter(long ptr)
+ @ stdcall -arch=!i386,!arm64ec __C_specific_handler(ptr long ptr ptr)
+ @ stdcall -arch=arm64ec -norelay __C_specific_handler(ptr long ptr ptr)
++@ stdcall -arch=!i386 __C_specific_handler_noexcept(ptr long ptr ptr) __C_specific_handler
+ @ cdecl __CppXcptFilter(long ptr)
+ # stub __CxxCallUnwindDelDtor
+ # stub __CxxCallUnwindDtor
+@@ -185,6 +186,7 @@
+ @ cdecl -norelay __CxxFrameHandler(ptr ptr ptr ptr)
+ @ cdecl -norelay __CxxFrameHandler2(ptr ptr ptr ptr) __CxxFrameHandler
+ @ cdecl -norelay __CxxFrameHandler3(ptr ptr ptr ptr) __CxxFrameHandler
++@ cdecl -arch=x86_64 __CxxFrameHandler4(ptr long ptr ptr) ucrtbase.__CxxFrameHandler4
+ @ stdcall -arch=i386 __CxxLongjmpUnwind(ptr)
+ @ cdecl __CxxQueryExceptionSize()
+ @ cdecl __CxxRegisterExceptionObject(ptr ptr)

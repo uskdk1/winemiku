@@ -1,5 +1,5 @@
 diff --git a/dlls/winewayland.drv/wayland_surface.c b/dlls/winewayland.drv/wayland_surface.c
-index 9b6bcb5..0992886 100644
+index 9b6bcb5d..09928861 100644
 --- a/dlls/winewayland.drv/wayland_surface.c
 +++ b/dlls/winewayland.drv/wayland_surface.c
 @@ -127,7 +127,7 @@ static void xdg_surface_handle_configure(void *private, struct xdg_surface *xdg_

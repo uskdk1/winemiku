@@ -1,0 +1,140 @@
+diff --git a/dlls/xmllite/reader.c b/dlls/xmllite/reader.c
+index 27d4fd01..cb7a244e 100644
+--- a/dlls/xmllite/reader.c
++++ b/dlls/xmllite/reader.c
+@@ -927,18 +927,25 @@ static HRESULT readerinput_detectencoding(xmlreaderinput *readerinput, xml_encod
+ static int readerinput_get_utf8_convlen(xmlreaderinput *readerinput)
+ {
+     encoded_buffer *buffer = &readerinput->buffer->encoded;
+-    int len = buffer->written;
++    int len = buffer->written, start, need;
++    unsigned char lead;
+ 
+     assert(len);
+ 
+     /* complete single byte char */
+     if (!(buffer->data[len-1] & 0x80)) return len;
+ 
+-    /* find start byte of multibyte char */
+-    while (--len && !(buffer->data[len] & 0xc0))
+-        ;
++    /* find the start byte of the last multibyte char, past its continuation bytes (10xxxxxx) */
++    start = len - 1;
++    while (start > 0 && start > len - 4 && ((unsigned char)buffer->data[start] & 0xc0) == 0x80) start--;
++    lead = buffer->data[start];
++    if ((lead & 0xe0) == 0xc0) need = 2;
++    else if ((lead & 0xf0) == 0xe0) need = 3;
++    else if ((lead & 0xf8) == 0xf0) need = 4;
++    else return len; /* not a sequence that more data would complete: convert it as it is */
+ 
+-    return len;
++    /* the whole char is here, or keep it back for the next chunk to complete */
++    return len - start >= need ? len : start;
+ }
+ 
+ /* Returns byte length of complete char sequence for buffer code page,
+@@ -969,7 +976,8 @@ static void readerinput_shrinkraw(xmlreaderinput *readerinput, int len)
+         len = readerinput_get_convlen(readerinput);
+ 
+     assert(len >= 0);
+-    memmove(buffer->data, buffer->data + buffer->cur + (buffer->written - len), len);
++    /* keep what follows the converted part: the start of a character the next chunk completes */
++    memmove(buffer->data, buffer->data + buffer->cur + len, buffer->written - buffer->cur - len);
+     /* everything below cur is lost too */
+     buffer->written -= len + buffer->cur;
+     /* after this point we don't need cur offset really,
+@@ -1092,9 +1100,9 @@ static HRESULT reader_more(xmlreader *reader)
+         MultiByteToWideChar(cp, 0, src->data + src->cur, len, ptr, dest_len);
+         ptr[dest_len] = 0;
+         dest->written += dest_len*sizeof(WCHAR);
+-        /* get rid of processed data */
+-        readerinput_shrinkraw(readerinput, len);
+     }
++    /* get rid of processed data, or the next chunk is appended to it and the whole lot copied again */
++    readerinput_shrinkraw(readerinput, len);
+ 
+     fixup_buffer_cr(dest, prev_len);
+     return hr;
+@@ -1113,6 +1121,26 @@ static inline WCHAR *reader_get_ptr(xmlreader *reader)
+     return (WCHAR*)buffer->data + buffer->cur;
+ }
+ 
++/* Like reader_get_ptr(), but with at least n characters from the current one in the buffer, unless the input
++ * ends first: a lookahead ("-->", "]]>") that runs into the end of the buffer must read on, not stop there. */
++static WCHAR *reader_get_ptr_n(xmlreader *reader, int n)
++{
++    encoded_buffer *buffer = &reader->input->buffer->utf16;
++    WCHAR *ptr = reader_get_ptr(reader);
++    int i;
++
++    for (i = 0; i < n; i++)
++    {
++        UINT written;
++
++        if (ptr[i]) continue;
++        written = buffer->written;
++        if (FAILED(reader_more(reader)) || buffer->written == written) break;
++        ptr = reader_get_ptr(reader);
++    }
++    return ptr;
++}
++
+ static int reader_cmp(xmlreader *reader, const WCHAR *str)
+ {
+     int i=0;
+@@ -1433,32 +1461,29 @@ static HRESULT reader_parse_comment(xmlreader *reader)
+        read more from stream */
+     while (*ptr)
+     {
+-        if (ptr[0] == '-')
++        if (ptr[0] == '-' && (ptr = reader_get_ptr_n(reader, 3))[1] == '-')
+         {
+-            if (ptr[1] == '-')
++            if (ptr[2] == '>')
+             {
+-                if (ptr[2] == '>')
+-                {
+-                    strval value;
++                strval value;
+ 
+-                    reader_init_strvalue(start, reader_get_cur(reader)-start, &value);
+-                    TRACE("%s\n", debug_strval(reader, &value));
++                reader_init_strvalue(start, reader_get_cur(reader)-start, &value);
++                TRACE("%s\n", debug_strval(reader, &value));
+ 
+-                    /* skip rest of markup '->' */
+-                    reader_skipn(reader, 3);
++                /* skip rest of markup '->' */
++                reader_skipn(reader, 3);
+ 
+-                    reader_set_strvalue(reader, StringValue_Value, &value);
+-                    reader->resume[XmlReadResume_Body] = 0;
+-                    reader->resumestate = XmlReadResumeState_Initial;
+-                    return S_OK;
+-                }
+-                else
+-                    return WC_E_COMMENT;
++                reader_set_strvalue(reader, StringValue_Value, &value);
++                reader->resume[XmlReadResume_Body] = 0;
++                reader->resumestate = XmlReadResumeState_Initial;
++                return S_OK;
+             }
++            else
++                return WC_E_COMMENT;
+         }
+ 
+         reader_skipn(reader, 1);
+-        ptr++;
++        ptr = reader_get_ptr(reader);
+     }
+ 
+     return S_OK;
+@@ -2392,7 +2417,7 @@ static HRESULT reader_parse_cdata(xmlreader *reader)
+ 
+     while (*ptr)
+     {
+-        if (*ptr == ']' && *(ptr+1) == ']' && *(ptr+2) == '>')
++        if (*ptr == ']' && (ptr = reader_get_ptr_n(reader, 3))[1] == ']' && ptr[2] == '>')
+         {
+             strval value;
+ 

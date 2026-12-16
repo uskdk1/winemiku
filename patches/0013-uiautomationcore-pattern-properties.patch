@@ -1,5 +1,5 @@
 diff --git a/dlls/uiautomationcore/uia_client.c b/dlls/uiautomationcore/uia_client.c
-index 6027e23..7449b39 100644
+index 6027e232..7449b393 100644
 --- a/dlls/uiautomationcore/uia_client.c
 +++ b/dlls/uiautomationcore/uia_client.c
 @@ -1703,6 +1703,28 @@ static HRESULT uia_provider_get_pattern_prop_val(struct uia_provider *prov,
@@ -78,7 +78,7 @@ index 6027e23..7449b39 100644
          break;
      }
 diff --git a/dlls/uiautomationcore/uia_com_client.c b/dlls/uiautomationcore/uia_com_client.c
-index 43b16db..5bc8eb7 100644
+index 43b16db7..5bc8eb7e 100644
 --- a/dlls/uiautomationcore/uia_com_client.c
 +++ b/dlls/uiautomationcore/uia_com_client.c
 @@ -1941,11 +1941,13 @@ static HRESULT WINAPI uia_element_BuildUpdatedCache(IUIAutomationElement9 *iface
@@ -98,7 +98,7 @@ index 43b16db..5bc8eb7 100644
  
  static HRESULT create_uia_element(IUIAutomationElement **iface, BOOL from_cui8, HUIANODE node);
 diff --git a/dlls/uiautomationcore/uia_ids.c b/dlls/uiautomationcore/uia_ids.c
-index 434494a..b0d577c 100644
+index 434494a8..b0d577c1 100644
 --- a/dlls/uiautomationcore/uia_ids.c
 +++ b/dlls/uiautomationcore/uia_ids.c
 @@ -69,7 +69,9 @@ static const struct uia_prop_info default_uia_properties[] = {

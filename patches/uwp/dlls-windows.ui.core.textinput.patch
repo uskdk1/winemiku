@@ -1,0 +1,1424 @@
+diff --git a/dlls/windows.ui.core.textinput/Makefile.in b/dlls/windows.ui.core.textinput/Makefile.in
+index c7448b65..ce93932a 100644
+--- a/dlls/windows.ui.core.textinput/Makefile.in
++++ b/dlls/windows.ui.core.textinput/Makefile.in
+@@ -1,9 +1,11 @@
+ MODULE  = windows.ui.core.textinput.dll
+-IMPORTS = combase
++IMPORTS = combase user32
+ 
+ SOURCES = \
+ 	classes.idl \
++	editcontext.c \
+ 	main.c \
++	producer.c \
+ 	services.c \
+ 	vector.c \
+ 	weakref.c
+diff --git a/dlls/windows.ui.core.textinput/classes.idl b/dlls/windows.ui.core.textinput/classes.idl
+index 51dc8c03..3ccef6b3 100644
+--- a/dlls/windows.ui.core.textinput/classes.idl
++++ b/dlls/windows.ui.core.textinput/classes.idl
+@@ -31,6 +31,7 @@ namespace Windows.UI {
+     }
+ 
+     namespace Text.Core {
++        runtimeclass CoreTextServicesConstants;
+         runtimeclass CoreTextServicesManager;
+     }
+ }
+diff --git a/dlls/windows.ui.core.textinput/editcontext.c b/dlls/windows.ui.core.textinput/editcontext.c
+new file mode 100644
+index 00000000..ec8e80b1
+--- /dev/null
++++ b/dlls/windows.ui.core.textinput/editcontext.c
+@@ -0,0 +1,452 @@
++/* WinRT Windows.UI.Text.Core.CoreTextEditContext Implementation
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(coreinputview);
++
++/* An inert edit context: there is no text-service framework (IME/soft
++ * keyboard) behind it, so the events never fire.  Keyboard input still
++ * reaches the control through the normal WM_CHAR path. */
++/* Undocumented interface that Windows.UI.Xaml's CTextInputPrivateSettings
++ * queries on the edit context (Windows.UI.Core.TextInput.dll's CEditContext
++ * exposes it as IPrivateEditContext).  Layout recovered from the native
++ * vtable; the setters only carry input-settings hints. */
++static const GUID IID_IPrivateEditContext = { 0x2f292ff4, 0x823c, 0x4a17, { 0x9f, 0xd5, 0x18, 0x8c, 0x56, 0xe2, 0x52, 0xf8 } };
++
++typedef struct IPrivateEditContext IPrivateEditContext;
++struct IPrivateEditContextVtbl
++{
++    HRESULT (WINAPI *QueryInterface)( IPrivateEditContext *iface, REFIID iid, void **out );
++    ULONG (WINAPI *AddRef)( IPrivateEditContext *iface );
++    ULONG (WINAPI *Release)( IPrivateEditContext *iface );
++    HRESULT (WINAPI *put_InputSettings)( IPrivateEditContext *iface, DWORD settings );
++    HRESULT (WINAPI *get_IsEmbeddedHandwritingViewEnabled)( IPrivateEditContext *iface, boolean *value );
++    HRESULT (WINAPI *put_IsEmbeddedHandwritingViewEnabled)( IPrivateEditContext *iface, boolean value );
++    HRESULT (WINAPI *get_IsEmbeddedHandwritingViewVisible)( IPrivateEditContext *iface, boolean *value );
++    HRESULT (WINAPI *put_IsEmbeddedHandwritingViewVisible)( IPrivateEditContext *iface, boolean value );
++    HRESULT (WINAPI *get_IsMultiLine)( IPrivateEditContext *iface, boolean *value );
++    HRESULT (WINAPI *put_IsMultiLine)( IPrivateEditContext *iface, boolean value );
++    HRESULT (WINAPI *FocusLeaveCompleted)( IPrivateEditContext *iface );
++    HRESULT (WINAPI *ReplaceTextEx)( IPrivateEditContext *iface, void *a, void *b, void *c, void *d );
++    HRESULT (WINAPI *SetSmartLink)( IPrivateEditContext *iface, void *a, void *b );
++};
++struct IPrivateEditContext { const struct IPrivateEditContextVtbl *lpVtbl; };
++
++struct core_text_edit_context
++{
++    ICoreTextEditContext ICoreTextEditContext_iface;
++    ICoreTextEditContext2 ICoreTextEditContext2_iface;
++    IPrivateEditContext IPrivateEditContext_iface;
++    LONG ref;
++    DWORD input_settings;
++    boolean handwriting_enabled, handwriting_visible, multi_line;
++    HSTRING name;
++    CoreTextInputScope input_scope;
++    boolean read_only;
++    CoreTextInputPaneDisplayPolicy pane_policy;
++    LONG next_token;
++};
++
++static inline struct core_text_edit_context *impl_from_ICoreTextEditContext( ICoreTextEditContext *iface )
++{
++    return CONTAINING_RECORD( iface, struct core_text_edit_context, ICoreTextEditContext_iface );
++}
++
++static HRESULT WINAPI edit_context_QueryInterface( ICoreTextEditContext *iface, REFIID iid, void **out )
++{
++    struct core_text_edit_context *impl = impl_from_ICoreTextEditContext( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) ||
++        IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_ICoreTextEditContext ))
++    {
++        *out = &impl->ICoreTextEditContext_iface;
++        IUnknown_AddRef( (IUnknown *)*out );
++        return S_OK;
++    }
++    if (IsEqualGUID( iid, &IID_ICoreTextEditContext2 ))
++    {
++        *out = &impl->ICoreTextEditContext2_iface;
++        IInspectable_AddRef( *out );
++        return S_OK;
++    }
++
++    if (IsEqualGUID( iid, &IID_IPrivateEditContext ))
++    {
++        *out = &impl->IPrivateEditContext_iface;
++        IUnknown_AddRef( (IUnknown *)*out );
++        return S_OK;
++    }
++
++    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI edit_context_AddRef( ICoreTextEditContext *iface )
++{
++    struct core_text_edit_context *impl = impl_from_ICoreTextEditContext( iface );
++    return InterlockedIncrement( &impl->ref );
++}
++
++static ULONG WINAPI edit_context_Release( ICoreTextEditContext *iface )
++{
++    struct core_text_edit_context *impl = impl_from_ICoreTextEditContext( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref)
++    {
++        WindowsDeleteString( impl->name );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI edit_context_GetIids( ICoreTextEditContext *iface, ULONG *iid_count, IID **iids )
++{
++    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI edit_context_GetRuntimeClassName( ICoreTextEditContext *iface, HSTRING *class_name )
++{
++    static const WCHAR name[] = L"Windows.UI.Text.Core.CoreTextEditContext";
++    TRACE( "iface %p, class_name %p.\n", iface, class_name );
++    return WindowsCreateString( name, ARRAY_SIZE( name ) - 1, class_name );
++}
++
++static HRESULT WINAPI edit_context_GetTrustLevel( ICoreTextEditContext *iface, TrustLevel *trust_level )
++{
++    TRACE( "iface %p, trust_level %p.\n", iface, trust_level );
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI edit_context_get_Name( ICoreTextEditContext *iface, HSTRING *value )
++{
++    struct core_text_edit_context *impl = impl_from_ICoreTextEditContext( iface );
++    TRACE( "iface %p, value %p.\n", iface, value );
++    return WindowsDuplicateString( impl->name, value );
++}
++
++static HRESULT WINAPI edit_context_put_Name( ICoreTextEditContext *iface, HSTRING value )
++{
++    struct core_text_edit_context *impl = impl_from_ICoreTextEditContext( iface );
++    TRACE( "iface %p, value %s.\n", iface, debugstr_hstring( value ) );
++    WindowsDeleteString( impl->name );
++    return WindowsDuplicateString( value, &impl->name );
++}
++
++static HRESULT WINAPI edit_context_get_InputScope( ICoreTextEditContext *iface, CoreTextInputScope *value )
++{
++    struct core_text_edit_context *impl = impl_from_ICoreTextEditContext( iface );
++    TRACE( "iface %p, value %p.\n", iface, value );
++    *value = impl->input_scope;
++    return S_OK;
++}
++
++static HRESULT WINAPI edit_context_put_InputScope( ICoreTextEditContext *iface, CoreTextInputScope value )
++{
++    struct core_text_edit_context *impl = impl_from_ICoreTextEditContext( iface );
++    TRACE( "iface %p, value %d.\n", iface, value );
++    impl->input_scope = value;
++    return S_OK;
++}
++
++static HRESULT WINAPI edit_context_get_IsReadOnly( ICoreTextEditContext *iface, boolean *value )
++{
++    struct core_text_edit_context *impl = impl_from_ICoreTextEditContext( iface );
++    TRACE( "iface %p, value %p.\n", iface, value );
++    *value = impl->read_only;
++    return S_OK;
++}
++
++static HRESULT WINAPI edit_context_put_IsReadOnly( ICoreTextEditContext *iface, boolean value )
++{
++    struct core_text_edit_context *impl = impl_from_ICoreTextEditContext( iface );
++    TRACE( "iface %p, value %d.\n", iface, value );
++    impl->read_only = value;
++    return S_OK;
++}
++
++static HRESULT WINAPI edit_context_get_InputPaneDisplayPolicy( ICoreTextEditContext *iface, CoreTextInputPaneDisplayPolicy *value )
++{
++    struct core_text_edit_context *impl = impl_from_ICoreTextEditContext( iface );
++    TRACE( "iface %p, value %p.\n", iface, value );
++    *value = impl->pane_policy;
++    return S_OK;
++}
++
++static HRESULT WINAPI edit_context_put_InputPaneDisplayPolicy( ICoreTextEditContext *iface, CoreTextInputPaneDisplayPolicy value )
++{
++    struct core_text_edit_context *impl = impl_from_ICoreTextEditContext( iface );
++    TRACE( "iface %p, value %d.\n", iface, value );
++    impl->pane_policy = value;
++    return S_OK;
++}
++
++static HRESULT add_event( ICoreTextEditContext *iface, const char *name, void *handler, EventRegistrationToken *cookie )
++{
++    struct core_text_edit_context *impl = impl_from_ICoreTextEditContext( iface );
++    TRACE( "iface %p, %s handler %p, cookie %p: event never fires.\n", iface, name, handler, cookie );
++    if (!handler) return E_POINTER;
++    cookie->value = InterlockedIncrement( &impl->next_token );
++    return S_OK;
++}
++
++static HRESULT remove_event( ICoreTextEditContext *iface, const char *name, EventRegistrationToken cookie )
++{
++    TRACE( "iface %p, %s cookie %I64x.\n", iface, name, cookie.value );
++    return S_OK;
++}
++
++#define DEFINE_EVENT(name, type)                                                                          \
++    static HRESULT WINAPI edit_context_add_##name( ICoreTextEditContext *iface, type *handler,           \
++                                                   EventRegistrationToken *cookie )                      \
++    {                                                                                                     \
++        return add_event( iface, #name, handler, cookie );                                                \
++    }                                                                                                     \
++    static HRESULT WINAPI edit_context_remove_##name( ICoreTextEditContext *iface, EventRegistrationToken cookie ) \
++    {                                                                                                     \
++        return remove_event( iface, #name, cookie );                                                      \
++    }
++
++DEFINE_EVENT( TextRequested, ITypedEventHandler_CoreTextEditContext_CoreTextTextRequestedEventArgs )
++DEFINE_EVENT( SelectionRequested, ITypedEventHandler_CoreTextEditContext_CoreTextSelectionRequestedEventArgs )
++DEFINE_EVENT( LayoutRequested, ITypedEventHandler_CoreTextEditContext_CoreTextLayoutRequestedEventArgs )
++DEFINE_EVENT( TextUpdating, ITypedEventHandler_CoreTextEditContext_CoreTextTextUpdatingEventArgs )
++DEFINE_EVENT( SelectionUpdating, ITypedEventHandler_CoreTextEditContext_CoreTextSelectionUpdatingEventArgs )
++DEFINE_EVENT( FormatUpdating, ITypedEventHandler_CoreTextEditContext_CoreTextFormatUpdatingEventArgs )
++DEFINE_EVENT( CompositionStarted, ITypedEventHandler_CoreTextEditContext_CoreTextCompositionStartedEventArgs )
++DEFINE_EVENT( CompositionCompleted, ITypedEventHandler_CoreTextEditContext_CoreTextCompositionCompletedEventArgs )
++DEFINE_EVENT( FocusRemoved, ITypedEventHandler_CoreTextEditContext_IInspectable )
++
++static HRESULT WINAPI edit_context_NotifyFocusEnter( ICoreTextEditContext *iface )
++{
++    TRACE( "iface %p.\n", iface );
++    return S_OK;
++}
++
++static HRESULT WINAPI edit_context_NotifyFocusLeave( ICoreTextEditContext *iface )
++{
++    TRACE( "iface %p.\n", iface );
++    return S_OK;
++}
++
++static HRESULT WINAPI edit_context_NotifyTextChanged( ICoreTextEditContext *iface, CoreTextRange modified,
++                                                      INT32 new_length, CoreTextRange selection )
++{
++    TRACE( "iface %p, modified %d-%d, new_length %d, selection %d-%d.\n", iface, modified.StartCaretPosition,
++           modified.EndCaretPosition, new_length, selection.StartCaretPosition, selection.EndCaretPosition );
++    return S_OK;
++}
++
++static HRESULT WINAPI edit_context_NotifySelectionChanged( ICoreTextEditContext *iface, CoreTextRange selection )
++{
++    TRACE( "iface %p, selection %d-%d.\n", iface, selection.StartCaretPosition, selection.EndCaretPosition );
++    return S_OK;
++}
++
++static HRESULT WINAPI edit_context_NotifyLayoutChanged( ICoreTextEditContext *iface )
++{
++    TRACE( "iface %p.\n", iface );
++    return S_OK;
++}
++
++static const struct ICoreTextEditContextVtbl edit_context_vtbl =
++{
++    edit_context_QueryInterface,
++    edit_context_AddRef,
++    edit_context_Release,
++    /* IInspectable methods */
++    edit_context_GetIids,
++    edit_context_GetRuntimeClassName,
++    edit_context_GetTrustLevel,
++    /* ICoreTextEditContext methods */
++    edit_context_get_Name,
++    edit_context_put_Name,
++    edit_context_get_InputScope,
++    edit_context_put_InputScope,
++    edit_context_get_IsReadOnly,
++    edit_context_put_IsReadOnly,
++    edit_context_get_InputPaneDisplayPolicy,
++    edit_context_put_InputPaneDisplayPolicy,
++    edit_context_add_TextRequested,
++    edit_context_remove_TextRequested,
++    edit_context_add_SelectionRequested,
++    edit_context_remove_SelectionRequested,
++    edit_context_add_LayoutRequested,
++    edit_context_remove_LayoutRequested,
++    edit_context_add_TextUpdating,
++    edit_context_remove_TextUpdating,
++    edit_context_add_SelectionUpdating,
++    edit_context_remove_SelectionUpdating,
++    edit_context_add_FormatUpdating,
++    edit_context_remove_FormatUpdating,
++    edit_context_add_CompositionStarted,
++    edit_context_remove_CompositionStarted,
++    edit_context_add_CompositionCompleted,
++    edit_context_remove_CompositionCompleted,
++    edit_context_add_FocusRemoved,
++    edit_context_remove_FocusRemoved,
++    edit_context_NotifyFocusEnter,
++    edit_context_NotifyFocusLeave,
++    edit_context_NotifyTextChanged,
++    edit_context_NotifySelectionChanged,
++    edit_context_NotifyLayoutChanged,
++};
++
++static inline struct core_text_edit_context *impl_from_IPrivateEditContext( IPrivateEditContext *iface )
++{
++    return CONTAINING_RECORD( iface, struct core_text_edit_context, IPrivateEditContext_iface );
++}
++
++static HRESULT WINAPI private_QueryInterface( IPrivateEditContext *iface, REFIID iid, void **out )
++{
++    struct core_text_edit_context *impl = impl_from_IPrivateEditContext( iface );
++    return ICoreTextEditContext_QueryInterface( &impl->ICoreTextEditContext_iface, iid, out );
++}
++
++static ULONG WINAPI private_AddRef( IPrivateEditContext *iface )
++{
++    struct core_text_edit_context *impl = impl_from_IPrivateEditContext( iface );
++    return ICoreTextEditContext_AddRef( &impl->ICoreTextEditContext_iface );
++}
++
++static ULONG WINAPI private_Release( IPrivateEditContext *iface )
++{
++    struct core_text_edit_context *impl = impl_from_IPrivateEditContext( iface );
++    return ICoreTextEditContext_Release( &impl->ICoreTextEditContext_iface );
++}
++
++static HRESULT WINAPI private_put_InputSettings( IPrivateEditContext *iface, DWORD settings )
++{
++    struct core_text_edit_context *impl = impl_from_IPrivateEditContext( iface );
++    TRACE( "iface %p, settings %#lx.\n", iface, settings );
++    impl->input_settings = settings;
++    return S_OK;
++}
++
++#define DEFINE_BOOL_PROP(name, field)                                                                 \
++    static HRESULT WINAPI private_get_##name( IPrivateEditContext *iface, boolean *value )             \
++    {                                                                                                 \
++        struct core_text_edit_context *impl = impl_from_IPrivateEditContext( iface );                 \
++        TRACE( "iface %p, value %p.\n", iface, value );                                               \
++        *value = impl->field;                                                                         \
++        return S_OK;                                                                                  \
++    }                                                                                                 \
++    static HRESULT WINAPI private_put_##name( IPrivateEditContext *iface, boolean value )              \
++    {                                                                                                 \
++        struct core_text_edit_context *impl = impl_from_IPrivateEditContext( iface );                 \
++        TRACE( "iface %p, value %d.\n", iface, value );                                               \
++        impl->field = value;                                                                          \
++        return S_OK;                                                                                  \
++    }
++
++DEFINE_BOOL_PROP( IsEmbeddedHandwritingViewEnabled, handwriting_enabled )
++DEFINE_BOOL_PROP( IsEmbeddedHandwritingViewVisible, handwriting_visible )
++DEFINE_BOOL_PROP( IsMultiLine, multi_line )
++
++static HRESULT WINAPI private_FocusLeaveCompleted( IPrivateEditContext *iface )
++{
++    TRACE( "iface %p.\n", iface );
++    return S_OK;
++}
++
++static HRESULT WINAPI private_ReplaceTextEx( IPrivateEditContext *iface, void *a, void *b, void *c, void *d )
++{
++    FIXME( "iface %p, %p %p %p %p stub!\n", iface, a, b, c, d );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI private_SetSmartLink( IPrivateEditContext *iface, void *a, void *b )
++{
++    FIXME( "iface %p, %p %p stub!\n", iface, a, b );
++    return E_NOTIMPL;
++}
++
++static const struct IPrivateEditContextVtbl private_vtbl =
++{
++    private_QueryInterface,
++    private_AddRef,
++    private_Release,
++    private_put_InputSettings,
++    private_get_IsEmbeddedHandwritingViewEnabled,
++    private_put_IsEmbeddedHandwritingViewEnabled,
++    private_get_IsEmbeddedHandwritingViewVisible,
++    private_put_IsEmbeddedHandwritingViewVisible,
++    private_get_IsMultiLine,
++    private_put_IsMultiLine,
++    private_FocusLeaveCompleted,
++    private_ReplaceTextEx,
++    private_SetSmartLink,
++};
++
++
++/* ICoreTextEditContext2 adds one event, raised when a focus-leave notification has been processed.
++ * Wine's edit context has no asynchronous focus handshake, so the event never fires - but the
++ * registration has to succeed: Solitaire QI's for this interface while building its first page and
++ * faults on the null it gets back. */
++DEFINE_IINSPECTABLE( edit_context2, ICoreTextEditContext2, struct core_text_edit_context, ICoreTextEditContext_iface )
++
++static HRESULT WINAPI edit_context2_add_NotifyFocusLeaveCompleted( ICoreTextEditContext2 *iface,
++        ITypedEventHandler_CoreTextEditContext_IInspectable *handler, EventRegistrationToken *cookie )
++{
++    FIXME( "iface %p, handler %p, cookie %p stub!\n", iface, handler, cookie );
++    if (!cookie) return E_POINTER;
++    cookie->value = 0;
++    return S_OK;
++}
++
++static HRESULT WINAPI edit_context2_remove_NotifyFocusLeaveCompleted( ICoreTextEditContext2 *iface,
++                                                                      EventRegistrationToken cookie )
++{
++    FIXME( "iface %p, cookie %#I64x stub!\n", iface, cookie.value );
++    return S_OK;
++}
++
++static const struct ICoreTextEditContext2Vtbl edit_context2_vtbl =
++{
++    edit_context2_QueryInterface,
++    edit_context2_AddRef,
++    edit_context2_Release,
++    /* IInspectable methods */
++    edit_context2_GetIids,
++    edit_context2_GetRuntimeClassName,
++    edit_context2_GetTrustLevel,
++    /* ICoreTextEditContext2 methods */
++    edit_context2_add_NotifyFocusLeaveCompleted,
++    edit_context2_remove_NotifyFocusLeaveCompleted,
++};
++
++HRESULT core_text_edit_context_create( ICoreTextEditContext **out )
++{
++    struct core_text_edit_context *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->ICoreTextEditContext_iface.lpVtbl = &edit_context_vtbl;
++    impl->ICoreTextEditContext2_iface.lpVtbl = &edit_context2_vtbl;
++    impl->IPrivateEditContext_iface.lpVtbl = &private_vtbl;
++    impl->ref = 1;
++    impl->input_scope = CoreTextInputScope_Default;
++    impl->pane_policy = CoreTextInputPaneDisplayPolicy_Automatic;
++    *out = &impl->ICoreTextEditContext_iface;
++    return S_OK;
++}
+diff --git a/dlls/windows.ui.core.textinput/main.c b/dlls/windows.ui.core.textinput/main.c
+index 3731813f..0fc93cf6 100644
+--- a/dlls/windows.ui.core.textinput/main.c
++++ b/dlls/windows.ui.core.textinput/main.c
+@@ -337,6 +337,7 @@ struct core_input_view_statics
+ {
+     IActivationFactory IActivationFactory_iface;
+     ICoreInputViewStatics ICoreInputViewStatics_iface;
++    ICoreInputViewStatics2 ICoreInputViewStatics2_iface;
+     LONG ref;
+ };
+ 
+@@ -367,6 +368,13 @@ static HRESULT WINAPI factory_QueryInterface(IActivationFactory *iface, REFIID i
+         return S_OK;
+     }
+ 
++    if (IsEqualGUID(iid, &IID_ICoreInputViewStatics2))
++    {
++        *out = &impl->ICoreInputViewStatics2_iface;
++        ICoreInputViewStatics2_AddRef(*out);
++        return S_OK;
++    }
++
+     FIXME("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
+     *out = NULL;
+     return E_NOINTERFACE;
+@@ -428,14 +436,11 @@ static const struct IActivationFactoryVtbl factory_vtbl =
+ DEFINE_IINSPECTABLE(core_input_view_statics, ICoreInputViewStatics, struct core_input_view_statics,
+                     IActivationFactory_iface)
+ 
+-static HRESULT WINAPI core_input_view_statics_GetForCurrentView(ICoreInputViewStatics *iface,
+-                                                                ICoreInputView **result)
++static HRESULT create_core_input_view(ICoreInputView **result)
+ {
+     struct core_input_view *view;
+     HRESULT hr;
+ 
+-    FIXME("iface %p, result %p semi-stub.\n", iface, result);
+-
+     if (!(view = calloc(1, sizeof(*view))))
+     {
+         *result = NULL;
+@@ -459,6 +464,13 @@ static HRESULT WINAPI core_input_view_statics_GetForCurrentView(ICoreInputViewSt
+     return S_OK;
+ }
+ 
++static HRESULT WINAPI core_input_view_statics_GetForCurrentView(ICoreInputViewStatics *iface,
++                                                                ICoreInputView **result)
++{
++    FIXME("iface %p, result %p semi-stub.\n", iface, result);
++    return create_core_input_view(result);
++}
++
+ static const struct ICoreInputViewStaticsVtbl core_input_view_statics_vtbl =
+ {
+     core_input_view_statics_QueryInterface,
+@@ -472,10 +484,37 @@ static const struct ICoreInputViewStaticsVtbl core_input_view_statics_vtbl =
+     core_input_view_statics_GetForCurrentView,
+ };
+ 
++DEFINE_IINSPECTABLE(core_input_view_statics2, ICoreInputViewStatics2, struct core_input_view_statics,
++                    IActivationFactory_iface)
++
++/* The input view of a UIContext (a XAML island's or a window's); React Native for Windows asks
++ * for it with its root view's context. There is no touch keyboard, so it is the same inert view
++ * GetForCurrentView hands out. */
++static HRESULT WINAPI core_input_view_statics2_GetForUIContext(ICoreInputViewStatics2 *iface,
++                                                               __x_ABI_CWindows_CUI_CIUIContext *context, ICoreInputView **result)
++{
++    FIXME("iface %p, context %p, result %p semi-stub.\n", iface, context, result);
++    return create_core_input_view(result);
++}
++
++static const struct ICoreInputViewStatics2Vtbl core_input_view_statics2_vtbl =
++{
++    core_input_view_statics2_QueryInterface,
++    core_input_view_statics2_AddRef,
++    core_input_view_statics2_Release,
++    /* IInspectable methods */
++    core_input_view_statics2_GetIids,
++    core_input_view_statics2_GetRuntimeClassName,
++    core_input_view_statics2_GetTrustLevel,
++    /* ICoreInputViewStatics2 methods */
++    core_input_view_statics2_GetForUIContext,
++};
++
+ static struct core_input_view_statics core_input_view_statics =
+ {
+     {&factory_vtbl},
+     {&core_input_view_statics_vtbl},
++    {&core_input_view_statics2_vtbl},
+     1,
+ };
+ 
+@@ -487,6 +526,135 @@ HRESULT WINAPI DllGetClassObject(REFCLSID clsid, REFIID riid, void **out)
+     return CLASS_E_CLASSNOTAVAILABLE;
+ }
+ 
++
++/*
++ * Windows.UI.Text.Core.CoreTextServicesConstants - one static property. XAML's rich edit path asks
++ * for it while building a text box (the graphing calculator's equation input does on every launch).
++ * The value is the private-use character the shipping Windows.UI.Core.TextInput.dll returns.
++ */
++
++struct core_text_services_constants
++{
++    IActivationFactory IActivationFactory_iface;
++    ICoreTextServicesStatics ICoreTextServicesStatics_iface;
++    LONG ref;
++};
++
++static inline struct core_text_services_constants *impl_from_IActivationFactory_constants(IActivationFactory *iface)
++{
++    return CONTAINING_RECORD(iface, struct core_text_services_constants, IActivationFactory_iface);
++}
++
++static HRESULT WINAPI constants_factory_QueryInterface(IActivationFactory *iface, REFIID iid, void **out)
++{
++    struct core_text_services_constants *impl = impl_from_IActivationFactory_constants(iface);
++
++    TRACE("iface %p, iid %s, out %p.\n", iface, debugstr_guid(iid), out);
++
++    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IInspectable)
++        || IsEqualGUID(iid, &IID_IAgileObject) || IsEqualGUID(iid, &IID_IActivationFactory))
++    {
++        IInspectable_AddRef((*out = &impl->IActivationFactory_iface));
++        return S_OK;
++    }
++
++    if (IsEqualGUID(iid, &IID_ICoreTextServicesStatics))
++    {
++        IInspectable_AddRef((*out = &impl->ICoreTextServicesStatics_iface));
++        return S_OK;
++    }
++
++    FIXME("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI constants_factory_AddRef(IActivationFactory *iface)
++{
++    return InterlockedIncrement(&impl_from_IActivationFactory_constants(iface)->ref);
++}
++
++static ULONG WINAPI constants_factory_Release(IActivationFactory *iface)
++{
++    return InterlockedDecrement(&impl_from_IActivationFactory_constants(iface)->ref);
++}
++
++static HRESULT WINAPI constants_factory_GetIids(IActivationFactory *iface, ULONG *iid_count, IID **iids)
++{
++    FIXME("iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids);
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI constants_factory_GetRuntimeClassName(IActivationFactory *iface, HSTRING *class_name)
++{
++    TRACE("iface %p, class_name %p.\n", iface, class_name);
++    if (!class_name) return E_POINTER;
++    return WindowsCreateString(RuntimeClass_Windows_UI_Text_Core_CoreTextServicesConstants,
++            ARRAY_SIZE(RuntimeClass_Windows_UI_Text_Core_CoreTextServicesConstants) - 1, class_name);
++}
++
++static HRESULT WINAPI constants_factory_GetTrustLevel(IActivationFactory *iface, TrustLevel *trust_level)
++{
++    TRACE("iface %p, trust_level %p.\n", iface, trust_level);
++    if (!trust_level) return E_POINTER;
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI constants_factory_ActivateInstance(IActivationFactory *iface, IInspectable **instance)
++{
++    /* statics only */
++    FIXME("iface %p, instance %p stub!\n", iface, instance);
++    return E_NOTIMPL;
++}
++
++static const struct IActivationFactoryVtbl constants_factory_vtbl =
++{
++    constants_factory_QueryInterface,
++    constants_factory_AddRef,
++    constants_factory_Release,
++    /* IInspectable methods */
++    constants_factory_GetIids,
++    constants_factory_GetRuntimeClassName,
++    constants_factory_GetTrustLevel,
++    /* IActivationFactory methods */
++    constants_factory_ActivateInstance,
++};
++
++DEFINE_IINSPECTABLE(core_text_services_statics, ICoreTextServicesStatics,
++                    struct core_text_services_constants, IActivationFactory_iface)
++
++static HRESULT WINAPI core_text_services_statics_get_HiddenCharacter(ICoreTextServicesStatics *iface, WCHAR *value)
++{
++    TRACE("iface %p, value %p.\n", iface, value);
++
++    if (!value) return E_POINTER;
++    *value = 0xf8fd;
++    return S_OK;
++}
++
++static const struct ICoreTextServicesStaticsVtbl core_text_services_statics_vtbl =
++{
++    core_text_services_statics_QueryInterface,
++    core_text_services_statics_AddRef,
++    core_text_services_statics_Release,
++    /* IInspectable methods */
++    core_text_services_statics_GetIids,
++    core_text_services_statics_GetRuntimeClassName,
++    core_text_services_statics_GetTrustLevel,
++    /* ICoreTextServicesStatics methods */
++    core_text_services_statics_get_HiddenCharacter,
++};
++
++static struct core_text_services_constants core_text_services_constants =
++{
++    {&constants_factory_vtbl},
++    {&core_text_services_statics_vtbl},
++    0,
++};
++
++IActivationFactory *core_text_services_constants_factory = &core_text_services_constants.IActivationFactory_iface;
++
+ HRESULT WINAPI DllGetActivationFactory(HSTRING classid, IActivationFactory **factory)
+ {
+     const WCHAR *name = WindowsGetStringRawBuffer(classid, NULL);
+@@ -499,6 +667,8 @@ HRESULT WINAPI DllGetActivationFactory(HSTRING classid, IActivationFactory **fac
+         IActivationFactory_QueryInterface(core_input_view_factory, &IID_IActivationFactory, (void **)factory);
+     else if (!wcscmp(name, RuntimeClass_Windows_UI_Text_Core_CoreTextServicesManager))
+         IActivationFactory_QueryInterface(core_text_services_manager_factory, &IID_IActivationFactory, (void **)factory);
++    else if (!wcscmp(name, RuntimeClass_Windows_UI_Text_Core_CoreTextServicesConstants))
++        IActivationFactory_QueryInterface(core_text_services_constants_factory, &IID_IActivationFactory, (void **)factory);
+ 
+     return *factory ? S_OK : CLASS_E_CLASSNOTAVAILABLE;
+ }
+diff --git a/dlls/windows.ui.core.textinput/private.h b/dlls/windows.ui.core.textinput/private.h
+index 1fbb5d94..fab24ac9 100644
+--- a/dlls/windows.ui.core.textinput/private.h
++++ b/dlls/windows.ui.core.textinput/private.h
+@@ -25,6 +25,7 @@
+ #include "winbase.h"
+ #include "winstring.h"
+ #include "activation.h"
++#include "roapi.h"
+ #include "wine/debug.h"
+ 
+ #define WIDL_using_Windows_Foundation
+diff --git a/dlls/windows.ui.core.textinput/producer.c b/dlls/windows.ui.core.textinput/producer.c
+new file mode 100644
+index 00000000..8b69d42e
+--- /dev/null
++++ b/dlls/windows.ui.core.textinput/producer.c
+@@ -0,0 +1,600 @@
++/* Windows.UI.Core.TextInput's text input producer (ordinal 1500, PrivateCreateTextInputProducer)
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* A CoreWindow hands its keys to the producer it was given through ITextInputConsumer::put_TextInputProducer
++ * (Windows.UI keeps it at WindowServer+0x168). With one, WindowServer::OnKeyDownEvent/OnKeyUpEvent only ask the
++ * producer whether the key was handled (get_MessageHandled): the producer has already seen the message and raised
++ * KeyDown/KeyUp through the consumer, with args of its own. Without one Windows.UI raises the events itself with
++ * a CKeyEventArgs whose Handled starts TRUE, so every CoreWindow.KeyDown handler ignored Enter, Backspace and
++ * Escape. Windows' producer sits on TSF; this one watches the window's key messages with a WH_GETMESSAGE hook, as
++ * they are taken off the queue and before they are dispatched, which is when TSF sees them too. Characters are not
++ * the producer's business: WindowServer::OnCharacterEvent raises CharacterReceived from WM_CHAR either way. */
++
++#define WIDL_using_Windows_System
++#include "private.h"
++#include "winuser.h"
++#include "wine/list.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(textinput);
++
++/* private interfaces, slots from the shipping vtables (Windows.UI.pdb, Windows.UI.Core.TextInput.pdb) */
++typedef struct text_input_consumer text_input_consumer;
++struct text_input_consumer_vtbl
++{
++    HRESULT (WINAPI *QueryInterface)( text_input_consumer *, REFIID, void ** );
++    ULONG (WINAPI *AddRef)( text_input_consumer * );
++    ULONG (WINAPI *Release)( text_input_consumer * );
++    void *GetIids, *GetRuntimeClassName, *GetTrustLevel;
++    void *get_TextInputProducer, *put_TextInputProducer;
++    HRESULT (WINAPI *InvokeAcceleratorKeyEventHandlers)( text_input_consumer *, IInspectable * );
++    HRESULT (WINAPI *InvokeKeyDownEventHandlers)( text_input_consumer *, IKeyEventArgs * );
++    HRESULT (WINAPI *InvokeKeyUpEventHandlers)( text_input_consumer *, IKeyEventArgs * );
++    HRESULT (WINAPI *InvokeCharacterReceivedEventHandlers)( text_input_consumer *, IInspectable * );
++    HRESULT (WINAPI *InvokeSystemKeyDownEventHandlers)( text_input_consumer *, IKeyEventArgs * );
++    HRESULT (WINAPI *InvokeSystemKeyUpEventHandlers)( text_input_consumer *, IKeyEventArgs * );
++};
++struct text_input_consumer { const struct text_input_consumer_vtbl *lpVtbl; };
++
++static const GUID IID_ITextInputConsumer_local = {0xa9d00ab3, 0x2fef, 0x41a0, {0xb0, 0xad, 0x4b, 0x21, 0x29, 0xea, 0x26, 0x63}};
++static const GUID IID_ITextInputProducer_local = {0xaf86e2e0, 0xb12d, 0x4c6a, {0x9c, 0x5a, 0xd7, 0xaa, 0x65, 0x10, 0x1e, 0x90}};
++/* put_TextInputProducer also takes this one, and drops the producer again if it is refused; every method of it
++ * is E_NOTIMPL in Windows' own producer on the desktop */
++static const GUID IID_ITextInputProducerPhone_local = {0x400ae3c0, 0xbf20, 0x44ce, {0xa4, 0x2f, 0x09, 0xb7, 0x44, 0xd9, 0xfe, 0x88}};
++static const GUID IID_ICoreWindowInterop_local = {0x45d64a29, 0xa63e, 0x4cb6, {0xb4, 0x98, 0x57, 0x81, 0xd2, 0x98, 0xcb, 0x4f}};
++
++typedef struct core_window_interop core_window_interop;
++struct core_window_interop_vtbl
++{
++    HRESULT (WINAPI *QueryInterface)( core_window_interop *, REFIID, void ** );
++    ULONG (WINAPI *AddRef)( core_window_interop * );
++    ULONG (WINAPI *Release)( core_window_interop * );
++    HRESULT (WINAPI *get_WindowHandle)( core_window_interop *, HWND * );
++};
++struct core_window_interop { const struct core_window_interop_vtbl *lpVtbl; };
++
++/* the key's KeyEventArgs: IKeyEventArgs, IKeyEventArgs2 and ICoreWindowEventArgs */
++struct key_args
++{
++    IKeyEventArgs IKeyEventArgs_iface;
++    IKeyEventArgs2 IKeyEventArgs2_iface;
++    ICoreWindowEventArgs ICoreWindowEventArgs_iface;
++    LONG ref;
++    VirtualKey key;
++    CorePhysicalKeyStatus status;
++    boolean handled;
++};
++
++static inline struct key_args *key_args_from_IKeyEventArgs( IKeyEventArgs *iface )
++{
++    return CONTAINING_RECORD( iface, struct key_args, IKeyEventArgs_iface );
++}
++
++static HRESULT WINAPI key_args_QueryInterface( IKeyEventArgs *iface, REFIID iid, void **out )
++{
++    struct key_args *impl = key_args_from_IKeyEventArgs( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IKeyEventArgs ))
++        *out = &impl->IKeyEventArgs_iface;
++    else if (IsEqualGUID( iid, &IID_IKeyEventArgs2 ))
++        *out = &impl->IKeyEventArgs2_iface;
++    else if (IsEqualGUID( iid, &IID_ICoreWindowEventArgs ))
++        *out = &impl->ICoreWindowEventArgs_iface;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IUnknown_AddRef( (IUnknown *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI key_args_AddRef( IKeyEventArgs *iface )
++{
++    struct key_args *impl = key_args_from_IKeyEventArgs( iface );
++    return InterlockedIncrement( &impl->ref );
++}
++
++static ULONG WINAPI key_args_Release( IKeyEventArgs *iface )
++{
++    struct key_args *impl = key_args_from_IKeyEventArgs( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref) free( impl );
++    return ref;
++}
++
++static HRESULT WINAPI key_args_GetIids( IKeyEventArgs *iface, ULONG *count, IID **iids )
++{
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI key_args_GetRuntimeClassName( IKeyEventArgs *iface, HSTRING *name )
++{
++    static const WCHAR class_name[] = L"Windows.UI.Core.KeyEventArgs";
++    return WindowsCreateString( class_name, ARRAY_SIZE(class_name) - 1, name );
++}
++
++static HRESULT WINAPI key_args_GetTrustLevel( IKeyEventArgs *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI key_args_get_VirtualKey( IKeyEventArgs *iface, VirtualKey *value )
++{
++    *value = key_args_from_IKeyEventArgs( iface )->key;
++    return S_OK;
++}
++
++static HRESULT WINAPI key_args_get_KeyStatus( IKeyEventArgs *iface, CorePhysicalKeyStatus *value )
++{
++    *value = key_args_from_IKeyEventArgs( iface )->status;
++    return S_OK;
++}
++
++static const struct IKeyEventArgsVtbl key_args_vtbl =
++{
++    key_args_QueryInterface,
++    key_args_AddRef,
++    key_args_Release,
++    key_args_GetIids,
++    key_args_GetRuntimeClassName,
++    key_args_GetTrustLevel,
++    key_args_get_VirtualKey,
++    key_args_get_KeyStatus,
++};
++
++#define KEY_ARGS_FORWARD( type, name ) \
++static inline struct key_args *key_args_from_##type( type *iface ) \
++{ \
++    return CONTAINING_RECORD( iface, struct key_args, type##_iface ); \
++} \
++static HRESULT WINAPI name##_QueryInterface( type *iface, REFIID iid, void **out ) \
++{ \
++    return key_args_QueryInterface( &key_args_from_##type( iface )->IKeyEventArgs_iface, iid, out ); \
++} \
++static ULONG WINAPI name##_AddRef( type *iface ) \
++{ \
++    return key_args_AddRef( &key_args_from_##type( iface )->IKeyEventArgs_iface ); \
++} \
++static ULONG WINAPI name##_Release( type *iface ) \
++{ \
++    return key_args_Release( &key_args_from_##type( iface )->IKeyEventArgs_iface ); \
++} \
++static HRESULT WINAPI name##_GetIids( type *iface, ULONG *count, IID **iids ) \
++{ \
++    return E_NOTIMPL; \
++} \
++static HRESULT WINAPI name##_GetRuntimeClassName( type *iface, HSTRING *class_name ) \
++{ \
++    return key_args_GetRuntimeClassName( &key_args_from_##type( iface )->IKeyEventArgs_iface, class_name ); \
++} \
++static HRESULT WINAPI name##_GetTrustLevel( type *iface, TrustLevel *level ) \
++{ \
++    *level = BaseTrust; \
++    return S_OK; \
++}
++
++KEY_ARGS_FORWARD( IKeyEventArgs2, key_args2 )
++
++static HRESULT WINAPI key_args2_get_DeviceId( IKeyEventArgs2 *iface, HSTRING *value )
++{
++    *value = NULL;
++    return S_OK;
++}
++
++static const struct IKeyEventArgs2Vtbl key_args2_vtbl =
++{
++    key_args2_QueryInterface,
++    key_args2_AddRef,
++    key_args2_Release,
++    key_args2_GetIids,
++    key_args2_GetRuntimeClassName,
++    key_args2_GetTrustLevel,
++    key_args2_get_DeviceId,
++};
++
++KEY_ARGS_FORWARD( ICoreWindowEventArgs, key_window_args )
++
++static HRESULT WINAPI key_window_args_get_Handled( ICoreWindowEventArgs *iface, boolean *value )
++{
++    *value = key_args_from_ICoreWindowEventArgs( iface )->handled;
++    return S_OK;
++}
++
++static HRESULT WINAPI key_window_args_put_Handled( ICoreWindowEventArgs *iface, boolean value )
++{
++    key_args_from_ICoreWindowEventArgs( iface )->handled = value;
++    return S_OK;
++}
++
++static const struct ICoreWindowEventArgsVtbl key_window_args_vtbl =
++{
++    key_window_args_QueryInterface,
++    key_window_args_AddRef,
++    key_window_args_Release,
++    key_window_args_GetIids,
++    key_window_args_GetRuntimeClassName,
++    key_window_args_GetTrustLevel,
++    key_window_args_get_Handled,
++    key_window_args_put_Handled,
++};
++
++/* the producer: ITextInputProducer, slots 6-14 */
++typedef struct text_input_producer text_input_producer;
++struct text_input_producer_vtbl
++{
++    HRESULT (WINAPI *QueryInterface)( text_input_producer *, REFIID, void ** );
++    ULONG (WINAPI *AddRef)( text_input_producer * );
++    ULONG (WINAPI *Release)( text_input_producer * );
++    HRESULT (WINAPI *GetIids)( text_input_producer *, ULONG *, IID ** );
++    HRESULT (WINAPI *GetRuntimeClassName)( text_input_producer *, HSTRING * );
++    HRESULT (WINAPI *GetTrustLevel)( text_input_producer *, TrustLevel * );
++    HRESULT (WINAPI *get_IsInputEnabled)( text_input_producer *, boolean * );
++    HRESULT (WINAPI *put_IsInputEnabled)( text_input_producer *, boolean );
++    HRESULT (WINAPI *get_HasFocus)( text_input_producer *, boolean * );
++    HRESULT (WINAPI *put_HasFocus)( text_input_producer *, boolean );
++    HRESULT (WINAPI *get_MessageHandled)( text_input_producer *, boolean * );
++    HRESULT (WINAPI *get_CurrentKeyEventType)( text_input_producer *, INT32 * );
++    HRESULT (WINAPI *GetAsyncKeyState)( text_input_producer *, VirtualKey, CoreVirtualKeyStates * );
++    HRESULT (WINAPI *GetKeyState)( text_input_producer *, VirtualKey, CoreVirtualKeyStates * );
++    HRESULT (WINAPI *GetCurrentKeyEventDeviceId)( text_input_producer *, HSTRING * );
++};
++struct text_input_producer { const struct text_input_producer_vtbl *lpVtbl; };
++
++struct producer
++{
++    text_input_producer iface;
++    IInspectable phone_iface;
++    LONG ref;
++    struct list entry;
++    text_input_consumer *consumer;   /* not held: the consumer owns us */
++    HWND hwnd;
++    DWORD thread;
++    HHOOK hook;
++    boolean input_enabled, has_focus, handled;
++};
++
++static struct list producers = LIST_INIT( producers );
++static CRITICAL_SECTION producers_cs;
++static CRITICAL_SECTION_DEBUG producers_cs_debug =
++{
++    0, 0, &producers_cs,
++    { &producers_cs_debug.ProcessLocksList, &producers_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": producers_cs") }
++};
++static CRITICAL_SECTION producers_cs = { &producers_cs_debug, -1, 0, 0, 0, 0 };
++
++static inline struct producer *impl_from_producer( text_input_producer *iface )
++{
++    return CONTAINING_RECORD( iface, struct producer, iface );
++}
++
++static HRESULT WINAPI producer_QueryInterface( text_input_producer *iface, REFIID iid, void **out )
++{
++    struct producer *impl = impl_from_producer( iface );
++
++    TRACE( "%p %s\n", iface, debugstr_guid( iid ) );
++    /* Windows.UI takes ITextInputProducer from put_TextInputProducer as it is; anything else it asks for
++     * (the input-enable interface {4514e4be}, weak references) is optional and refused. */
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_ITextInputProducer_local ))
++    {
++        *out = &impl->iface;
++        impl->iface.lpVtbl->AddRef( &impl->iface );
++        return S_OK;
++    }
++    if (IsEqualGUID( iid, &IID_ITextInputProducerPhone_local ))
++    {
++        *out = &impl->phone_iface;
++        impl->iface.lpVtbl->AddRef( &impl->iface );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI producer_AddRef( text_input_producer *iface )
++{
++    return InterlockedIncrement( &impl_from_producer( iface )->ref );
++}
++
++static ULONG WINAPI producer_Release( text_input_producer *iface )
++{
++    struct producer *impl = impl_from_producer( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        EnterCriticalSection( &producers_cs );
++        list_remove( &impl->entry );
++        LeaveCriticalSection( &producers_cs );
++        if (impl->hook) UnhookWindowsHookEx( impl->hook );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI producer_GetIids( text_input_producer *iface, ULONG *count, IID **iids )
++{
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI producer_GetRuntimeClassName( text_input_producer *iface, HSTRING *name )
++{
++    static const WCHAR class_name[] = L"Windows.UI.Core.TextInputProducer";
++    return WindowsCreateString( class_name, ARRAY_SIZE(class_name) - 1, name );
++}
++
++static HRESULT WINAPI producer_GetTrustLevel( text_input_producer *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI producer_get_IsInputEnabled( text_input_producer *iface, boolean *value )
++{
++    *value = impl_from_producer( iface )->input_enabled;
++    return S_OK;
++}
++
++static HRESULT WINAPI producer_put_IsInputEnabled( text_input_producer *iface, boolean value )
++{
++    TRACE( "%p %d\n", iface, value );
++    impl_from_producer( iface )->input_enabled = value;
++    return S_OK;
++}
++
++static HRESULT WINAPI producer_get_HasFocus( text_input_producer *iface, boolean *value )
++{
++    *value = impl_from_producer( iface )->has_focus;
++    return S_OK;
++}
++
++static HRESULT WINAPI producer_put_HasFocus( text_input_producer *iface, boolean value )
++{
++    TRACE( "%p %d\n", iface, value );
++    impl_from_producer( iface )->has_focus = value;
++    return S_OK;
++}
++
++/* asked by WindowServer::OnKeyDownEvent/OnKeyUpEvent while it dispatches the key the hook has already raised */
++static HRESULT WINAPI producer_get_MessageHandled( text_input_producer *iface, boolean *value )
++{
++    struct producer *impl = impl_from_producer( iface );
++    *value = impl->handled;
++    TRACE( "%p -> %d\n", iface, impl->handled );
++    return S_OK;
++}
++
++static HRESULT WINAPI producer_get_CurrentKeyEventType( text_input_producer *iface, INT32 *value )
++{
++    *value = 0;
++    return S_OK;
++}
++
++static CoreVirtualKeyStates key_states( SHORT state )
++{
++    CoreVirtualKeyStates ret = CoreVirtualKeyStates_None;
++    if (state & 0x8000) ret |= CoreVirtualKeyStates_Down;
++    if (state & 1) ret |= CoreVirtualKeyStates_Locked;
++    return ret;
++}
++
++static HRESULT WINAPI producer_GetAsyncKeyState( text_input_producer *iface, VirtualKey key, CoreVirtualKeyStates *value )
++{
++    *value = key_states( GetAsyncKeyState( key ) );
++    return S_OK;
++}
++
++static HRESULT WINAPI producer_GetKeyState( text_input_producer *iface, VirtualKey key, CoreVirtualKeyStates *value )
++{
++    *value = key_states( GetKeyState( key ) );
++    return S_OK;
++}
++
++static HRESULT WINAPI producer_GetCurrentKeyEventDeviceId( text_input_producer *iface, HSTRING *value )
++{
++    *value = NULL;
++    return S_OK;
++}
++
++static const struct text_input_producer_vtbl producer_vtbl =
++{
++    producer_QueryInterface,
++    producer_AddRef,
++    producer_Release,
++    producer_GetIids,
++    producer_GetRuntimeClassName,
++    producer_GetTrustLevel,
++    producer_get_IsInputEnabled,
++    producer_put_IsInputEnabled,
++    producer_get_HasFocus,
++    producer_put_HasFocus,
++    producer_get_MessageHandled,
++    producer_get_CurrentKeyEventType,
++    producer_GetAsyncKeyState,
++    producer_GetKeyState,
++    producer_GetCurrentKeyEventDeviceId,
++};
++
++/* ITextInputProducerPhone: IInspectable plus four methods, all E_NOTIMPL as in Windows' producer */
++static inline struct producer *impl_from_phone( IInspectable *iface )
++{
++    return CONTAINING_RECORD( iface, struct producer, phone_iface );
++}
++
++static HRESULT WINAPI phone_QueryInterface( IInspectable *iface, REFIID iid, void **out )
++{
++    return producer_QueryInterface( &impl_from_phone( iface )->iface, iid, out );
++}
++
++static ULONG WINAPI phone_AddRef( IInspectable *iface )
++{
++    return producer_AddRef( &impl_from_phone( iface )->iface );
++}
++
++static ULONG WINAPI phone_Release( IInspectable *iface )
++{
++    return producer_Release( &impl_from_phone( iface )->iface );
++}
++
++static HRESULT WINAPI phone_GetIids( IInspectable *iface, ULONG *count, IID **iids )
++{
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI phone_GetRuntimeClassName( IInspectable *iface, HSTRING *name )
++{
++    return producer_GetRuntimeClassName( &impl_from_phone( iface )->iface, name );
++}
++
++static HRESULT WINAPI phone_GetTrustLevel( IInspectable *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI phone_notimpl( IInspectable *iface )
++{
++    FIXME( "%p: ITextInputProducerPhone method called\n", iface );
++    return E_NOTIMPL;
++}
++
++static const void *phone_vtbl[] =
++{
++    phone_QueryInterface,
++    phone_AddRef,
++    phone_Release,
++    phone_GetIids,
++    phone_GetRuntimeClassName,
++    phone_GetTrustLevel,
++    phone_notimpl,
++    phone_notimpl,
++    phone_notimpl,
++    phone_notimpl,
++};
++
++/* raise KeyDown/KeyUp (or the System variants) for one key message; the same status Windows.UI's own
++ * OnKeyDownEvent builds from lParam */
++static void raise_key_event( struct producer *impl, const MSG *msg )
++{
++    BOOL up = msg->message == WM_KEYUP || msg->message == WM_SYSKEYUP;
++    BOOL sys = msg->message == WM_SYSKEYDOWN || msg->message == WM_SYSKEYUP;
++    text_input_consumer *consumer = impl->consumer;
++    struct key_args *args;
++    HRESULT hr;
++
++    impl->handled = FALSE;
++    if (!(args = calloc( 1, sizeof(*args) ))) return;
++    args->IKeyEventArgs_iface.lpVtbl = &key_args_vtbl;
++    args->IKeyEventArgs2_iface.lpVtbl = &key_args2_vtbl;
++    args->ICoreWindowEventArgs_iface.lpVtbl = &key_window_args_vtbl;
++    args->ref = 1;
++    args->key = msg->wParam;
++    args->status.RepeatCount = LOWORD( msg->lParam );
++    args->status.ScanCode = (msg->lParam >> 16) & 0xff;
++    args->status.IsExtendedKey = (msg->lParam >> 24) & 1;
++    args->status.IsMenuKeyDown = sys ? (msg->lParam >> 29) & 1 : 0;
++    args->status.WasKeyDown = (msg->lParam >> 30) & 1;
++    args->status.IsKeyReleased = up;
++
++    consumer->lpVtbl->AddRef( consumer );
++    if (sys) hr = up ? consumer->lpVtbl->InvokeSystemKeyUpEventHandlers( consumer, &args->IKeyEventArgs_iface )
++                     : consumer->lpVtbl->InvokeSystemKeyDownEventHandlers( consumer, &args->IKeyEventArgs_iface );
++    else hr = up ? consumer->lpVtbl->InvokeKeyUpEventHandlers( consumer, &args->IKeyEventArgs_iface )
++                 : consumer->lpVtbl->InvokeKeyDownEventHandlers( consumer, &args->IKeyEventArgs_iface );
++    consumer->lpVtbl->Release( consumer );
++    impl->handled = args->handled;
++    TRACE( "%p msg %#x vk %#Ix -> hr %#lx handled %d\n", impl, msg->message, msg->wParam, hr, args->handled );
++    key_args_Release( &args->IKeyEventArgs_iface );
++}
++
++static LRESULT CALLBACK producer_hook( int code, WPARAM wparam, LPARAM lparam )
++{
++    MSG *msg = (MSG *)lparam;
++    struct producer *impl, *found = NULL;
++    DWORD thread = GetCurrentThreadId();
++    HHOOK hook = NULL;
++
++    EnterCriticalSection( &producers_cs );
++    LIST_FOR_EACH_ENTRY( impl, &producers, struct producer, entry )
++    {
++        if (impl->thread != thread) continue;
++        if (!hook) hook = impl->hook;
++        if (msg->hwnd == impl->hwnd) found = impl;
++    }
++    if (found) found->iface.lpVtbl->AddRef( &found->iface );
++    LeaveCriticalSection( &producers_cs );
++
++    if (found)
++    {
++        if (code == HC_ACTION && wparam == PM_REMOVE &&
++            (msg->message == WM_KEYDOWN || msg->message == WM_KEYUP ||
++             msg->message == WM_SYSKEYDOWN || msg->message == WM_SYSKEYUP))
++            raise_key_event( found, msg );
++        found->iface.lpVtbl->Release( &found->iface );
++    }
++    return CallNextHookEx( hook, code, wparam, lparam );
++}
++
++/***********************************************************************
++ *           PrivateCreateTextInputProducer (windows.ui.core.textinput.1500)
++ *
++ * Only for a CoreWindow: Windows.UI's component input sources (CoreIndependentInputSource) call this too, and
++ * failed it before this existed, which they tolerate; they keep their own key path.
++ */
++HRESULT WINAPI PrivateCreateTextInputProducer( IUnknown *consumer_unk, IUnknown **out )
++{
++    core_window_interop *interop = NULL;
++    text_input_consumer *consumer = NULL;
++    struct producer *impl;
++    HWND hwnd = NULL;
++    HRESULT hr;
++
++    TRACE( "%p %p\n", consumer_unk, out );
++    *out = NULL;
++    if (FAILED( hr = IUnknown_QueryInterface( consumer_unk, &IID_ICoreWindowInterop_local, (void **)&interop ) ))
++        return E_FAIL;
++    hr = interop->lpVtbl->get_WindowHandle( interop, &hwnd );
++    interop->lpVtbl->Release( interop );
++    if (FAILED( hr ) || !hwnd) return E_FAIL;
++    if (FAILED( hr = IUnknown_QueryInterface( consumer_unk, &IID_ITextInputConsumer_local, (void **)&consumer ) ))
++        return E_FAIL;
++    consumer->lpVtbl->Release( consumer );   /* not held: the consumer owns the producer */
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->iface.lpVtbl = &producer_vtbl;
++    impl->phone_iface.lpVtbl = (const IInspectableVtbl *)phone_vtbl;
++    impl->ref = 1;
++    impl->consumer = consumer;
++    impl->hwnd = hwnd;
++    impl->thread = GetWindowThreadProcessId( hwnd, NULL );
++    impl->input_enabled = TRUE;
++    if (!(impl->hook = SetWindowsHookExW( WH_GETMESSAGE, producer_hook, NULL, impl->thread )))
++    {
++        WARN( "could not hook thread %04lx, error %lu\n", impl->thread, GetLastError() );
++        free( impl );
++        return E_FAIL;
++    }
++    EnterCriticalSection( &producers_cs );
++    list_add_tail( &producers, &impl->entry );
++    LeaveCriticalSection( &producers_cs );
++    TRACE( "producer %p for window %p, thread %04lx\n", impl, hwnd, impl->thread );
++    *out = (IUnknown *)&impl->iface;
++    return S_OK;
++}
+diff --git a/dlls/windows.ui.core.textinput/services.c b/dlls/windows.ui.core.textinput/services.c
+index 8e928eb6..9b03b8a6 100644
+--- a/dlls/windows.ui.core.textinput/services.c
++++ b/dlls/windows.ui.core.textinput/services.c
+@@ -20,7 +20,7 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(coreinputview);
+ 
+-extern const struct ICoreTextEditContextVtbl core_text_edit_context_vtbl;
++extern HRESULT core_text_edit_context_create( ICoreTextEditContext **out );
+ 
+ struct core_text_services_manager_statics
+ {
+@@ -190,26 +190,49 @@ static HRESULT WINAPI core_text_services_manager_GetTrustLevel( ICoreTextService
+ }
+ static HRESULT WINAPI core_text_services_manager_get_InputLanguage( ICoreTextServicesManager *iface, ILanguage **value )
+ {
+-    FIXME( "iface %p, value %p stub!\n", iface, value );
+-    return E_NOTIMPL;
++    ILanguageFactory *factory;
++    WCHAR locale[LOCALE_NAME_MAX_LENGTH];
++    HSTRING str, tag;
++    HRESULT hr;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    /* No input-language switching: report the user's default locale. */
++    if (!GetUserDefaultLocaleName( locale, ARRAY_SIZE(locale) )) wcscpy( locale, L"en-US" );
++
++    if (FAILED(hr = WindowsCreateString( RuntimeClass_Windows_Globalization_Language,
++                                         wcslen( RuntimeClass_Windows_Globalization_Language ), &str )))
++        return hr;
++    hr = RoGetActivationFactory( str, &IID_ILanguageFactory, (void **)&factory );
++    WindowsDeleteString( str );
++    if (FAILED(hr)) return hr;
++
++    if (SUCCEEDED(hr = WindowsCreateString( locale, wcslen( locale ), &tag )))
++    {
++        hr = ILanguageFactory_CreateLanguage( factory, tag, value );
++        WindowsDeleteString( tag );
++    }
++    ILanguageFactory_Release( factory );
++    return hr;
+ }
+ 
+ static HRESULT WINAPI core_text_services_manager_add_InputLanguageChanged( ICoreTextServicesManager *iface, ITypedEventHandler_CoreTextServicesManager_IInspectable *handler, EventRegistrationToken* cookie )
+ {
+-    FIXME( "iface %p, handler %p, cookie %p stub!\n", iface, handler, cookie );
+-    return E_NOTIMPL;
++    FIXME( "iface %p, handler %p, cookie %p: event never fires.\n", iface, handler, cookie );
++    cookie->value = 1;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI core_text_services_manager_remove_InputLanguageChanged( ICoreTextServicesManager *iface, EventRegistrationToken cookie )
+ {
+-    FIXME( "iface %p stub!\n", iface );
+-    return E_NOTIMPL;
++    TRACE( "iface %p, cookie %I64x.\n", iface, cookie.value );
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI core_text_services_manager_CreateEditContext( ICoreTextServicesManager *iface, ICoreTextEditContext **value )
+ {
+-    FIXME( "iface %p out %p created\n", iface, value );
+-    return E_NOTIMPL;
++    TRACE( "iface %p, value %p.\n", iface, value );
++    return core_text_edit_context_create( value );
+ }
+ 
+ static const struct ICoreTextServicesManagerVtbl core_text_services_manager_vtbl =
+diff --git a/dlls/windows.ui.core.textinput/windows.ui.core.textinput.spec b/dlls/windows.ui.core.textinput/windows.ui.core.textinput.spec
+index 31a5eafe..28c60d3a 100644
+--- a/dlls/windows.ui.core.textinput/windows.ui.core.textinput.spec
++++ b/dlls/windows.ui.core.textinput/windows.ui.core.textinput.spec
+@@ -1,3 +1,4 @@
+ @ stdcall -private DllGetActivationFactory(ptr ptr)
+ @ stdcall -private DllCanUnloadNow()
+ @ stdcall -private DllGetClassObject(ptr ptr ptr)
++1500 stdcall -noname PrivateCreateTextInputProducer(ptr ptr)

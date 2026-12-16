@@ -1,0 +1,1089 @@
+diff --git a/dlls/shcore/Makefile.in b/dlls/shcore/Makefile.in
+index ab438e8c..b84a10dc 100644
+--- a/dlls/shcore/Makefile.in
++++ b/dlls/shcore/Makefile.in
+@@ -1,7 +1,8 @@
+ MODULE    = shcore.dll
+ IMPORTLIB = shcore
+-IMPORTS   = advapi32
++IMPORTS   = advapi32 combase
+ DELAYIMPORTS = user32 ole32
+ 
+ SOURCES = \
+-	main.c
++	main.c \
++	ras_stream.c
+diff --git a/dlls/shcore/main.c b/dlls/shcore/main.c
+index ea911288..58a5dcdc 100644
+--- a/dlls/shcore/main.c
++++ b/dlls/shcore/main.c
+@@ -34,6 +34,9 @@
+ #include "appmodel.h"
+ #define WINSHLWAPI
+ #include "shlwapi.h"
++#define WIDL_using_Windows_Storage_Streams
++#include "robuffer.h"
++#include "activation.h"
+ 
+ #include "wine/debug.h"
+ 
+@@ -337,6 +340,8 @@ WCHAR** WINAPI CommandLineToArgvW(const WCHAR *cmdline, int *numargs)
+     DWORD argc;
+     WCHAR *d;
+ 
++    TRACE( "%s %p\n", debugstr_w(cmdline), numargs );
++
+     if (!numargs)
+     {
+         SetLastError(ERROR_INVALID_PARAMETER);
+@@ -559,9 +564,12 @@ WCHAR** WINAPI CommandLineToArgvW(const WCHAR *cmdline, int *numargs)
+     return argv;
+ }
+ 
++struct privbuf_vtbl;
++
+ struct shstream
+ {
+     IStream IStream_iface;
++    const struct privbuf_vtbl *privbuf_vtbl;   /* memory streams only: direct buffer access for Windows.UI.Xaml */
+     LONG refcount;
+ 
+     union
+@@ -589,6 +597,57 @@ static inline struct shstream *impl_from_IStream(IStream *iface)
+     return CONTAINING_RECORD(iface, struct shstream, IStream_iface);
+ }
+ 
++/* Private shcore interface {ed3071e9-f556-4c46-9294-6640c8c75281} implemented by CMemStream on Windows;
++ * Windows.UI.Xaml's StreamBufferMemory uses it to read XBF data in place instead of through IStream::Read. */
++static const GUID IID_IPrivateBufferAccess = {0xed3071e9, 0xf556, 0x4c46, {0x92, 0x94, 0x66, 0x40, 0xc8, 0xc7, 0x52, 0x81}};
++
++struct privbuf_vtbl
++{
++    HRESULT (WINAPI *QueryInterface)(void *iface, REFIID riid, void **out);
++    ULONG   (WINAPI *AddRef)(void *iface);
++    ULONG   (WINAPI *Release)(void *iface);
++    HRESULT (WINAPI *GetPrivateBuffer)(void *iface, UINT *size, const BYTE **buffer);
++};
++
++static inline struct shstream *impl_from_privbuf(void *iface)
++{
++    return CONTAINING_RECORD(iface, struct shstream, privbuf_vtbl);
++}
++
++static HRESULT WINAPI privbuf_QueryInterface(void *iface, REFIID riid, void **out)
++{
++    return IStream_QueryInterface(&impl_from_privbuf(iface)->IStream_iface, riid, out);
++}
++
++static ULONG WINAPI privbuf_AddRef(void *iface)
++{
++    return IStream_AddRef(&impl_from_privbuf(iface)->IStream_iface);
++}
++
++static ULONG WINAPI privbuf_Release(void *iface)
++{
++    return IStream_Release(&impl_from_privbuf(iface)->IStream_iface);
++}
++
++static HRESULT WINAPI privbuf_GetPrivateBuffer(void *iface, UINT *size, const BYTE **buffer)
++{
++    struct shstream *stream = impl_from_privbuf(iface);
++
++    TRACE("%p, %p, %p\n", stream, size, buffer);
++    if (!size || !buffer) return E_POINTER;
++    *size = stream->u.mem.length;
++    *buffer = stream->u.mem.buffer;
++    return S_OK;
++}
++
++static const struct privbuf_vtbl privbufvtbl =
++{
++    privbuf_QueryInterface,
++    privbuf_AddRef,
++    privbuf_Release,
++    privbuf_GetPrivateBuffer,
++};
++
+ static HRESULT WINAPI shstream_QueryInterface(IStream *iface, REFIID riid, void **out)
+ {
+     struct shstream *stream = impl_from_IStream(iface);
+@@ -603,6 +662,12 @@ static HRESULT WINAPI shstream_QueryInterface(IStream *iface, REFIID riid, void
+         IStream_AddRef(iface);
+         return S_OK;
+     }
++    if (stream->privbuf_vtbl && IsEqualIID(riid, &IID_IPrivateBufferAccess))
++    {
++        *out = &stream->privbuf_vtbl;
++        IStream_AddRef(iface);
++        return S_OK;
++    }
+ 
+     *out = NULL;
+     WARN("Unsupported interface %s.\n", debugstr_guid(riid));
+@@ -876,8 +941,9 @@ static struct shstream *shstream_create(const IStreamVtbl *vtbl, const BYTE *dat
+     if (!data)
+         data_len = 0;
+ 
+-    stream = malloc(sizeof(*stream));
++    stream = calloc(1, sizeof(*stream));
+     stream->IStream_iface.lpVtbl = vtbl;
++    stream->privbuf_vtbl = &privbufvtbl;
+     stream->refcount = 1;
+     stream->u.mem.buffer = malloc(data_len);
+     if (!stream->u.mem.buffer)
+@@ -1634,6 +1700,8 @@ static DWORD WINAPI shcore_thread_wrapper(void *data)
+             hr = CoInitializeEx(NULL, COINIT_DISABLE_OLE1DDE);
+     }
+ 
++    TRACE( "proc %p callback %p data %p flags %#lx\n", thread_data.thread_proc,
++           thread_data.callback, thread_data.data, thread_data.flags );
+     if (thread_data.callback)
+         thread_data.callback(thread_data.data);
+ 
+@@ -2552,7 +2620,25 @@ void WINAPI SubscribeFeatureStateChangeNotification(FEATURE_STATE_CHANGE_SUBSCRI
+  */
+ FEATURE_ENABLED_STATE WINAPI GetFeatureEnabledState(UINT32 feature, FEATURE_CHANGE_TIME change_time)
+ {
++    /* Velocity/staging state.  Wine has no feature store, so everything runs at its compiled-in
++     * default unless WINE_UWP_FEATURES names an override as a comma separated <hex id>:<state> list. */
++    char buffer[256], *p;
++
+     FIXME("(%u, %u) stub\n", feature, change_time);
++
++    if (GetEnvironmentVariableA("WINE_UWP_FEATURES", buffer, sizeof(buffer)))
++    {
++        for (p = buffer; *p; )
++        {
++            char *end;
++            UINT32 id = strtoul(p, &end, 16);
++            if (end == p || *end != ':') break;
++            p = end + 1;
++            if (id == feature) return strtoul(p, &end, 10);
++            if (!(p = strchr(p, ','))) break;
++            p++;
++        }
++    }
+     return FEATURE_ENABLED_STATE_DEFAULT;
+ }
+ 
+@@ -2577,6 +2663,29 @@ HRESULT WINAPI RegisterScaleChangeNotifications(DISPLAY_DEVICE_TYPE display_devi
+     return E_NOTIMPL;
+ }
+ 
++/*************************************************************************
++ * CreateRandomAccessStreamOnFile        [SHCORE.@]
++ *
++ * An IRandomAccessStream over a file; access is a Windows.Storage.FileAccessMode. windows.storage owns the
++ * file stream class (StorageFile.OpenAsync hands out the same one), so this goes through its private export.
++ */
++HRESULT WINAPI CreateRandomAccessStreamOnFile(const WCHAR *path, DWORD access, REFIID riid, void **ppv)
++{
++    static HRESULT (WINAPI *open_stream)(const WCHAR *, DWORD, REFIID, void **);
++    HMODULE module;
++
++    TRACE("(%s, %lu, %s, %p)\n", debugstr_w(path), access, debugstr_guid(riid), ppv);
++    if (!ppv) return E_POINTER;
++    *ppv = NULL;
++    if (!open_stream)
++    {
++        if (!(module = LoadLibraryW(L"windows.storage.dll"))) return HRESULT_FROM_WIN32(GetLastError());
++        if (!(open_stream = (void *)GetProcAddress(module, "__wine_create_random_access_stream_on_file")))
++            return E_NOTIMPL;
++    }
++    return open_stream(path, access, riid, ppv);
++}
++
+ /*************************************************************************
+  * CreateRandomAccessStreamOverStream        [SHCORE.@]
+  */
+@@ -2593,3 +2702,249 @@ void WINAPI RecordFeatureUsage(UINT32 feature_id, UINT32 kind, UINT32 addend, co
+ {
+     FIXME("(%u, %u, %u, %s) stub!\n", feature_id, kind, addend, wine_dbgstr_a(origin_name));
+ }
++
++/*************************************************************************
++ * Private shell task pool and feature APIs used by Windows.UI / Windows.UI.Xaml.
++ */
++/* SHTaskPoolQueueTask is Windows::Internal::ComTaskPool's back end. From Windows' shcore.pdb,
++ * WorkThreadManager::s_QueuePoolTask( TaskApartment, TaskOptions, DWORD caller_tid, ...,
++ * IComPoolTask * ); a caller (Windows.Graphics' ComTaskPoolHandler::Start) passes
++ * ( apartment, options, GetCurrentThreadId(), NULL, task, NULL ). IComPoolTask is IUnknown plus
++ * slot 3, void Run(void) - CTaskWrapper's vtable is QI, AddRef, Release, Run, deleting dtor.
++ *
++ * This used to be read as ( flags, proc, context, cancel ) and dropped every task, because the
++ * "proc" was the options word (0x2, 0x80). Every IAsyncOperation the genuine Windows.Graphics
++ * starts - BitmapDecoder.CreateAsync among them - then never completed: Shapr3D's dashboard
++ * thumbnails stayed blank and its editor waited on a texture decode on "Processing..." for ever.
++ *
++ * The task runs on a threadpool worker in the MTA. The tasks are WRL objects built for any
++ * pool thread; the apartment hint is not honoured beyond that. */
++typedef struct IComPoolTask IComPoolTask;
++struct IComPoolTaskVtbl
++{
++    HRESULT (WINAPI *QueryInterface)( IComPoolTask *, REFIID, void ** );
++    ULONG (WINAPI *AddRef)( IComPoolTask * );
++    ULONG (WINAPI *Release)( IComPoolTask * );
++    void (WINAPI *Run)( IComPoolTask * );
++};
++struct IComPoolTask { const struct IComPoolTaskVtbl *lpVtbl; };
++
++static void CALLBACK shtask_callback( PTP_CALLBACK_INSTANCE instance, void *arg )
++{
++    IComPoolTask *task = arg;
++    HRESULT hr = CoInitializeEx( NULL, COINIT_MULTITHREADED );
++
++    TRACE( "running task %p\n", task );
++    task->lpVtbl->Run( task );
++    task->lpVtbl->Release( task );
++    if (SUCCEEDED(hr)) CoUninitialize();
++}
++
++HRESULT WINAPI SHTaskPoolQueueTask( DWORD apartment, DWORD options, DWORD caller_tid, void *reserved,
++                                    IComPoolTask *task, void *reserved2 )
++{
++    TRACE( "apartment %lu, options %#lx, caller %04lx, reserved %p, task %p, reserved2 %p\n",
++           apartment, options, caller_tid, reserved, task, reserved2 );
++
++    if (!task) return E_INVALIDARG;
++    task->lpVtbl->AddRef( task );
++    /* A pool thread, not a new one: a fresh thread's DLL_THREAD_ATTACH callouts run under the
++     * loader lock, and native DllMains that do once-initialisation there deadlock against a UI
++     * thread inside the same initialisation (see wineuwp's msftedit note). */
++    if (!TrySubmitThreadpoolCallback( shtask_callback, task, NULL ))
++    {
++        task->lpVtbl->Release( task );
++        return HRESULT_FROM_WIN32( GetLastError() );
++    }
++    return S_OK;
++}
++
++void WINAPI SHTaskPoolAllowThreadReuse( void )
++{
++}
++
++HRESULT WINAPI GetFeatureVariant( DWORD feature, DWORD change_time, DWORD *payload, BOOL *enabled )
++{
++    static int once;
++    if (!once++) FIXME( "%lu %lu %p %p: stub\n", feature, change_time, payload, enabled );
++    if (payload) *payload = 0;
++    if (enabled) *enabled = FALSE;
++    return S_OK;
++}
++
++void WINAPI RecordFeatureError( DWORD feature, const void *error )
++{
++    TRACE( "%lu %p\n", feature, error );
++}
++
++void WINAPI UnsubscribeFeatureStateChangeNotification( void *subscription )
++{
++    TRACE( "%p\n", subscription );
++}
++
++/*************************************************************************
++ * SHCreateMemoryStreamOnSharedBuffer   [SHCORE.270]
++ *
++ * Read-only stream over the bytes of a WinRT IBuffer (via IBufferByteAccess). The Windows
++ * implementation shares the buffer; MrmCoreR only reads PRI data through it, so a copy is fine.
++ */
++HRESULT WINAPI SHCreateMemoryStreamOnSharedBuffer( IUnknown *buffer, UINT length, IStream **stream )
++{
++    IBufferByteAccess *access;
++    BYTE *bytes;
++    HRESULT hr;
++
++    TRACE( "%p %u %p\n", buffer, length, stream );
++    if (!stream) return E_INVALIDARG;
++    *stream = NULL;
++    if (!buffer) return E_INVALIDARG;
++    if (FAILED(hr = IUnknown_QueryInterface( buffer, &IID_IBufferByteAccess, (void **)&access ))) return hr;
++    hr = IBufferByteAccess_Buffer( access, &bytes );
++    if (SUCCEEDED(hr))
++    {
++        if (!(*stream = SHCreateMemStream( bytes, length ))) hr = E_OUTOFMEMORY;
++    }
++    IBufferByteAccess_Release( access );
++    return hr;
++}
++
++HRESULT WINAPI SHTaskPoolGetUniqueContext( void **context )
++{
++    static LONG counter;
++    TRACE( "%p\n", context );
++    if (!context) return E_INVALIDARG;
++    *context = (void *)(ULONG_PTR)(0x10000 + InterlockedIncrement( &counter ));
++    return S_OK;
++}
++
++/*************************************************************************
++ * GetScaleFactorForCoreWindow   [SHCORE.265]
++ *
++ * Scale factor of the monitor a CoreWindow is on. Windows resolves the window handle and forwards to
++ * GetScaleFactorForWindow; without per-monitor scaling here every window is unscaled.
++ */
++HRESULT WINAPI GetScaleFactorForCoreWindow( IUnknown *core_window, DEVICE_SCALE_FACTOR *scale )
++{
++    static int once;
++
++    if (!once++) FIXME( "%p %p: semi-stub, reporting 100%%\n", core_window, scale );
++    if (!scale) return E_INVALIDARG;
++    *scale = SCALE_100_PERCENT;
++    return S_OK;
++}
++
++/*************************************************************************
++ * Per-window scaling notifications
++ *
++ * These report and watch the scale factor of the monitor a window is on. Nothing here changes scale
++ * at runtime, so registration succeeds with a cookie that is never used to call a sink back.
++ */
++HRESULT WINAPI GetScaleFactorForWindow( HWND hwnd, DEVICE_SCALE_FACTOR *scale )
++{
++    static int once;
++
++    if (!once++) FIXME( "%p %p: semi-stub, reporting 100%%\n", hwnd, scale );
++    if (!scale) return E_INVALIDARG;
++    *scale = SCALE_100_PERCENT;
++    return S_OK;
++}
++
++static DWORD next_scale_change_cookie(void)
++{
++    static LONG counter;
++    return 0x5c000000 | InterlockedIncrement( &counter );
++}
++
++HRESULT WINAPI RegisterScaleChangeSink( void *sink, DWORD *cookie )
++{
++    static int once;
++
++    if (!once++) FIXME( "%p %p: semi-stub, scale never changes\n", sink, cookie );
++    if (!cookie) return E_INVALIDARG;
++    *cookie = next_scale_change_cookie();
++    return S_OK;
++}
++
++HRESULT WINAPI RegisterScaleChangeSinkForWindow( HWND hwnd, void *sink, DWORD *cookie )
++{
++    static int once;
++
++    if (!once++) FIXME( "%p %p %p: semi-stub, scale never changes\n", hwnd, sink, cookie );
++    if (!cookie) return E_INVALIDARG;
++    *cookie = next_scale_change_cookie();
++    return S_OK;
++}
++
++HRESULT WINAPI RegisterScaleChangeNotificationsForWindow( HWND hwnd, HANDLE event, DWORD *cookie )
++{
++    static int once;
++
++    if (!once++) FIXME( "%p %p %p: semi-stub, scale never changes\n", hwnd, event, cookie );
++    if (cookie) *cookie = next_scale_change_cookie();
++    return S_OK;
++}
++
++HRESULT WINAPI RevokeScaleChangeNotificationsForWindow( HWND hwnd, DWORD cookie )
++{
++    TRACE( "%p %#lx\n", hwnd, cookie );
++    return S_OK;
++}
++
++HRESULT WINAPI RevokeScaleChangeNotifications( DWORD display, DWORD cookie )
++{
++    TRACE( "%lu %#lx\n", display, cookie );
++    return S_OK;
++}
++
++HRESULT WINAPI UnregisterScaleChangeEvent( DWORD_PTR cookie )
++{
++    TRACE( "%#Ix\n", cookie );
++    return S_OK;
++}
++
++/*************************************************************************
++ *          DllGetActivationFactory   (SHCORE.@)
++ *
++ * On Windows shcore hosts Windows.Storage.Streams.InMemoryRandomAccessStream and RandomAccessStream, and the
++ * WinRT registration points there. Wine implements those classes in windows.storage, so forward to it.
++ */
++HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **factory )
++{
++    static HRESULT (WINAPI *storage_get_factory)( HSTRING, IActivationFactory ** );
++
++    TRACE( "%p, %p.\n", classid, factory );
++
++    if (!factory) return E_POINTER;
++    *factory = NULL;
++
++    if (!storage_get_factory)
++    {
++        HMODULE storage = LoadLibraryW( L"windows.storage.dll" );
++        if (storage)
++            storage_get_factory = (void *)GetProcAddress( storage, "DllGetActivationFactory" );
++    }
++    if (!storage_get_factory) return CLASS_E_CLASSNOTAVAILABLE;
++    return storage_get_factory( classid, factory );
++}
++
++/***********************************************************************
++ *      RegisterWindowMonitorChangeListener (SHCORE.@)
++ *
++ * Undocumented, by ordinal only. Windows.Graphics.Display uses it to learn when a window moves to
++ * another monitor. Wine has nothing to notify from, but the call has to *fail* rather than be a
++ * spec stub: a stub aborts the process, and DisplayInformation is created while XAML lays out.
++ */
++HRESULT WINAPI RegisterWindowMonitorChangeListener( HWND window, void *listener, void *cookie )
++{
++    FIXME( "window %p, listener %p, cookie %p: stub\n", window, listener, cookie );
++    return E_NOTIMPL;
++}
++
++/***********************************************************************
++ *      UnregisterWindowMonitorChangeListener (SHCORE.@)
++ */
++HRESULT WINAPI UnregisterWindowMonitorChangeListener( void *cookie )
++{
++    FIXME( "cookie %p: stub\n", cookie );
++    return S_OK;
++}
+diff --git a/dlls/shcore/ras_stream.c b/dlls/shcore/ras_stream.c
+new file mode 100644
+index 00000000..ead0dfaf
+--- /dev/null
++++ b/dlls/shcore/ras_stream.c
+@@ -0,0 +1,528 @@
++/*
++ * CreateStreamOverRandomAccessStream: an IStream over a WinRT IRandomAccessStream
++ *
++ * Copyright 2026 Bobby Kircher
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* The genuine Windows.Graphics hands WIC an IStream made from the app's IRandomAccessStream
++ * (BitmapDecoder.CreateAsync(stream)); that is this function. Reads and writes go through the
++ * WinRT stream's ReadAsync/WriteAsync and are waited for here, since IStream is synchronous. A
++ * read lands directly in the caller's memory through a small IBuffer over it. */
++
++#include <stdarg.h>
++#include <stdlib.h>
++
++#define COBJMACROS
++#include "windef.h"
++#include "winbase.h"
++#include "objbase.h"
++#include "roapi.h"
++#include "winstring.h"
++#include "inspectable.h"
++#include "activation.h"
++#define WIDL_using_Windows_Storage_Streams
++#include "robuffer.h"
++/* main.c defines the IIDs of the headers above; this file defines those of the two below */
++#include "initguid.h"
++#define WIDL_using_Windows_Foundation
++#include "windows.foundation.h"
++#include "windows.storage.streams.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(shcore);
++
++/* ---------------------------------------------------------------------------------------------
++ * An IBuffer over caller-owned memory
++ * ------------------------------------------------------------------------------------------- */
++struct user_buffer
++{
++    IBuffer IBuffer_iface;
++    IBufferByteAccess IBufferByteAccess_iface;
++    LONG ref;
++    BYTE *data;
++    UINT32 capacity, length;
++};
++
++static inline struct user_buffer *impl_from_IBuffer( IBuffer *iface )
++{
++    return CONTAINING_RECORD( iface, struct user_buffer, IBuffer_iface );
++}
++
++static HRESULT WINAPI user_buffer_QueryInterface( IBuffer *iface, REFIID iid, void **out )
++{
++    struct user_buffer *impl = impl_from_IBuffer( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IBuffer ))
++        *out = &impl->IBuffer_iface;
++    else if (IsEqualGUID( iid, &IID_IBufferByteAccess ))
++        *out = &impl->IBufferByteAccess_iface;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IUnknown_AddRef( (IUnknown *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI user_buffer_AddRef( IBuffer *iface )
++{
++    return InterlockedIncrement( &impl_from_IBuffer( iface )->ref );
++}
++
++static ULONG WINAPI user_buffer_Release( IBuffer *iface )
++{
++    struct user_buffer *impl = impl_from_IBuffer( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref) free( impl );
++    return ref;
++}
++
++static HRESULT WINAPI user_buffer_GetIids( IBuffer *iface, ULONG *count, IID **iids )
++{
++    *count = 0;
++    *iids = NULL;
++    return S_OK;
++}
++
++static HRESULT WINAPI user_buffer_GetRuntimeClassName( IBuffer *iface, HSTRING *name )
++{
++    return WindowsCreateString( L"Windows.Storage.Streams.Buffer", 30, name );
++}
++
++static HRESULT WINAPI user_buffer_GetTrustLevel( IBuffer *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI user_buffer_get_Capacity( IBuffer *iface, UINT32 *value )
++{
++    *value = impl_from_IBuffer( iface )->capacity;
++    return S_OK;
++}
++
++static HRESULT WINAPI user_buffer_get_Length( IBuffer *iface, UINT32 *value )
++{
++    *value = impl_from_IBuffer( iface )->length;
++    return S_OK;
++}
++
++static HRESULT WINAPI user_buffer_put_Length( IBuffer *iface, UINT32 value )
++{
++    struct user_buffer *impl = impl_from_IBuffer( iface );
++    if (value > impl->capacity) return E_INVALIDARG;
++    impl->length = value;
++    return S_OK;
++}
++
++static const IBufferVtbl user_buffer_vtbl =
++{
++    user_buffer_QueryInterface,
++    user_buffer_AddRef,
++    user_buffer_Release,
++    user_buffer_GetIids,
++    user_buffer_GetRuntimeClassName,
++    user_buffer_GetTrustLevel,
++    user_buffer_get_Capacity,
++    user_buffer_get_Length,
++    user_buffer_put_Length,
++};
++
++static inline struct user_buffer *impl_from_IBufferByteAccess( IBufferByteAccess *iface )
++{
++    return CONTAINING_RECORD( iface, struct user_buffer, IBufferByteAccess_iface );
++}
++
++static HRESULT WINAPI user_buffer_access_QueryInterface( IBufferByteAccess *iface, REFIID iid, void **out )
++{
++    return user_buffer_QueryInterface( &impl_from_IBufferByteAccess( iface )->IBuffer_iface, iid, out );
++}
++
++static ULONG WINAPI user_buffer_access_AddRef( IBufferByteAccess *iface )
++{
++    return user_buffer_AddRef( &impl_from_IBufferByteAccess( iface )->IBuffer_iface );
++}
++
++static ULONG WINAPI user_buffer_access_Release( IBufferByteAccess *iface )
++{
++    return user_buffer_Release( &impl_from_IBufferByteAccess( iface )->IBuffer_iface );
++}
++
++static HRESULT WINAPI user_buffer_access_Buffer( IBufferByteAccess *iface, BYTE **value )
++{
++    *value = impl_from_IBufferByteAccess( iface )->data;
++    return S_OK;
++}
++
++static const IBufferByteAccessVtbl user_buffer_access_vtbl =
++{
++    user_buffer_access_QueryInterface,
++    user_buffer_access_AddRef,
++    user_buffer_access_Release,
++    user_buffer_access_Buffer,
++};
++
++static struct user_buffer *user_buffer_create( void *data, UINT32 capacity, UINT32 length )
++{
++    struct user_buffer *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return NULL;
++    impl->IBuffer_iface.lpVtbl = &user_buffer_vtbl;
++    impl->IBufferByteAccess_iface.lpVtbl = &user_buffer_access_vtbl;
++    impl->ref = 1;
++    impl->data = data;
++    impl->capacity = capacity;
++    impl->length = length;
++    return impl;
++}
++
++/* Waits for any WinRT async operation to leave the Started state. */
++static HRESULT wait_async( IUnknown *operation )
++{
++    AsyncStatus status = Started;
++    IAsyncInfo *info;
++    HRESULT hr, error = S_OK;
++
++    if (FAILED(hr = IUnknown_QueryInterface( operation, &IID_IAsyncInfo, (void **)&info ))) return hr;
++    while (SUCCEEDED(hr = IAsyncInfo_get_Status( info, &status )) && status == Started) Sleep( 1 );
++    if (SUCCEEDED(hr) && status != Completed)
++    {
++        IAsyncInfo_get_ErrorCode( info, &error );
++        hr = status == Canceled ? HRESULT_FROM_WIN32( ERROR_CANCELLED ) : (FAILED(error) ? error : E_FAIL);
++    }
++    IAsyncInfo_Release( info );
++    return hr;
++}
++
++/* ---------------------------------------------------------------------------------------------
++ * The IStream
++ * ------------------------------------------------------------------------------------------- */
++struct ras_stream
++{
++    IStream IStream_iface;
++    LONG ref;
++    IRandomAccessStream *stream;
++};
++
++static inline struct ras_stream *impl_from_IStream( IStream *iface )
++{
++    return CONTAINING_RECORD( iface, struct ras_stream, IStream_iface );
++}
++
++static HRESULT ras_stream_create( IRandomAccessStream *stream, IStream **out );
++
++static HRESULT WINAPI ras_stream_QueryInterface( IStream *iface, REFIID iid, void **out )
++{
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_ISequentialStream ) ||
++        IsEqualGUID( iid, &IID_IStream ))
++    {
++        IStream_AddRef( (*out = iface) );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI ras_stream_AddRef( IStream *iface )
++{
++    return InterlockedIncrement( &impl_from_IStream( iface )->ref );
++}
++
++static ULONG WINAPI ras_stream_Release( IStream *iface )
++{
++    struct ras_stream *impl = impl_from_IStream( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        IRandomAccessStream_Release( impl->stream );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI ras_stream_Read( IStream *iface, void *data, ULONG size, ULONG *read )
++{
++    struct ras_stream *impl = impl_from_IStream( iface );
++    IAsyncOperationWithProgress_IBuffer_UINT32 *operation;
++    struct user_buffer *buffer;
++    IBuffer *result = NULL;
++    IInputStream *input;
++    UINT32 length = 0;
++    HRESULT hr;
++
++    TRACE( "iface %p, data %p, size %lu, read %p.\n", iface, data, size, read );
++
++    if (read) *read = 0;
++    if (!size) return S_OK;
++    if (FAILED(hr = IRandomAccessStream_QueryInterface( impl->stream, &IID_IInputStream, (void **)&input )))
++        return STG_E_ACCESSDENIED;
++    if (!(buffer = user_buffer_create( data, size, 0 )))
++    {
++        IInputStream_Release( input );
++        return E_OUTOFMEMORY;
++    }
++    hr = IInputStream_ReadAsync( input, &buffer->IBuffer_iface, size, InputStreamOptions_None, &operation );
++    IInputStream_Release( input );
++    if (SUCCEEDED(hr))
++    {
++        if (SUCCEEDED(hr = wait_async( (IUnknown *)operation )) &&
++            SUCCEEDED(hr = IAsyncOperationWithProgress_IBuffer_UINT32_GetResults( operation, &result )) && result)
++        {
++            IBuffer_get_Length( result, &length );
++            if (length > size) length = size;
++            /* a stream may hand back a buffer of its own rather than fill the one given */
++            if (result != &buffer->IBuffer_iface)
++            {
++                IBufferByteAccess *access;
++                BYTE *bytes;
++                if (SUCCEEDED(IBuffer_QueryInterface( result, &IID_IBufferByteAccess, (void **)&access )))
++                {
++                    if (SUCCEEDED(IBufferByteAccess_Buffer( access, &bytes ))) memcpy( data, bytes, length );
++                    else length = 0;
++                    IBufferByteAccess_Release( access );
++                }
++                else length = 0;
++            }
++            IBuffer_Release( result );
++        }
++        IAsyncOperationWithProgress_IBuffer_UINT32_Release( operation );
++    }
++    IBuffer_Release( &buffer->IBuffer_iface );
++    if (FAILED(hr)) return hr;
++    if (read) *read = length;
++    return length < size ? S_FALSE : S_OK;
++}
++
++static HRESULT WINAPI ras_stream_Write( IStream *iface, const void *data, ULONG size, ULONG *written )
++{
++    struct ras_stream *impl = impl_from_IStream( iface );
++    IAsyncOperationWithProgress_UINT32_UINT32 *operation;
++    struct user_buffer *buffer;
++    IOutputStream *output;
++    UINT32 count = 0;
++    HRESULT hr;
++
++    TRACE( "iface %p, data %p, size %lu, written %p.\n", iface, data, size, written );
++
++    if (written) *written = 0;
++    if (!size) return S_OK;
++    if (FAILED(hr = IRandomAccessStream_QueryInterface( impl->stream, &IID_IOutputStream, (void **)&output )))
++        return STG_E_ACCESSDENIED;
++    if (!(buffer = user_buffer_create( (void *)data, size, size )))
++    {
++        IOutputStream_Release( output );
++        return E_OUTOFMEMORY;
++    }
++    hr = IOutputStream_WriteAsync( output, &buffer->IBuffer_iface, &operation );
++    IOutputStream_Release( output );
++    if (SUCCEEDED(hr))
++    {
++        if (SUCCEEDED(hr = wait_async( (IUnknown *)operation )))
++            hr = IAsyncOperationWithProgress_UINT32_UINT32_GetResults( operation, &count );
++        IAsyncOperationWithProgress_UINT32_UINT32_Release( operation );
++    }
++    IBuffer_Release( &buffer->IBuffer_iface );
++    if (FAILED(hr)) return hr;
++    if (written) *written = count;
++    return S_OK;
++}
++
++static HRESULT WINAPI ras_stream_Seek( IStream *iface, LARGE_INTEGER move, DWORD origin, ULARGE_INTEGER *position )
++{
++    struct ras_stream *impl = impl_from_IStream( iface );
++    UINT64 base = 0, target;
++    HRESULT hr;
++
++    TRACE( "iface %p, move %I64d, origin %lu, position %p.\n", iface, move.QuadPart, origin, position );
++
++    switch (origin)
++    {
++    case STREAM_SEEK_SET: break;
++    case STREAM_SEEK_CUR: if (FAILED(hr = IRandomAccessStream_get_Position( impl->stream, &base ))) return hr; break;
++    case STREAM_SEEK_END: if (FAILED(hr = IRandomAccessStream_get_Size( impl->stream, &base ))) return hr; break;
++    default: return STG_E_INVALIDFUNCTION;
++    }
++    if (move.QuadPart < 0 && (UINT64)-move.QuadPart > base) return STG_E_INVALIDFUNCTION;
++    target = base + move.QuadPart;
++    if (FAILED(hr = IRandomAccessStream_Seek( impl->stream, target ))) return hr;
++    if (position) position->QuadPart = target;
++    return S_OK;
++}
++
++static HRESULT WINAPI ras_stream_SetSize( IStream *iface, ULARGE_INTEGER size )
++{
++    TRACE( "iface %p, size %I64u.\n", iface, size.QuadPart );
++    return IRandomAccessStream_put_Size( impl_from_IStream( iface )->stream, size.QuadPart );
++}
++
++static HRESULT WINAPI ras_stream_CopyTo( IStream *iface, IStream *dest, ULARGE_INTEGER size,
++                                         ULARGE_INTEGER *read, ULARGE_INTEGER *written )
++{
++    BYTE chunk[16384];
++    ULONGLONG total_read = 0, total_written = 0;
++    HRESULT hr = S_OK;
++
++    TRACE( "iface %p, dest %p, size %I64u.\n", iface, dest, size.QuadPart );
++
++    while (total_read < size.QuadPart)
++    {
++        ULONG want = min( sizeof(chunk), size.QuadPart - total_read ), got = 0, put = 0;
++        if (FAILED(hr = IStream_Read( iface, chunk, want, &got )) || !got) break;
++        total_read += got;
++        if (FAILED(hr = IStream_Write( dest, chunk, got, &put ))) break;
++        total_written += put;
++        if (got < want) break;
++    }
++    if (read) read->QuadPart = total_read;
++    if (written) written->QuadPart = total_written;
++    return FAILED(hr) ? hr : S_OK;
++}
++
++static HRESULT WINAPI ras_stream_Commit( IStream *iface, DWORD flags )
++{
++    struct ras_stream *impl = impl_from_IStream( iface );
++    IAsyncOperation_boolean *operation;
++    IOutputStream *output;
++    HRESULT hr;
++
++    TRACE( "iface %p, flags %#lx.\n", iface, flags );
++
++    if (FAILED(IRandomAccessStream_QueryInterface( impl->stream, &IID_IOutputStream, (void **)&output )))
++        return S_OK;
++    if (SUCCEEDED(hr = IOutputStream_FlushAsync( output, &operation )))
++    {
++        hr = wait_async( (IUnknown *)operation );
++        IAsyncOperation_boolean_Release( operation );
++    }
++    IOutputStream_Release( output );
++    return hr;
++}
++
++static HRESULT WINAPI ras_stream_Revert( IStream *iface )
++{
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI ras_stream_LockRegion( IStream *iface, ULARGE_INTEGER offset, ULARGE_INTEGER size, DWORD type )
++{
++    return STG_E_INVALIDFUNCTION;
++}
++
++static HRESULT WINAPI ras_stream_UnlockRegion( IStream *iface, ULARGE_INTEGER offset, ULARGE_INTEGER size, DWORD type )
++{
++    return STG_E_INVALIDFUNCTION;
++}
++
++static HRESULT WINAPI ras_stream_Stat( IStream *iface, STATSTG *stat, DWORD flags )
++{
++    struct ras_stream *impl = impl_from_IStream( iface );
++    boolean can_read = FALSE, can_write = FALSE;
++    UINT64 size = 0;
++    HRESULT hr;
++
++    TRACE( "iface %p, stat %p, flags %#lx.\n", iface, stat, flags );
++
++    if (!stat) return STG_E_INVALIDPOINTER;
++    if (FAILED(hr = IRandomAccessStream_get_Size( impl->stream, &size ))) return hr;
++    IRandomAccessStream_get_CanRead( impl->stream, &can_read );
++    IRandomAccessStream_get_CanWrite( impl->stream, &can_write );
++    memset( stat, 0, sizeof(*stat) );
++    stat->type = STGTY_STREAM;
++    stat->cbSize.QuadPart = size;
++    stat->grfMode = can_write ? (can_read ? STGM_READWRITE : STGM_WRITE) : STGM_READ;
++    return S_OK;
++}
++
++static HRESULT WINAPI ras_stream_Clone( IStream *iface, IStream **out )
++{
++    struct ras_stream *impl = impl_from_IStream( iface );
++    IRandomAccessStream *clone;
++    UINT64 position = 0;
++    HRESULT hr;
++
++    TRACE( "iface %p, out %p.\n", iface, out );
++
++    if (!out) return STG_E_INVALIDPOINTER;
++    *out = NULL;
++    if (FAILED(hr = IRandomAccessStream_CloneStream( impl->stream, &clone ))) return hr;
++    /* a clone of an IStream shares the seek position it had */
++    if (SUCCEEDED(IRandomAccessStream_get_Position( impl->stream, &position )))
++        IRandomAccessStream_Seek( clone, position );
++    hr = ras_stream_create( clone, out );
++    IRandomAccessStream_Release( clone );
++    return hr;
++}
++
++static const IStreamVtbl ras_stream_vtbl =
++{
++    ras_stream_QueryInterface,
++    ras_stream_AddRef,
++    ras_stream_Release,
++    ras_stream_Read,
++    ras_stream_Write,
++    ras_stream_Seek,
++    ras_stream_SetSize,
++    ras_stream_CopyTo,
++    ras_stream_Commit,
++    ras_stream_Revert,
++    ras_stream_LockRegion,
++    ras_stream_UnlockRegion,
++    ras_stream_Stat,
++    ras_stream_Clone,
++};
++
++static HRESULT ras_stream_create( IRandomAccessStream *stream, IStream **out )
++{
++    struct ras_stream *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IStream_iface.lpVtbl = &ras_stream_vtbl;
++    impl->ref = 1;
++    IRandomAccessStream_AddRef( (impl->stream = stream) );
++    *out = &impl->IStream_iface;
++    return S_OK;
++}
++
++/*************************************************************************
++ * CreateStreamOverRandomAccessStream        [SHCORE.@]
++ */
++HRESULT WINAPI CreateStreamOverRandomAccessStream( IUnknown *random_access_stream, REFIID riid, void **ppv )
++{
++    IRandomAccessStream *stream;
++    IStream *adapter;
++    HRESULT hr;
++
++    TRACE( "%p, %s, %p\n", random_access_stream, debugstr_guid( riid ), ppv );
++
++    if (!ppv) return E_POINTER;
++    *ppv = NULL;
++    if (!random_access_stream) return E_INVALIDARG;
++    if (FAILED(hr = IUnknown_QueryInterface( random_access_stream, &IID_IRandomAccessStream, (void **)&stream )))
++        return hr;
++    hr = ras_stream_create( stream, &adapter );
++    IRandomAccessStream_Release( stream );
++    if (FAILED(hr)) return hr;
++    hr = IStream_QueryInterface( adapter, riid, ppv );
++    IStream_Release( adapter );
++    return hr;
++}
+diff --git a/dlls/shcore/shcore.spec b/dlls/shcore/shcore.spec
+index fb36df4f..dc4cf67e 100644
+--- a/dlls/shcore/shcore.spec
++++ b/dlls/shcore/shcore.spec
+@@ -1,16 +1,16 @@
+ 1 stub -noname SHCreateReadOnlySharedMemoryStream
+ @ stdcall CommandLineToArgvW(wstr ptr)
+-@ stub CreateRandomAccessStreamOnFile
++@ stdcall CreateRandomAccessStreamOnFile(wstr long ptr ptr)
+ @ stdcall CreateRandomAccessStreamOverStream(ptr long ptr ptr)
+-@ stub CreateStreamOverRandomAccessStream
++@ stdcall CreateStreamOverRandomAccessStream(ptr ptr ptr)
+ @ stdcall -private DllCanUnloadNow()
+-@ stub DllGetActivationFactory
++@ stdcall -private DllGetActivationFactory(ptr ptr)
+ @ stub DllGetClassObject
+ @ stdcall GetCurrentProcessExplicitAppUserModelID(ptr)
+ @ stdcall GetDpiForMonitor(long long ptr ptr)
+ @ stub GetDpiForShellUIComponent
+ @ stdcall GetFeatureEnabledState(long long)
+-# @ stub GetFeatureVariant
++@ stdcall GetFeatureVariant(long long ptr ptr)
+ @ stdcall GetProcessDpiAwareness(long ptr)
+ @ stdcall GetProcessReference(ptr)
+ @ stdcall GetScaleFactorForDevice(long)
+@@ -30,11 +30,11 @@
+ @ stdcall IsOS(long)
+ # @ stub IsProcessInIsolatedContainer
+ # @ stub IsProcessInWDAGContainer
+-# @ stub RecordFeatureError
++@ stdcall RecordFeatureError(long ptr)
+ @ stdcall RecordFeatureUsage(long long long str)
+ @ stdcall RegisterScaleChangeEvent(ptr ptr)
+ @ stdcall RegisterScaleChangeNotifications(long ptr long ptr)
+-@ stub RevokeScaleChangeNotifications
++@ stdcall RevokeScaleChangeNotifications(long long)
+ @ stdcall SHAnsiToAnsi(str ptr long)
+ @ stdcall SHAnsiToUnicode(str ptr long)
+ @ stdcall SHCopyKeyA(long str long long)
+@@ -81,11 +81,11 @@
+ @ stdcall SHSetValueW(long wstr wstr long ptr long)
+ @ stdcall SHStrDupA(str ptr)
+ @ stdcall SHStrDupW(wstr ptr)
+-# @ stub SHTaskPoolAllowThreadReuse
++@ stdcall SHTaskPoolAllowThreadReuse()
+ # @ stub SHTaskPoolDoNotWaitForMoreTasks
+ # @ stub SHTaskPoolGetCurrentThreadLifetime
+-# @ stub SHTaskPoolGetUniqueContext
+-# @ stub SHTaskPoolQueueTask
++@ stdcall SHTaskPoolGetUniqueContext(ptr)
++@ stdcall SHTaskPoolQueueTask(long long long ptr ptr ptr)
+ # @ stub SHTaskPoolSetThreadReuseAllowed
+ @ stdcall SHUnicodeToAnsi(wstr ptr ptr)
+ @ stdcall SHUnicodeToUnicode(wstr ptr long)
+@@ -93,8 +93,8 @@
+ @ stdcall SetProcessDpiAwareness(long)
+ @ stdcall SetProcessReference(ptr)
+ @ stdcall SubscribeFeatureStateChangeNotification(ptr ptr ptr)
+-@ stub UnregisterScaleChangeEvent
+-# @ stub UnsubscribeFeatureStateChangeNotification
++@ stdcall UnregisterScaleChangeEvent(long)
++@ stdcall UnsubscribeFeatureStateChangeNotification(ptr)
+ 
+ 100 stub -noname SHManagedCreateStreamOnFile
+ 101 stub -noname SHManagedCreateFile
+@@ -162,7 +162,7 @@
+ 224 stub -noname ScaleAndMapRelativeRectForDevice
+ 225 stub -noname CanOverrideScaleFactor
+ 226 stub -noname GetScalingOverride
+-227 stub -noname RegisterScaleChangeSink
++227 stdcall -noname RegisterScaleChangeSink(ptr ptr)
+ 228 stub -noname SetDesignModeScaleFactor
+ 229 stub -noname GetProposedScaleFactorForWindow
+ 230 stub -noname SHSetWindowSubclass
+@@ -170,24 +170,25 @@
+ 232 stub -noname SHRemoveWindowSubclass
+ 233 stub -noname SHDefSubclassProc
+ 234 stub -noname SHRegisterClassW
+-240 stub -noname RegisterScaleChangeSinkForWindow
++240 stdcall -noname RegisterScaleChangeSinkForWindow(long ptr ptr)
+ 241 stub -noname ScaleAndMapRelativeRect
+ 242 stub -noname RelativeRectFromPhysicalRectWithScale
+-244 stub -noname GetScaleFactorForWindow
+-245 stub -noname RegisterScaleChangeNotificationsForWindow
+-246 stub -noname RevokeScaleChangeNotificationsForWindow
++244 stdcall -noname GetScaleFactorForWindow(long ptr)
++245 stdcall -noname RegisterScaleChangeNotificationsForWindow(long long ptr)
++246 stdcall -noname RevokeScaleChangeNotificationsForWindow(long long)
+ 247 stub -noname GetOverrideScaleFactorForWindow
+ 248 stub -noname GetSystemScaleFactorForWindow
+ 249 stub -noname UpdateScalingInfoCache
+ 250 stub -noname RegisterCurrentWindowChangeListener
+-251 stub -noname RegisterWindowMonitorChangeListener
++251 stdcall -noname RegisterWindowMonitorChangeListener(ptr ptr ptr)
+ 252 stub -noname UnregisterCurrentWindowChangeListener
+-253 stub -noname UnregisterWindowMonitorChangeListener
++253 stdcall -noname UnregisterWindowMonitorChangeListener(ptr)
+ 254 stub -noname AddCurrentWindowCandidate
+ 255 stub -noname GetCurrentWindow
+ 260 stub -noname PhysicalRectFromRelativeRectWithScales
+ 261 stub -noname RelativeRectFromPhysicalRectWithScales
+-270 stub -noname SHCreateMemoryStreamOnSharedBuffer
++265 stdcall -noname GetScaleFactorForCoreWindow(ptr ptr)
++270 stdcall -noname SHCreateMemoryStreamOnSharedBuffer(ptr long ptr)
+ 280 stub -noname _CreateDirectoryHelper
+ 281 stub -noname Win32CreateDirectory
+ 282 stub -noname SuspendSHNotify

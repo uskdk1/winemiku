@@ -1,0 +1,9 @@
+diff --git a/dlls/msftedit/msftedit.spec b/dlls/msftedit/msftedit.spec
+index 5f718863..4f1c7747 100644
+--- a/dlls/msftedit/msftedit.spec
++++ b/dlls/msftedit/msftedit.spec
+@@ -12,3 +12,4 @@
+ 13 stub RichEditWndProc
+ 14 stub RichListBoxWndProc
+ 15 stub RichComboBoxWndProc
++@ stdcall ShutdownTextServices(ptr) riched20.ShutdownTextServices

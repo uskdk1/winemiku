@@ -1,6 +1,6 @@
 diff --git a/dlls/wintrust/builtin_sig.h b/dlls/wintrust/builtin_sig.h
 new file mode 100644
-index 0000000..c029541
+index 00000000..c029541d
 --- /dev/null
 +++ b/dlls/wintrust/builtin_sig.h
 @@ -0,0 +1,212 @@
@@ -217,7 +217,7 @@ index 0000000..c029541
 +    0x14, 0xcb, 0x4e,
 +};
 diff --git a/dlls/wintrust/crypt.c b/dlls/wintrust/crypt.c
-index ad6f264..7546850 100644
+index ad6f264c..75468504 100644
 --- a/dlls/wintrust/crypt.c
 +++ b/dlls/wintrust/crypt.c
 @@ -32,6 +32,7 @@
@@ -431,7 +431,7 @@ index ad6f264..7546850 100644
      {
          WIN_CERTIFICATE cert;
 diff --git a/dlls/wintrust/softpub.c b/dlls/wintrust/softpub.c
-index de4e7a2..ee12ba6 100644
+index de4e7a29..ee12ba66 100644
 --- a/dlls/wintrust/softpub.c
 +++ b/dlls/wintrust/softpub.c
 @@ -26,6 +26,7 @@
@@ -454,7 +454,7 @@ index de4e7a2..ee12ba6 100644
  done:
      if (hash)
 diff --git a/dlls/wintrust/wintrust_main.c b/dlls/wintrust/wintrust_main.c
-index a9b1587..319d38a 100644
+index a9b1587e..319d38ad 100644
 --- a/dlls/wintrust/wintrust_main.c
 +++ b/dlls/wintrust/wintrust_main.c
 @@ -284,6 +284,14 @@ static LONG WINTRUST_DefaultVerify(HWND hwnd, GUID *actionID,
@@ -473,7 +473,7 @@ index a9b1587..319d38a 100644
  
  error:
 diff --git a/dlls/wintrust/wintrust_priv.h b/dlls/wintrust/wintrust_priv.h
-index 1e2e7a7..48cfcfc 100644
+index 1e2e7a70..48cfcfcc 100644
 --- a/dlls/wintrust/wintrust_priv.h
 +++ b/dlls/wintrust/wintrust_priv.h
 @@ -24,5 +24,6 @@ BOOL WINAPI WINTRUST_AddSgnr(CRYPT_PROVIDER_DATA *data,

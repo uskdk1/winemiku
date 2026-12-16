@@ -1,6 +1,18 @@
 # 패치 설명
 
 `patches/*.patch`는 Wine(wine-staging), `patches/dxvk/*.patch`는 DXVK에 얹는다. 이름순으로 적용한다.
+
+**쌓는 순서 (2026-12, Wine 11.23)**: nixpkgs 의 wine-staging 11.23 → `patches/uwp/*.patch` → `patches/00NN-*.patch`.
+
+- `patches/uwp/` 는 [designgears/wine-uwp](https://github.com/designgears/wine-uwp) (LGPL-2.1, 1d9cf42) 의 Wine 변경이다. 스토어(UWP) 앱을 위한 DirectComposition·합성 스왑체인·앱 모델 호스트(`wineuwp`) 등. 영역(모듈·`include`·`server`·`build`)마다 패치 하나.
+  wine-uwp 는 11.22 원본 기준이라 11.23 원본 → staging 11.23 순으로 `git rebase` 해서 옮겼다. 충돌은 **staging 쪽을 우선**했고, 덧붙이기 충돌은 둘 다 넣었다.
+  staging 판으로 안 되는 것만 wine-uwp 판을 썼다: `dcomp` 모듈 전체(staging 판엔 `DllGetActivationFactory` 가 없어 `windows.ui.dll` 이 Windows.UI.Composition 을 못 만든다)와 `dxgi` `CreateSwapChainForComposition`, `windows.storage` 의 `storagefile.c`(staging 판은 전부 `E_NOTIMPL`).
+  서버 요청은 staging 의 요청 번호를 바꾸지 않게 모두 `protocol.def` 끝에 둔다 (패치된 모듈만 빌드하므로, 다시 빌드하지 않는 모듈과 번호가 맞아야 한다).
+  `libs/vkd3d` 변경(D3D12 펜스)은 모듈이 아니라 빠져 있다.
+- Microsoft 의 DLL·패키지는 저장소에 없다. 스토어 앱을 돌리려면 Windows 11 평가판 ISO 에서 로컬로 추출한 파일이 필요하다 (TODO.md).
+- 패치에는 생성 파일(`configure`, `include/wine/server_protocol.h`, `server/request_*.h`)을 넣지 않고 flake 가 패치 뒤에 `autoreconf -f`·`tools/make_requests` 로 다시 만든다.
+- 패치는 통합 트리에서 `scripts/wm-uwp-patches.sh` 로 뽑는다 (트리 구성은 그 스크립트 머리말).
+- 예전 0017(지연 로드 실패 처리)은 wine-uwp 가 같은 수정을 갖고 있어 뺐고, 0018(패키지 정체성)은 wine-uwp 의 구현과 겹쳐 뺐다 (아래 절은 기록으로 남김).
 `winewayland.drv`와 `wpnapps`의 Linux 통신(D-Bus) 및 창 정책·상태 머신 본체는 `rust/` 워크스페이스에 있으며, 세부 설계·FFI 경계는 [rust/PATCHES.md](rust/PATCHES.md)와 [rust/README.md](rust/README.md)에 정리한다.
 마지막 절은 패치가 아니라 prefix에 넣는 레지스트리·폰트 설명이다.
 
@@ -24,8 +36,8 @@
 | [0014](#0014-gdiplus) | gdiplus (`brush.c`, `graphics.c`) | 선형 그라데이션 회전 구현·경계 색 감김, 경로 그라데이션 브러시 변환 |
 | [0015](#0015-winewayland-hwnd-frames) | wineserver (`window.c`, 프로토콜), win32u (`dce.c`), winewayland.drv (`hwnd_frames.c`), `gdi_driver.h`, `hwnd_dmabuf.h` | 다른 프로세스의 최상위 창 아래에 있는 창, 다른 프로세스 창이 owner 인 팝업에 그린 GDI 그림 표시 (GE-Proton wineland 구조) |
 | [0016](#0016-win32u-bitmap-sfnt-outline-metrics) | win32u (`font.c`, `freetype.c`, `ntgdi_private.h`) | 비트맵 strike 만 있는 sfnt 폰트(CBDT 컬러 이모지)도 `GetOutlineTextMetrics` 가 값을 돌려줌 (LINE 채팅창 크래시) |
-| [0017](#0017-store-apps-loader) | ntdll (`loader.c`), kernelbase (`loader.c`, `memory.c`), `winbase.h` | 지연 로드 실패 처리를 Windows 와 맞춤, `SetProcessValidCallTargets` (.NET Native 스토어 앱 시작) |
-| [0018](#0018-kernelbase-appmodel) | kernelbase (`appmodel.c`, `version.c`), `appmodel.h` | 패키지 정체성: `wm-appx run` 이 넘긴 패키지 그래프로 `GetCurrentPackage*` 등에 답함 |
+| ~~0017~~ | ntdll (`loader.c`), kernelbase (`loader.c`, `memory.c`), `winbase.h` | (빠짐: wine-uwp 에 같은 수정) 지연 로드 실패 처리를 Windows 와 맞춤, `SetProcessValidCallTargets` (.NET Native 스토어 앱 시작) |
+| ~~0018~~ | kernelbase (`appmodel.c`, `version.c`), `appmodel.h` | (빠짐: wine-uwp 의 구현과 겹침) 패키지 정체성: `wm-appx run` 이 넘긴 패키지 그래프로 `GetCurrentPackage*` 등에 답함 |
 | [dxvk 0001](#dxvk-0001-d3d11-auto-generate-mips) | DXVK d3d11 | 큰 이미지를 작게 그릴 때 숨은 mipmap |
 
 ---
@@ -269,7 +281,7 @@ Windows의 UAC는 일반 실행 토큰에서 Administrators를 deny-only로 바�
 
 ---
 
-## 0017 store-apps-loader
+## 0017 store-apps-loader (빠짐)
 
 **문제**: Windows 11 계산기(.NET Native UWP)가 `mrt100_app.dll` 초기화 중 접근 위반으로 죽는다 (`"mrt100_app.dll" failed to initialize`).
 
@@ -288,7 +300,7 @@ Windows의 UAC는 일반 실행 토큰에서 Administrators를 deny-only로 바�
 
 ---
 
-## 0018 kernelbase-appmodel
+## 0018 kernelbase-appmodel (빠짐)
 
 **문제**: 패키지 정체성 함수(`GetCurrentPackageFullName`·`FamilyName`·`Path`·`Id`·`Info`, `GetCurrentApplicationUserModelId`, `GetPackagePathByFullName`, `GetPackagesByPackageFamily`)가 모두 stub 이라, 스토어 앱이 자기 패키지·의존 프레임워크 폴더를 찾을 수 없다.
 

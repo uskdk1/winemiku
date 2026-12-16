@@ -1,0 +1,182 @@
+diff --git a/dlls/winex11.drv/bitblt.c b/dlls/winex11.drv/bitblt.c
+index 1f910400..d65b98d1 100644
+--- a/dlls/winex11.drv/bitblt.c
++++ b/dlls/winex11.drv/bitblt.c
+@@ -29,6 +29,8 @@
+ #include <stdarg.h>
+ #include <stdio.h>
+ #include <stdlib.h>
++#include <time.h>
++#include <unistd.h>
+ 
+ #include <X11/Xlib.h>
+ #include <X11/Xresource.h>
+@@ -51,6 +53,7 @@
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(bitblt);
++WINE_DECLARE_DEBUG_CHANNEL(x11perf);
+ 
+ 
+ #define DST 0   /* Destination drawable */
+@@ -1580,6 +1583,8 @@ struct x11drv_image
+ {
+     XImage               *ximage;    /* XImage used for X11 drawing */
+     x11drv_xshm_info_t    shminfo;   /* XSHM extension info */
++    double                put_ms[16]; /* XShmPutImage times not yet completed by the server */
++    unsigned int          put_head, put_tail;
+ };
+ 
+ struct x11drv_window_surface
+@@ -1649,15 +1654,102 @@ static BOOL destroy_shm_image( XImage *image, x11drv_xshm_info_t *shminfo )
+     return TRUE;
+ }
+ 
+-static BOOL put_shm_image( XImage *image, x11drv_xshm_info_t *shminfo, Window window,
+-                           GC gc, const RECT *rect, const RECT *dirty )
++/* Every flush used to go out with XFlush and nothing waited for the server. On Xvfb a put is a memory copy; on
++ * XWayland it is an upload of the whole dirty rectangle (a 3440x1366 viewport, ~19 MB, 160 times a second), and
++ * if the server falls behind the frames queue up in it and the screen trails the app. Each put now asks for its
++ * completion event, so trace+x11perf can say how far behind the server is, and WINE_X11_SHM_WAIT=1 makes a put
++ * wait (at most 50 ms) until the server has finished the previous one. */
++static int shm_completion_type = -1;
++static struct
+ {
++    unsigned int puts, completions, waits, queued_sum, queued_max;
++    double latency_sum, latency_max, wait_ms, start;
++    ULONGLONG pixels;
++} xperf;
++
++static double xperf_now(void)
++{
++    struct timespec ts;
++    clock_gettime( CLOCK_MONOTONIC, &ts );
++    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
++}
++
++static Bool is_shm_completion( Display *display, XEvent *event, XPointer arg )
++{
++    return event->type == shm_completion_type && ((XShmCompletionEvent *)event)->shmseg == *(ShmSeg *)arg;
++}
++
++static void drain_shm_completions( struct x11drv_image *image )
++{
++    XEvent event;
++
++    while (image->put_head != image->put_tail &&
++           XCheckIfEvent( gdi_display, &event, is_shm_completion, (XPointer)&image->shminfo.shmseg ))
++    {
++        double latency = xperf_now() - image->put_ms[image->put_tail++ % ARRAY_SIZE(image->put_ms)];
++        xperf.completions++;
++        xperf.latency_sum += latency;
++        if (latency > xperf.latency_max) xperf.latency_max = latency;
++    }
++}
++
++static BOOL put_shm_image( struct x11drv_image *ximg, Window window, GC gc, const RECT *rect, const RECT *dirty )
++{
++    static int wait = -1;
++    XImage *image = ximg->ximage;
++    x11drv_xshm_info_t *shminfo = &ximg->shminfo;
++    unsigned int queued;
++    double now;
++
+     if (shminfo->shmid == -1) return FALSE;
++    if (shm_completion_type == -1) shm_completion_type = XShmGetEventBase( gdi_display ) + ShmCompletion;
++    if (wait == -1)
++    {
++        const char *env = getenv( "WINE_X11_SHM_WAIT" );
++        wait = env && atoi( env );
++    }
+ 
++    drain_shm_completions( ximg );
++    if (wait && ximg->put_head != ximg->put_tail)
++    {
++        double start = xperf_now();
++        while (ximg->put_head != ximg->put_tail && xperf_now() - start < 50.0)
++        {
++            usleep( 200 );
++            drain_shm_completions( ximg );
++        }
++        xperf.waits++;
++        xperf.wait_ms += xperf_now() - start;
++        if (ximg->put_head != ximg->put_tail) ximg->put_tail = ximg->put_head;   /* lost: stop tracking them */
++    }
++    queued = ximg->put_head - ximg->put_tail;
++    if (queued >= ARRAY_SIZE(ximg->put_ms)) ximg->put_tail = ximg->put_head, queued = 0;
++
++    now = xperf_now();
+     XShmPutImage( gdi_display, window, gc, image, dirty->left,
+                   dirty->top, rect->left + dirty->left, rect->top + dirty->top,
+-                  dirty->right - dirty->left, dirty->bottom - dirty->top, False );
++                  dirty->right - dirty->left, dirty->bottom - dirty->top, True );
++    ximg->put_ms[ximg->put_head++ % ARRAY_SIZE(ximg->put_ms)] = now;
+ 
++    if (TRACE_ON(x11perf))
++    {
++        xperf.puts++;
++        xperf.queued_sum += queued;
++        if (queued > xperf.queued_max) xperf.queued_max = queued;
++        xperf.pixels += (ULONGLONG)(dirty->right - dirty->left) * (dirty->bottom - dirty->top);
++        if (!xperf.start) xperf.start = now;
++        if (now - xperf.start >= 1000.0)
++        {
++            TRACE_(x11perf)( "%u puts (%llu kpixels each), %u completions: latency %.2f avg %.2f max ms (seen at the "
++                             "next put), queued before a put %.2f avg %u max; waited %u times, %.2f ms avg\n",
++                             xperf.puts, (unsigned long long)(xperf.pixels / 1000 / xperf.puts), xperf.completions,
++                             xperf.completions ? xperf.latency_sum / xperf.completions : 0.0, xperf.latency_max,
++                             (double)xperf.queued_sum / xperf.puts, xperf.queued_max, xperf.waits,
++                             xperf.waits ? xperf.wait_ms / xperf.waits : 0.0 );
++            memset( &xperf, 0, sizeof(xperf) );
++            xperf.start = now;
++        }
++    }
+     return TRUE;
+ }
+ 
+@@ -1674,8 +1766,7 @@ static BOOL destroy_shm_image( XImage *image, x11drv_xshm_info_t *shminfo )
+     return FALSE;
+ }
+ 
+-static BOOL put_shm_image( XImage *image, x11drv_xshm_info_t *shminfo, Window window,
+-                           GC gc, const RECT *rect, const RECT *dirty )
++static BOOL put_shm_image( struct x11drv_image *ximg, Window window, GC gc, const RECT *rect, const RECT *dirty )
+ {
+     return FALSE;
+ }
+@@ -1848,7 +1939,7 @@ static BOOL x11drv_surface_flush( struct window_surface *window_surface, const R
+ #endif /* HAVE_LIBXSHAPE */
+     }
+ 
+-    if (!put_shm_image( ximage, &surface->image->shminfo, surface->window, surface->gc, rect, dirty ))
++    if (!put_shm_image( surface->image, surface->window, surface->gc, rect, dirty ))
+         XPutImage( gdi_display, surface->window, surface->gc, ximage, dirty->left,
+                    dirty->top, rect->left + dirty->left, rect->top + dirty->top,
+                    dirty->right - dirty->left, dirty->bottom - dirty->top );
+@@ -1946,6 +2037,11 @@ static struct window_surface *create_surface( HWND hwnd, Window window, const XV
+         surface->window = window;
+         surface->gc = XCreateGC( gdi_display, window, 0, NULL );
+         XSetSubwindowMode( gdi_display, surface->gc, IncludeInferiors );
++        /* window_surface_create fills new surfaces with opaque white. An ARGB (layered) window has to start out
++         * transparent instead: until UpdateLayeredWindow draws into it, nothing of it is visible on Windows, and a
++         * layered popup resized while shown (XAML's windowed menus, on their second open) showed a white strip of
++         * the new surface on a compositing desktop. With the surface drawn in place, its bits are the image's. */
++        if (use_alpha && bitmap) memset( image->ximage->data, 0, info->bmiHeader.biSizeImage );
+     }
+ 
+     return window_surface;
+diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
+index 9fb168e6..303f7fa7 100644
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -3323,7 +3323,9 @@ void X11DRV_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+         new_style |= WS_VISIBLE;
+     }
+ 
+-    /* layered windows are mapped only once their attributes are set */
++    /* layered windows are mapped only once their attributes are set - whatever their size: XAML's windowed popups
++     * are visible and 0x0 when they become layered, and mapping one then left an opaque 24-bit window on screen,
++     * sized to the popup and black, then white, until UpdateLayeredWindow re-created it with an ARGB visual */
+     if (data->desired_state.wm_state == WithdrawnState && (new_style & WS_VISIBLE) &&
+         (ex_style & (WS_EX_LAYERED | WS_EX_COMPOSITED)) == WS_EX_LAYERED && !data->layered && !IsRectEmpty( &new_rects->window ))
+     {

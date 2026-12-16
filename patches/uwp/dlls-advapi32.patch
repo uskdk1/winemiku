@@ -1,0 +1,39 @@
+diff --git a/dlls/advapi32/advapi32.spec b/dlls/advapi32/advapi32.spec
+index 2496f442..da344b37 100644
+--- a/dlls/advapi32/advapi32.spec
++++ b/dlls/advapi32/advapi32.spec
+@@ -478,6 +478,7 @@
+ # @ stub LsaManageSidNameMapping
+ @ stdcall LsaNtStatusToWinError(long)
+ @ stub LsaOpenAccount
++@ stdcall LsaLookupOpenLocalPolicy(ptr)
+ @ stdcall LsaOpenPolicy(long ptr long long)
+ # @ stub LsaOpenPolicySce
+ @ stub LsaOpenSecret
+diff --git a/dlls/advapi32/lsa.c b/dlls/advapi32/lsa.c
+index 5ca7273e..0979d53f 100644
+--- a/dlls/advapi32/lsa.c
++++ b/dlls/advapi32/lsa.c
+@@ -214,6 +214,22 @@ NTSTATUS WINAPI LsaAddAccountRights(
+  *  Success: STATUS_SUCCESS.
+  *  Failure: NTSTATUS code.
+  */
++/******************************************************************************
++ * LsaLookupOpenLocalPolicy [ADVAPI32.@]
++ *
++ * Undocumented; sechost exports it and Bcp47Langs and the Feedback Hub reach it while resolving
++ * account names. It is LsaOpenPolicy against the local machine with lookup access.
++ */
++NTSTATUS WINAPI LsaLookupOpenLocalPolicy(PLSA_HANDLE handle)
++{
++    LSA_OBJECT_ATTRIBUTES attrs = { sizeof(attrs) };
++
++    TRACE("(%p)\n", handle);
++
++    if (!handle) return STATUS_INVALID_PARAMETER;
++    return LsaOpenPolicy(NULL, &attrs, POLICY_LOOKUP_NAMES, handle);
++}
++
+ NTSTATUS WINAPI LsaClose(IN LSA_HANDLE ObjectHandle)
+ {
+     WARN("(%p) stub\n", ObjectHandle);

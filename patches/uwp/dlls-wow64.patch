@@ -1,0 +1,29 @@
+diff --git a/dlls/wow64/syscall.c b/dlls/wow64/syscall.c
+index 4a1b8416..6666be94 100644
+--- a/dlls/wow64/syscall.c
++++ b/dlls/wow64/syscall.c
+@@ -505,6 +505,24 @@ NTSTATUS WINAPI wow64_NtAlpcAcceptConnectPort( UINT *args )
+     return status;
+ }
+ 
++/**********************************************************************
++ *           wow64_NtAlpcConnectPortEx
++ */
++NTSTATUS WINAPI wow64_NtAlpcConnectPortEx( UINT *args )
++{
++    FIXME( "not implemented for 32-bit callers\n" );
++    return STATUS_NOT_IMPLEMENTED;
++}
++
++/**********************************************************************
++ *           wow64_NtAlpcQueryInformation
++ */
++NTSTATUS WINAPI wow64_NtAlpcQueryInformation( UINT *args )
++{
++    FIXME( "not implemented for 32-bit callers\n" );
++    return STATUS_NOT_IMPLEMENTED;
++}
++
+ /**********************************************************************
+  *           wow64_NtAlpcConnectPort
+  */

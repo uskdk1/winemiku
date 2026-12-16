@@ -1,8 +1,8 @@
 diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
-index 4f0610c..101e33c 100644
+index 08c5d2e7..d4eba513 100644
 --- a/dlls/win32u/window.c
 +++ b/dlls/win32u/window.c
-@@ -3255,6 +3255,13 @@ static BOOL set_window_placement( HWND hwnd, const WINDOWPLACEMENT *wndpl, UINT
+@@ -3298,6 +3298,13 @@ static BOOL set_window_placement( HWND hwnd, const WINDOWPLACEMENT *wndpl, UINT
      WINDOWPLACEMENT wp = *wndpl;
      DWORD style;
  
