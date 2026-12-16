@@ -70,8 +70,16 @@ NET.Native.Framework.2.2, NET.Native.Runtime.2.2. 0017 로 .NET Native 런타임
 방향(2026-12-16): designgears/wine-uwp(LGPL-2.1)를 따로 빌드해 계산기 동작을 확인했다(Xvfb, X11).
 이것을 기준으로 필요한 부분을 winemiku(Wayland)로 옮긴다. Microsoft DLL 은 Windows 11 평가판 ISO 에서 로컬 추출만 한다.
 
-- [ ] wine-uwp 이식 순서 정하기: 552 파일을 영역별로 나눠 우리 0017·0018·`wm-appx` 와 겹치는 것부터 정리
-- [ ] wine-uwp 를 Wayland 드라이버로 돌려 보기 (지금은 x11 강제): 어디서 막히는지가 이식의 핵심 과제
+시험(2026-12-16): wine-uwp 트리(11.22)에 우리 패치 0001~0016 을 얹은 빌드에서 계산기(우리 Wayland 드라이버)와
+카카오톡(네트워크 격리 복사본, 로그인 창)이 둘 다 정상. 0015·0005 만 손으로 합쳤다. → "우리 패치를 wine-uwp 위로" 방향이 된다.
+
+- [ ] winemiku 의 Wine 기반을 wine-uwp 트리로 바꾸기: flake 빌드(지금은 nixpkgs staging 11.21 + 모듈만 빌드), wine-staging 없이도
+      되는지(우리 패치가 staging 에 기대는 곳), 0017·0018·`wm-appx` 를 wine-uwp 쪽 구현으로 정리 (0017 은 wine-uwp 도 같은 수정)
+- [ ] 우리 0005 토스트 알림을 `wpnapps` 에서 빼서 wine-uwp 처럼 별도 DLL(`windows.ui.notifications`)로 옮기기.
+      내장 `wpnapps` 가 클래스를 등록하면 Windows 진짜 `wpnapps` 의 클래스(`ScheduledToastNotification`)까지 가로채 Solitaire 가 멈춘다.
+      wine-uwp 트리 시험 빌드(`~/src/wine-uwp/wine-11.22`, 브랜치 winemiku)에서는 일단 우리 쪽을 유지함
+- [ ] wine-uwp 는 Wine 11.22 기본 Wayland 드라이버에서도 계산기 그리기·클릭이 됨. 남은 것:
+      실행 전에 `Graphics=wayland` 를 먼저 넣는 실행 방식(wine-uwp 는 x11 고정), Wayland 에서 Wine 제목 표시줄이 하나 더 그려지는 것
 - [ ] 0단계 남은 것: 메모장·Apple Music 패키지 확인
 - [ ] 1단계 남은 것: 실행 별칭(`ExecutionAliases`), 시작 메뉴 항목(wiku 연결), `ms-resource:` 표시 이름(resources.pri)
 실행기 `wm-appx run`(개발 셸 `wm-appx-run`)이 패키지 그래프를 계산해 넘기고, 0018 의 `kernelbase` 가 `GetCurrentPackage*` 에 답한다.
