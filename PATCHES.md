@@ -38,6 +38,7 @@
 | [0016](#0016-win32u-bitmap-sfnt-outline-metrics) | win32u (`font.c`, `freetype.c`, `ntgdi_private.h`) | 비트맵 strike 만 있는 sfnt 폰트(CBDT 컬러 이모지)도 `GetOutlineTextMetrics` 가 값을 돌려줌 (LINE 채팅창 크래시) |
 | ~~0017~~ | ntdll (`loader.c`), kernelbase (`loader.c`, `memory.c`), `winbase.h` | (빠짐: wine-uwp 에 같은 수정) 지연 로드 실패 처리를 Windows 와 맞춤, `SetProcessValidCallTargets` (.NET Native 스토어 앱 시작) |
 | ~~0018~~ | kernelbase (`appmodel.c`, `version.c`), `appmodel.h` | (빠짐: wine-uwp 의 구현과 겹침) 패키지 정체성: `wm-appx run` 이 넘긴 패키지 그래프로 `GetCurrentPackage*` 등에 답함 |
+| [0019](#0019-wineuwp-view-min-size) | wineuwp (`main.c`, wine-uwp 의 앱모델 호스트) | 스토어 앱 창의 최소 크기 (`ApplicationView.SetPreferredMinSize`), 아주 작게 줄였다 키우면 계산기가 멈추던 문제 |
 | [dxvk 0001](#dxvk-0001-d3d11-auto-generate-mips) | DXVK d3d11 | 큰 이미지를 작게 그릴 때 숨은 mipmap |
 
 ---
@@ -314,6 +315,21 @@ Windows의 UAC는 일반 실행 토큰에서 Administrators를 deny-only로 바�
 - `appmodel.h` 에 `PACKAGE_INFO`, `PACKAGE_FILTER_*`/`PACKAGE_PROPERTY_*`, 함수 선언 추가. 디버그 채널 `appmodel`.
 
 **확인**: mingw 시험 프로그램을 `wm-appx env` 의 환경으로 돌리면 계산기 full name·family·경로·AUMID(`...!App`)·`PACKAGE_ID`(게시자 포함)·그래프 8개(플래그 0/2/1)가 나오고, 환경 변수 없이는 `APPMODEL_ERROR_NO_PACKAGE`. 로그는 `WINEDEBUG=+appmodel`.
+
+---
+
+## 0019 wineuwp-view-min-size
+
+**문제**: 실제 niri 에서 계산기 창 가장자리를 끌어 아주 작게 줄였다가 다시 키우면 계산기만 완전히 멈춘다. 로그에는 `stowed exception hr 0x8000000b`(E_BOUNDS) 와 `hosted UWP, ignoring FailFast` 가 여러 번 나오고, 그 뒤 로더 잠금(fls) 교착.
+
+**원인**: wine-uwp 의 앱모델 호스트(`wineuwp`)가 `ApplicationView` 최소 크기를 다루지 않았다. `SetPreferredMinSize` 는 아무것도 안 하고, `PreferredMinSize` 는 0x0, CoreWindow 에는 최소 크기 강제가 없다. 그래서 창이 몇 픽셀까지 줄어들고, XAML 이 레이아웃에서 E_BOUNDS 를 낸다. Windows 라면 fail-fast 로 끝날 일을 wine-uwp 는 무시하고 계속해, 상태가 깨진 채 멈춘다. wine-uwp 원본(11.22, 우리 패치 없음)에서도 같은 조작으로 예외 9회·숫자 표시칸이 비는 것이 재현돼 wine-uwp 자체 문제다.
+
+**수정**: Windows 와 같은 규칙으로 최소 크기를 둔다.
+- 기본 최소 view 크기 500x320 (96 dpi 기준 클라이언트 영역).
+- `SetPreferredMinSize`: 0x0 이면 기본값, 아니면 너비 192..500, 높이 48..500 으로 잘라 저장. `PreferredMinSize` 는 저장한 값을 돌려준다.
+- CoreWindow 서브클래스의 `WM_GETMINMAXINFO`: 원래 처리 뒤 최소 view 크기를 창 DPI 로 늘리고 `AdjustWindowRectExForDpi` 로 테두리를 더해 `ptMinTrackSize` 를 올린다. winewayland 는 이 값을 xdg_toplevel 최소 크기로 넘기므로 컴포지터 쪽 끌기도 막힌다.
+
+**확인**: 화면 없는 sway 안 중첩 niri 에서 계산기를 띄우고 `SetWindowPos` 로 1200x850 → 40x40 → 1200x850 을 조금씩 끄는 시험 프로그램(`.cache/wine-uwp/tools/wresize.c`, `calc-niri-resize.sh`)으로, 고치기 전에는 예외 9회·숫자 표시칸 빔, 고친 뒤에는 창이 508x354 에서 멈추고 예외 0회·교착 없음·되돌린 뒤 화면 정상. 로그는 `WINEDEBUG=+wineuwp`.
 
 ---
 

@@ -1,0 +1,72 @@
+diff --git a/dlls/wineuwp/main.c b/dlls/wineuwp/main.c
+index aef63600..55c457ed 100644
+--- a/dlls/wineuwp/main.c
++++ b/dlls/wineuwp/main.c
+@@ -392,6 +392,15 @@ struct foundation_rect { FLOAT x, y, width, height; };
+ #define CORE_WINDOW_WIDTH  1280
+ #define CORE_WINDOW_HEIGHT 800
+ 
++/* ApplicationView's preferred minimum size, in view pixels (the CoreWindow's client area at 96 dpi).
++ * Windows keeps it within 192x48..500x500, falls back to its default for 0x0, and never lets a view's window
++ * get smaller. Without a minimum, a window dragged down to a few pixels makes XAML raise E_BOUNDS
++ * (0x8000000b), the fail-fast is ignored for hosted UWP, and the app ends up deadlocked.
++ * WM_GETMINMAXINFO in core_window_subclass_proc applies it; nav_SetPreferredMinSize sets it. */
++#define VIEW_DEFAULT_MIN_WIDTH  500.0f
++#define VIEW_DEFAULT_MIN_HEIGHT 320.0f
++static float view_min_width = VIEW_DEFAULT_MIN_WIDTH, view_min_height = VIEW_DEFAULT_MIN_HEIGHT;
++
+ /* The hosted CoreWindow, once shown. The view bounds reported to windows.ui follow its client
+  * area, so the window can be resized through the normal frame it is given. */
+ static HWND hosted_core_window;
+@@ -1341,6 +1350,23 @@ static LRESULT CALLBACK core_window_subclass_proc( HWND hwnd, UINT msg, WPARAM w
+         return 0;
+     }
+     if (msg == WM_ERASEBKGND) return 1;
++    if (msg == WM_GETMINMAXINFO)
++    {
++        MINMAXINFO *info = (MINMAXINFO *)lparam;
++        LRESULT ret = CallWindowProcW( core_window_proc_orig, hwnd, msg, wparam, lparam );
++        UINT dpi = GetDpiForWindow( hwnd );
++        RECT rect;
++
++        if (!dpi) dpi = USER_DEFAULT_SCREEN_DPI;
++        SetRect( &rect, 0, 0, (LONG)(view_min_width * dpi / USER_DEFAULT_SCREEN_DPI + 0.5f),
++                 (LONG)(view_min_height * dpi / USER_DEFAULT_SCREEN_DPI + 0.5f) );
++        AdjustWindowRectExForDpi( &rect, GetWindowLongW( hwnd, GWL_STYLE ), FALSE,
++                                  GetWindowLongW( hwnd, GWL_EXSTYLE ), dpi );
++        info->ptMinTrackSize.x = max( info->ptMinTrackSize.x, rect.right - rect.left );
++        info->ptMinTrackSize.y = max( info->ptMinTrackSize.y, rect.bottom - rect.top );
++        TRACE( "minimum track size %ldx%ld\n", info->ptMinTrackSize.x, info->ptMinTrackSize.y );
++        return ret;
++    }
+     if (msg == WM_CLOSE && hwnd == hosted_core_window && close_like_windows()) close_like_windows_now( hwnd );
+     if (msg == WM_NCDESTROY && hwnd == hosted_core_window)
+     {
+@@ -3924,6 +3950,16 @@ static HRESULT WINAPI nav_GetViewBounds( void *iface, struct view_bounds *bounds
+ static HRESULT WINAPI nav_SetPreferredMinSize( void *iface, struct foundation_size size )
+ {
+     TRACE( "%p %gx%g\n", iface, size.width, size.height );
++    if (size.width == 0.0f && size.height == 0.0f)
++    {
++        view_min_width = VIEW_DEFAULT_MIN_WIDTH;
++        view_min_height = VIEW_DEFAULT_MIN_HEIGHT;
++    }
++    else
++    {
++        view_min_width = min( max( size.width, 192.0f ), 500.0f );
++        view_min_height = min( max( size.height, 48.0f ), 500.0f );
++    }
+     return S_OK;
+ }
+ 
+@@ -4657,8 +4693,8 @@ static HRESULT WINAPI nav_get_PreferredMinSize( void *iface, struct foundation_s
+ {
+     TRACE( "%p %p\n", iface, size );
+     if (!size) return E_POINTER;
+-    size->width = 0.0f;
+-    size->height = 0.0f;
++    size->width = view_min_width;
++    size->height = view_min_height;
+     return S_OK;
+ }
+ 

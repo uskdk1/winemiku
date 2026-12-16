@@ -79,15 +79,16 @@ NET.Native.Framework.2.2, NET.Native.Runtime.2.2. 0017 로 .NET Native 런타임
 
 flake 반영(2026-12-16): `patches/uwp/`(112) + `patches/0001~0016`, nixpkgs 11.23, 웹뷰만 `nixpkgs-webview`(11-07) 고정,
 패치 뒤 `autoreconf -f`·`tools/make_requests`. nix 빌드로 계산기·카카오톡(격리 복사본) 정상.
-wiku `mkWine` 의 점 든 WinRT 모듈 설치 수정(9e3f49b, 로컬)이 있어야 빌드된다.
+wiku `mkWine` 의 점 든 WinRT 모듈 설치 수정(9e3f49b, 푸시함)이 있어야 빌드된다.
 
-- [ ] wiku 수정 올리고 winemiku 의 wiku 고정 갱신, 푸시 → CI·cachix (DXVK 도 새 nixpkgs 로 다시 빌드됨)
+- [x] wiku 수정 올리고 winemiku 의 wiku 고정 갱신 (wiku 푸시함). msstore 푸시 → CI·cachix 는 남음 (DXVK 도 새 nixpkgs 로 다시 빌드됨)
 - [ ] `libs/vkd3d` 의 wine-uwp 변경(D3D12 펜스)은 모듈이 아니라 빠짐: d3d12core 를 같이 빌드하게 할지
 - [ ] 0017·0018·`wm-appx` 를 wine-uwp 쪽 구현으로 정리 (0017 은 wine-uwp 도 같은 수정, 정체성 환경 변수 이름 `WINE_UWP_PACKAGE_*`).
       지금 `wm-appx run` 이 넘기는 `WINEMIKU_PACKAGE_*` 는 읽는 쪽(0018)이 빠져서 동작하지 않는다
 - [ ] 스토어 앱 실행 도구를 winemiku 로: wine-uwp 의 추출(harvest)·prefix 만들기·설치·실행 스크립트를 wiku 기능으로 (Microsoft 파일은 사용자 컴퓨터에서만)
 - [ ] 개발 트리(`src/wine-11.21`, `wm-prepare`)를 11.23 통합 기준으로 다시 준비
-- [ ] 실제 niri 화면에서 계산기·카카오톡·LINE·FL Studio 확인 (지금까지는 화면 없는 sway)
+- [ ] 실제 niri 화면에서 계산기·카카오톡·LINE·FL Studio 확인. 계산기: 뜨고 동작함. 가장자리를 끌어 아주 작게 줄였다 키우면
+      멈추던 것은 wine-uwp 자체 문제(창 최소 크기 없음)라 0019 로 고침, 실제 niri 재확인 남음
 - [ ] 우리 0005 토스트 알림을 `wpnapps` 에서 빼서 wine-uwp 처럼 별도 DLL(`windows.ui.notifications`)로 옮기기.
       내장 `wpnapps` 가 클래스를 등록하면 Windows 진짜 `wpnapps` 의 클래스(`ScheduledToastNotification`)까지 가로채 Solitaire 가 멈춘다.
       wine-uwp 트리 시험 빌드(`~/src/wine-uwp/wine-11.22`, 브랜치 winemiku)에서는 일단 우리 쪽을 유지함
