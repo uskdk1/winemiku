@@ -6,8 +6,8 @@
 #   v11.23-staging       nixos-unstable wineWow64Packages.stagingFull 의 `nix develop --unpack` + `--phase patch`
 #                        결과 (staging 의 patches/ 묶음·autom4te.cache 는 뺌). v11.23 의 자식
 #   uwp-final-11.23      v11.23-staging + designgears/wine-uwp (11.22 기준을 git rebase --onto 로 옮김, 충돌은 staging 우선)
-#                        + 정리 커밋 (dcomp·dxgi 합성 스왑체인은 wine-uwp, 서버 요청은 protocol.def 끝으로)
-#   miku-final           uwp-final-11.23 + winemiku 패치 커밋 0001~0016 (11.21 기반 커밋을 rebase --onto)
+#                        + 정리 커밋 (dcomp·dxgi 합성 스왑체인은 wine-uwp, 서버 요청은 protocol.def 끝으로, 원래 저작권 문구 되살림)
+#   miku-final           uwp-final-11.23 + winemiku 패치 커밋 0001~0016 (11.21 기반 커밋을 rebase --onto), 0019
 # Wine 버전을 올릴 때: 새 원본·staging 커밋을 만들고 같은 방법으로 uwp·miku 커밋을 옮긴 뒤 이 스크립트로 다시 뽑는다.
 #   patches/uwp/<영역>.patch : v11.23-staging..uwp-final-11.23 (wine-uwp), 영역(모듈·include·server·build)별
 #   patches/00NN-<이름>.patch : miku-final 의 winemiku 커밋 하나씩

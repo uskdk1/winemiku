@@ -3173,17 +3173,17 @@ index 5dfe5869..47a7ad2a 100644
 +    }
  }
 diff --git a/include/windows.security.authorization.appcapabilityaccess.idl b/include/windows.security.authorization.appcapabilityaccess.idl
-index 321d62ae..c9c04f15 100644
+index 321d62ae..79a6f340 100644
 --- a/include/windows.security.authorization.appcapabilityaccess.idl
 +++ b/include/windows.security.authorization.appcapabilityaccess.idl
-@@ -1,5 +1,5 @@
+@@ -1,5 +1,6 @@
  /*
-- * Copyright (C) 2024 Biswapriyo Nath
+  * Copyright (C) 2024 Biswapriyo Nath
 + * Copyright 2026 wine-uwp contributors
   *
   * This library is free software; you can redistribute it and/or
   * modify it under the terms of the GNU Lesser General Public
-@@ -39,27 +39,25 @@ namespace Windows.Security.Authorization.AppCapabilityAccess {
+@@ -39,27 +40,25 @@ namespace Windows.Security.Authorization.AppCapabilityAccess {
      runtimeclass AppCapabilityAccessChangedEventArgs;
  
      declare {
@@ -3219,7 +3219,7 @@ index 321d62ae..c9c04f15 100644
      };
  
      [
-@@ -74,13 +72,13 @@ namespace Windows.Security.Authorization.AppCapabilityAccess {
+@@ -74,13 +73,13 @@ namespace Windows.Security.Authorization.AppCapabilityAccess {
          HRESULT RequestAccessAsync([out, retval] Windows.Foundation.IAsyncOperation<Windows.Security.Authorization.AppCapabilityAccess.AppCapabilityAccessStatus> **operation);
          HRESULT CheckAccess([out, retval] Windows.Security.Authorization.AppCapabilityAccess.AppCapabilityAccessStatus *result);
          [eventadd] HRESULT AccessChanged(
@@ -3236,7 +3236,7 @@ index 321d62ae..c9c04f15 100644
          exclusiveto(Windows.Security.Authorization.AppCapabilityAccess.AppCapability),
          uuid(11c7ccb6-c74f-50a3-b960-88008767d939)
      ]
-@@ -106,33 +104,24 @@ namespace Windows.Security.Authorization.AppCapabilityAccess {
+@@ -106,33 +105,24 @@ namespace Windows.Security.Authorization.AppCapabilityAccess {
      ]
      interface IAppCapabilityStatics : IInspectable
      {

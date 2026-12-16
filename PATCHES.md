@@ -9,6 +9,8 @@
   staging 판으로 안 되는 것만 wine-uwp 판을 썼다: `dcomp` 모듈 전체(staging 판엔 `DllGetActivationFactory` 가 없어 `windows.ui.dll` 이 Windows.UI.Composition 을 못 만든다)와 `dxgi` `CreateSwapChainForComposition`, `windows.storage` 의 `storagefile.c`(staging 판은 전부 `E_NOTIMPL`).
   서버 요청은 staging 의 요청 번호를 바꾸지 않게 모두 `protocol.def` 끝에 둔다 (패치된 모듈만 빌드하므로, 다시 빌드하지 않는 모듈과 번호가 맞아야 한다).
   `libs/vkd3d` 변경(D3D12 펜스)은 모듈이 아니라 빠져 있다.
+  wine-uwp 가 기존 Wine 파일의 원래 저작권 줄·보증 부인 문구를 바꿔 놓은 두 곳(`server/alpc.c`, `include/windows.security.authorization.appcapabilityaccess.idl`)은
+  LGPL 2.1 §1 에 맞게 되살렸다 (`server.patch`, `include.patch`, 주석만 다름). 라이선스 정리는 [README](README.md#라이선스).
 - Microsoft 의 DLL·패키지는 저장소에 없다. 스토어 앱을 돌리려면 Windows 11 평가판 ISO 에서 로컬로 추출한 파일이 필요하다 (TODO.md).
 - 패치에는 생성 파일(`configure`, `include/wine/server_protocol.h`, `server/request_*.h`)을 넣지 않고 flake 가 패치 뒤에 `autoreconf -f`·`tools/make_requests` 로 다시 만든다.
 - 패치는 통합 트리에서 `scripts/wm-uwp-patches.sh` 로 뽑는다 (트리 구성은 그 스크립트 머리말).

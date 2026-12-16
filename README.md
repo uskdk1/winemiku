@@ -4,6 +4,7 @@ nixpkgs의 wine-staging(`wineWow64Packages.stagingFull`)에 패치를 얹은 Win
 
 - Wayland 전용, 한국어 로캘·폰트, DXVK, 트레이 아이콘(SNI)·데스크톱 알림
 - WebView2 앱용 [가짜 런타임](#webview2-실험) (WPE WebKit, 실험, 기본 꺼짐)
+- 마이크로소프트 스토어 앱(MSIX/UWP) 기반: [wine-uwp](https://github.com/designgears/wine-uwp)의 Wine 소스 변경을 가져다 씀 ([출처와 라이선스](#라이선스), 실험)
 - 패치 내용은 [PATCHES.md](PATCHES.md), Rust 모듈 규약·이식 현황은 [rust/README.md](rust/README.md) · [rust/PATCHES.md](rust/PATCHES.md)
 
 **Nix 전용이고, 단독으로 배포하지 않는다.** [wiku](https://github.com/uskdk1/wiku)(여러 Wine 변형과 prefix 관리)의 변형 `miku`로 쓴다.
@@ -179,3 +180,21 @@ nix develop .#webview32 -c bash -c 'cd webview && cargo build -p wv-runtime -p w
 ## 라이선스
 
 Wine은 LGPL-2.1-or-later. 바이너리(Cachix 포함)를 배포하므로 수정 소스인 `patches/`와 `rust/`를 함께 공개한다.
+
+### wine-uwp 에서 가져온 코드
+
+`patches/uwp/`는 [designgears/wine-uwp](https://github.com/designgears/wine-uwp)(커밋 `1d9cf42`, Wine 11.22 기준)의
+`wine/` 소스 변경을 Wine 11.23 + staging 위로 옮겨 모듈별로 나눈 것이다. DirectComposition(`dcomp`), 합성 스왑체인(`dxgi`),
+앱모델 호스트(`wineuwp`)와 여러 WinRT 모듈이 여기서 왔다. 옮기면서 바꾼 것(staging 과 겹치는 곳은 staging 판, 서버 요청 순서 등)은
+[PATCHES.md](PATCHES.md) 맨 위에 적었다. `0019`는 wine-uwp 의 `wineuwp` 를 고친 우리 패치다.
+
+- wine-uwp 는 Wine 과 같은 **LGPL-2.1-or-later** 다. 각 파일의 저작권 표시는 그대로 두었다.
+- wine-uwp 가 기존 Wine 파일 두 개(`server/alpc.c`, `include/windows.security.authorization.appcapabilityaccess.idl`)에서
+  원래 작성자의 저작권 줄과 보증 부인 문구를 바꿔 놓은 것은 되살렸다 (원래 줄 + `wine-uwp contributors` 줄).
+- wine-uwp 안에는 MIT 라이선스 코드 일부가 들어 있다. 각 파일 머리말에 원래 저작권 표시가 있다.
+  - `dlls/windows.devices.enumeration`: 오디오 장치 정보 부분, Copyright (c) 2026 yell0wsuit (MIT 전문 포함)
+  - `dlls/winexboxauth`: 장치 인증 부분, [xal-rs](https://github.com/OpenXbox/xal-rs) 에서 옮김, Copyright (c) 2023 Team OpenXbox
+    (파일에는 이름만 있어 MIT 전문을 [LICENSES/xal-rs-MIT.txt](LICENSES/xal-rs-MIT.txt) 에 둔다)
+- **Microsoft 파일은 이 저장소와 배포물에 없다.** wine-uwp 가 쓰는 Windows 구성 요소(XAML, CoreMessaging 등)와 스토어 앱 패키지는
+  각 사용자가 자기 컴퓨터에서 Microsoft 의 조건에 따라 받거나 추출한다. 그런 파일(`.msix`·`.appx`, Windows DLL, 시험 prefix)은
+  커밋·업로드하지 않는다 (`store/`, `prefix/` 는 `.gitignore`).

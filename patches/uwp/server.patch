@@ -1,30 +1,22 @@
 diff --git a/server/alpc.c b/server/alpc.c
-index 50449e5b..33f838cd 100644
+index 50449e5b..b11f9e8e 100644
 --- a/server/alpc.c
 +++ b/server/alpc.c
-@@ -1,22 +1,17 @@
+@@ -1,7 +1,8 @@
 -﻿/*
 - * Server-side advanced local procedure call management
 +/*
 + * Server-side ALPC (Advanced Local Procedure Call) ports
   *
-- * Copyright 2026 Zhiyi Zhang for CodeWeavers
+  * Copyright 2026 Zhiyi Zhang for CodeWeavers
 + * Copyright 2026 wine-uwp contributors
   *
   * This library is free software; you can redistribute it and/or
   * modify it under the terms of the GNU Lesser General Public
-  * License as published by the Free Software Foundation; either
-  * version 2.1 of the License, or (at your option) any later version.
+@@ -17,6 +18,10 @@
+  * License along with this library; if not, write to the Free Software
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
   *
-- * This library is distributed in the hope that it will be useful,
-- * but WITHOUT ANY WARRANTY; without even the implied warranty of
-- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
-- * Lesser General Public License for more details.
-- *
-- * You should have received a copy of the GNU Lesser General Public
-- * License along with this library; if not, write to the Free Software
-- * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
-- *
 + * Model: a named connection port receives connection requests; accepting one creates a pair of
 + * communication ports (server side and client side) whose queues feed each other. Messages carry an
 + * id, type, sender ids, an optional transferred handle and a message context. Ports are waitable and
@@ -32,7 +24,7 @@ index 50449e5b..33f838cd 100644
   */
  
  #include "config.h"
-@@ -25,6 +20,7 @@
+@@ -25,6 +30,7 @@
  #include <stdio.h>
  #include <stdlib.h>
  #include <stdarg.h>
@@ -40,7 +32,7 @@ index 50449e5b..33f838cd 100644
  #include <sys/types.h>
  
  #include "windef.h"
-@@ -33,6 +29,7 @@
+@@ -33,6 +39,7 @@
  
  #include "handle.h"
  #include "thread.h"
@@ -48,7 +40,7 @@ index 50449e5b..33f838cd 100644
  #include "security.h"
  #include "request.h"
  
-@@ -58,12 +55,28 @@ enum alpc_port_enum_type
+@@ -58,12 +65,28 @@ enum alpc_port_enum_type
  
  enum alpc_port_status
  {
@@ -78,7 +70,7 @@ index 50449e5b..33f838cd 100644
  struct alpc_port
  {
      struct object            obj;                   /* object header */
-@@ -72,6 +85,13 @@ struct alpc_port
+@@ -72,6 +95,13 @@ struct alpc_port
      struct thread           *thread;                /* thread owning the port */
      unsigned int             flags;                 /* flags in port attributes */
      mem_size_t               max_msg_len;           /* max message length in port attributes */
@@ -92,7 +84,7 @@ index 50449e5b..33f838cd 100644
  };
  
  struct alpc_port_init_data
-@@ -81,8 +101,11 @@ struct alpc_port_init_data
+@@ -81,8 +111,11 @@ struct alpc_port_init_data
      mem_size_t               max_msg_len;
  };
  
@@ -104,7 +96,7 @@ index 50449e5b..33f838cd 100644
  static void alpc_port_destroy( struct object *obj );
  
  static const struct object_ops alpc_port_ops =
-@@ -91,8 +114,7 @@ static const struct object_ops alpc_port_ops =
+@@ -91,8 +124,7 @@ static const struct object_ops alpc_port_ops =
      .type         = &alpc_port_type,
      .dump         = alpc_port_dump,
      .init         = alpc_port_init,
@@ -114,7 +106,7 @@ index 50449e5b..33f838cd 100644
      .destroy      = alpc_port_destroy
  };
  
-@@ -100,7 +122,8 @@ static void alpc_port_dump( struct object *obj, int verbose )
+@@ -100,7 +132,8 @@ static void alpc_port_dump( struct object *obj, int verbose )
  {
      struct alpc_port *port = (struct alpc_port *)obj;
      assert( obj->ops == &alpc_port_ops );
@@ -124,7 +116,7 @@ index 50449e5b..33f838cd 100644
  }
  
  static bool alpc_port_init( struct object *obj, const void *init_data )
-@@ -111,19 +134,153 @@ static bool alpc_port_init( struct object *obj, const void *init_data )
+@@ -111,19 +144,153 @@ static bool alpc_port_init( struct object *obj, const void *init_data )
      port->type        = data->type;
      port->flags       = data->flags;
      port->max_msg_len = data->max_msg_len;
@@ -281,7 +273,7 @@ index 50449e5b..33f838cd 100644
  DECL_HANDLER(alpc_create_port)
  {
      struct alpc_port *alpc_port;
-@@ -138,6 +295,273 @@ DECL_HANDLER(alpc_create_port)
+@@ -138,6 +305,273 @@ DECL_HANDLER(alpc_create_port)
          reply->handle = alloc_handle( current->process, alpc_port, ALPC_PORT_ALL_ACCESS, params.attr );
          release_object( alpc_port );
      }
@@ -298,8 +290,8 @@ index 50449e5b..33f838cd 100644
 +    data_size_t size;
 +    if (!get_req_object_attributes( &params )) return;
 +    data = get_req_data_after_objattr( &params, &size );
- 
 +
+ 
 +    if (!(conn = open_named_object( &params )))
 +    {
 +        if (params.root) release_object( params.root );
