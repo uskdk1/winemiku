@@ -73,8 +73,13 @@ NET.Native.Framework.2.2, NET.Native.Runtime.2.2. 0017 로 .NET Native 런타임
 시험(2026-12-16): wine-uwp 트리(11.22)에 우리 패치 0001~0016 을 얹은 빌드에서 계산기(우리 Wayland 드라이버)와
 카카오톡(네트워크 격리 복사본, 로그인 창)이 둘 다 정상. 0015·0005 만 손으로 합쳤다. → "우리 패치를 wine-uwp 위로" 방향이 된다.
 
-- [ ] winemiku 의 Wine 기반을 wine-uwp 트리로 바꾸기: flake 빌드(지금은 nixpkgs staging 11.21 + 모듈만 빌드), wine-staging 없이도
-      되는지(우리 패치가 staging 에 기대는 곳), 0017·0018·`wm-appx` 를 wine-uwp 쪽 구현으로 정리 (0017 은 wine-uwp 도 같은 수정)
+11.23 통합(2026-12-16, 로컬 `~/src/wine-123/tree` 태그 `winemiku-11.23`): 11.23 원본 → staging 11.23 → wine-uwp(충돌은 staging 우선,
+단 `dcomp` 모듈과 `dxgi` CreateSwapChainForComposition 은 wine-uwp: staging dcomp 엔 `DllGetActivationFactory` 가 없음)
+→ winemiku 0001~0016. 계산기·카카오톡(격리 복사본) 정상.
+
+- [ ] 이 통합을 flake 로: 패치 묶음(staging 위 wine-uwp 차이, winemiku 차이)을 뽑아 nixpkgs 11.23 staging 위에 전체 빌드, CI·cachix
+- [ ] 0017·0018·`wm-appx` 를 wine-uwp 쪽 구현으로 정리 (0017 은 wine-uwp 도 같은 수정, 정체성 환경 변수 이름 `WINE_UWP_PACKAGE_*`)
+- [ ] 실제 niri 화면에서 계산기·카카오톡·LINE·FL Studio 확인 (지금까지는 화면 없는 sway)
 - [ ] 우리 0005 토스트 알림을 `wpnapps` 에서 빼서 wine-uwp 처럼 별도 DLL(`windows.ui.notifications`)로 옮기기.
       내장 `wpnapps` 가 클래스를 등록하면 Windows 진짜 `wpnapps` 의 클래스(`ScheduledToastNotification`)까지 가로채 Solitaire 가 멈춘다.
       wine-uwp 트리 시험 빌드(`~/src/wine-uwp/wine-11.22`, 브랜치 winemiku)에서는 일단 우리 쪽을 유지함
