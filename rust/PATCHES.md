@@ -74,6 +74,9 @@
      - 구멍(punch-through): `view_holes`(서버의 보이는 영역 → 부모 표면 좌표, 최상위·자식 client 로 자르고 빈 사각형 버림, 창당 32·전체 256 초과는 경계 사각형), `Consumer::commit_holes`(붙어 있고 보이는 view 만 모음, 버전 관리), `holes_applied`(모르는 버전은 반영으로 치지 않음).
      - **검증**: `wm-rust-test` (`frames::tests` 30여 개, 팝업 배치·쌓기·ARGB 형식: FFI 구조체 크기, 링·토큰, 캐시, 독 값·경계값 1천여 조합의 배치 불변식), 중첩 niri 에서 시험 프로그램·교보eBook.
   9. **크기 고정 판정 (`policy.rs`, `patches/0010-winewayland-window.patch`)**: `decide_window_resizeable(style, has_owner)` — 테두리 없는 창의 `WS_MAXIMIZEBOX` 는 owner 가 없을 때만 크기 조절 가능. 교보eBook 로그인 창(WinForms 테두리 없는 owned 폼)이 타일로 늘어나던 문제. 테스트 `owned_borderless_dialog_keeps_its_size`.
+  10. **끌어 놓기 (`dnd.rs`, `patches/0017-winewayland-drag-drop.patch`)**:
+     - `text/uri-list` → 이 컴퓨터의 Unix 경로 목록(`winewayland_dnd_uri_list_paths`, NUL 로 끝나는 경로를 이어 씀, 출력 버퍼는 입력 크기 + 1 이면 충분), Win32 대상에게 허락할 효과(`winewayland_dnd_allowed_effects`: 복사 우선), 대상 효과 → Wayland action 하나(`winewayland_dnd_action_for_effect`, `set_actions(a, a)` 가 늘 유효), 드롭 뒤 `finish` 여부(`winewayland_dnd_should_finish`). C 는 파이프 읽기, DOS 경로 변환·`DROPFILES` 조립, user32 드롭 호출, Wayland 요청만 한다.
+     - **검증**: `wm-rust-test` (`dnd::tests` 15개: URI 꼴·호스트·`%` 처리·NUL, FFI 버퍼 크기, 모든 효과×소스 조합의 action 유효성, 프로토콜이 허락하는 경우에만 `finish`), 카카오톡 파일 드롭.
 - **다음 개선·검토 메모**
   - `compositor_fullscreen`이 앱의 일시적 크기 변경으로 조기 해제되는 현상(`window.c` 기존 동작)과 `wayland_learn_work_area()`의 `rcWork` 바 위치 추측 한계는 별도 커밋으로 개선 예정.
   - 배포(CI/Cachix) 연결 시 `wiku/lib/mkWine.nix`에 `moduleAttrs ? (_: { })` 옵션 추가 필요.

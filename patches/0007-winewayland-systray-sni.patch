@@ -75,21 +75,64 @@ index d9378fe..0ca88d3 100644
  };
  
 diff --git a/dlls/winewayland.drv/wayland.c b/dlls/winewayland.drv/wayland.c
-index 118ee2d..f88c640 100644
+index 118ee2d..3d591cd 100644
 --- a/dlls/winewayland.drv/wayland.c
 +++ b/dlls/winewayland.drv/wayland.c
-@@ -184,6 +184,11 @@ static void registry_handle_global(void *data, struct wl_registry *registry,
+@@ -90,6 +90,20 @@ static const struct wl_seat_listener seat_listener =
+  *          Registry handling
+  */
+ 
++/* The data device (and, in particular, drag-and-drop) is per-process: the
++ * compositor only ever sends wl_data_device.enter for a surface to the
++ * client connection that owns that surface, so every process that can
++ * create windows needs its own wl_data_device, not just whichever process
++ * happens to host the shared clipboard-sync window. Call this whenever
++ * either half of what it needs (the seat, or a data-device protocol) shows
++ * up; it no-ops until both are present. */
++static void maybe_init_data_device(void)
++{
++    if (!process_wayland.seat.wl_seat) return;
++    if (!process_wayland.wl_data_device_manager && !process_wayland.zwlr_data_control_manager_v1) return;
++    wayland_data_device_init();
++}
++
+ static void registry_handle_global(void *data, struct wl_registry *registry,
+                                    uint32_t id, const char *interface,
+                                    uint32_t version)
+@@ -146,12 +160,7 @@ static void registry_handle_global(void *data, struct wl_registry *registry,
+         wl_seat_add_listener(seat->wl_seat, &seat_listener, NULL);
+         pthread_mutex_unlock(&seat->mutex);
+         if (process_wayland.zwp_text_input_manager_v3) wayland_text_input_init();
+-        /* Recreate the data device for the new seat. */
+-        if (process_wayland.data_device.zwlr_data_control_device_v1 ||
+-            process_wayland.data_device.wl_data_device)
+-        {
+-            wayland_data_device_init();
+-        }
++        maybe_init_data_device();
+     }
+     else if (strcmp(interface, "wp_viewporter") == 0)
+     {
+@@ -183,11 +192,18 @@ static void registry_handle_global(void *data, struct wl_registry *registry,
+     {
          process_wayland.zwlr_data_control_manager_v1 =
              wl_registry_bind(registry, id, &zwlr_data_control_manager_v1_interface, 1);
-     }
++        maybe_init_data_device();
++    }
 +    else if (strcmp(interface, "zwlr_layer_shell_v1") == 0)
 +    {
 +        process_wayland.zwlr_layer_shell_v1 =
 +            wl_registry_bind(registry, id, &zwlr_layer_shell_v1_interface, min(version, 4));
-+    }
+     }
      else if (strcmp(interface, "wl_data_device_manager") == 0)
      {
          process_wayland.wl_data_device_manager =
+-            wl_registry_bind(registry, id, &wl_data_device_manager_interface, 2);
++            wl_registry_bind(registry, id, &wl_data_device_manager_interface, min(version, 3));
++        maybe_init_data_device();
+     }
+     else if (strcmp(interface, "xdg_toplevel_icon_manager_v1") == 0)
+     {
 diff --git a/dlls/winewayland.drv/wayland_systray.c b/dlls/winewayland.drv/wayland_systray.c
 new file mode 100644
 index 0000000..e5cd6cd

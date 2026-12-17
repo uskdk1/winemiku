@@ -24,6 +24,7 @@
 | [0014](#0014-gdiplus) | gdiplus (`brush.c`, `graphics.c`) | 선형 그라데이션 회전 구현·경계 색 감김, 경로 그라데이션 브러시 변환 |
 | [0015](#0015-winewayland-hwnd-frames) | wineserver (`window.c`, 프로토콜), win32u (`dce.c`), winewayland.drv (`hwnd_frames.c`), `gdi_driver.h`, `hwnd_dmabuf.h` | 다른 프로세스의 최상위 창 아래에 있는 창, 다른 프로세스 창이 owner 인 팝업에 그린 GDI 그림 표시 (GE-Proton wineland 구조) |
 | [0016](#0016-win32u-bitmap-sfnt-outline-metrics) | win32u (`font.c`, `freetype.c`, `ntgdi_private.h`) | 비트맵 strike 만 있는 sfnt 폰트(CBDT 컬러 이모지)도 `GetOutlineTextMetrics` 가 값을 돌려줌 (LINE 채팅창 크래시) |
+| [0017](#0017-winewayland-drag-drop) | winewayland.drv (`wayland_data_device.c`; `wayland.c` 는 0007, `waylanddrv.h`·`window.c`·`winewayland_rs.h` 는 0010) | 다른 Wayland 앱에서 Wine 창으로 파일·글자 끌어 놓기 (OLE `IDropTarget`, `WM_DROPFILES`) |
 | [dxvk 0001](#dxvk-0001-d3d11-auto-generate-mips) | DXVK d3d11 | 큰 이미지를 작게 그릴 때 숨은 mipmap |
 
 ---
@@ -264,6 +265,24 @@ Windows의 UAC는 일반 실행 토큰에서 Administrators를 deny-only로 바�
 - `font.c`: 이름 오프셋을 채우는 코드를 `copy_outline_text_metrics` 로 빼서 두 경로가 함께 쓴다. `font_GetOutlineTextMetrics` 는 scalable 이 아니면 바로 0 을 돌려주던 것을 새 훅을 먼저 시도하도록 바꿨다. .fon 같은 비-sfnt 비트맵 폰트는 전과 같이 0.
 
 **확인**: 같은 조건의 시험 프로그램(`GetOutlineTextMetricsW` 로 `Noto Color Emoji`·Tahoma·Malgun Gothic·Arimo)에서 이모지가 `size=0` → `size=350`(이름 오프셋 232/282/266/316, 모두 짝수), 나머지 폰트는 그대로. LINE 26.7 채팅창을 열어도 더 이상 죽지 않는다. 로그는 `WINEDEBUG=+font`.
+
+---
+
+## 0017 winewayland-drag-drop
+
+**문제**: 파일 관리자에서 파일을 카카오톡 채팅창으로 끌어다 놓아도 아무 일도 없다.
+
+**원인**: winewayland 는 `wl_data_device` 를 클립보드 동기화에만 썼고 `enter`/`motion`/`drop` 은 빈 함수였다. 장치도 클립보드 창이 있는 프로세스(explorer)에만 만들었는데, 컴포지터는 드래그 `enter` 를 그 표면을 가진 연결에만 보내므로 앱 프로세스는 드래그를 알 수 없었다.
+
+**수정**:
+- 모든 프로세스에 `wl_data_device` 를 만들고(`wayland.c`, `maybe_init_data_device`), `wl_data_device_manager` 를 v3 까지 바인딩한다. 클립보드 동기화는 전처럼 클립보드 창 프로세스만 한다: `zwlr_data_control` 장치는 그 프로세스에서만 만들고, 다른 프로세스의 selection offer 는 버린다. 두 프로토콜이 함께 쓰이므로 `struct wayland_data_device` 의 union 을 풀고 offer 마다 어느 프로토콜 것인지 기록한다.
+- 이벤트 스레드: `enter` 때 데이터를 한 번 읽는다. `text/uri-list` 의 이 컴퓨터 파일은 `CF_HDROP`, 파일이 없으면(브라우저 링크·글자) `text/plain;charset=utf-8` 을 `CF_UNICODETEXT` 로. 둘 다 주지 않는다(채팅창이 파일 대신 경로 글자를 붙여 넣음). 소스가 2초 안에 다 쓰지 않으면 포기한다. 그다음 드래그가 지나는 창에 `WM_WAYLAND_DND` 를 보낸다(움직임은 대기 중인 것이 없을 때만).
+- 창 스레드: winex11 처럼 user32 의 `WINE_DRAG_DROP_ENTER/DRAG/DROP/LEAVE` 를 불러 OLE `IDropTarget`(없으면 `WM_DROPFILES`)에 묻고, 답에 따라 `wl_data_offer.accept`·`set_actions` 를 보낸다. user32 는 새 대상의 `DragEnter` 답을 돌려주지 않아 첫 호출이 늘 거절이므로 거절이면 한 번 더 묻는다(`DragOver`). 드롭 직전에도 놓는 자리에서 한 번 더 물어 효과를 갱신한다. 드래그 상태는 `dnd_mutex` 와 세대 번호로 두 스레드가 나눠 쓰고, user32 를 부르는 동안은 잠금을 푼다.
+- 판정은 `winewayland-rs` `dnd.rs`: URI 해석(`%XX`, `file:///`·`file://localhost/`·`file://<호스트>/`·`file:/`, NUL 이 든 경로 버림), Win32 대상에게는 복사만 허락(이동을 주면 파일 관리자가 원본을 지울 수 있음), 효과 → Wayland action 하나, `finish` 여부(v3·받아들임·copy 또는 move 일 때만 보낼 수 있고, 복사는 대상 효과와 상관없이 보냄: 카카오톡은 파일을 첨부하고도 `DROPEFFECT_NONE` 을 돌려줌).
+- `wl_data_offer` 리스너에 v3 이벤트(`source_actions`, `action`)를 더했다. 없으면 v3 로 바인딩한 순간 첫 드래그에서 libwayland 가 abort 한다. 서버가 v1 이면 `wl_data_device.release` 대신 `destroy`.
+- Wine 창에서 밖으로 끌어내기(Wine 이 소스)는 아직 없다.
+
+**확인·끄기**: `WINEDEBUG=+dnd`. 카카오톡(실사용 prefix, niri)에서 파일 관리자의 파일을 채팅창에 놓아 첨부됨, 클립보드 양방향 복사·붙여넣기 그대로.
 
 ---
 

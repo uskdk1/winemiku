@@ -8,6 +8,7 @@
 - [ ] **niri 에서 창 전체 투명도가 안 됨.** niri 26.04 에 `wp_alpha_modifier_v1` 이 없어 `SetLayeredWindowAttributes(LWA_ALPHA)` 가 무시된다.
 - [ ] **다른 프로세스의 OpenGL 자식 창이 안 보임.** 시험 프로그램에서만 봤고 원인은 보지 않았다 (시험 프로그램 문제일 수도 있다).
 - [ ] 개발 런타임의 FL Studio(`daw` prefix)가 체험판 안내를 띄움. 원래 등록해 둔 상태였는지 확인.
+- [ ] **Wine 창에서 밖으로 끌어내기.** 0017 은 들어오는 방향만 한다. ole32 `DoDragDrop` 을 `wl_data_source` + `start_drag` 로 넘겨야 한다 (같은 프로세스가 소스·대상이면 이벤트 스레드가 파이프를 기다리다 막히지 않게 할 것). 들어오는 쪽도 지금은 파일·글자만, 이미지(`image/png`)는 안 받음.
 
 ## Rust 로 옮길 것 (판단은 Rust, C 는 입력 수집과 호출만)
 
