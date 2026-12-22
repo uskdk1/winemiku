@@ -153,7 +153,7 @@ index 16493b6..39b45c7 100644
  extern BOOL client_surface_get_size( struct client_surface *surface, SIZE *virtual_size, SIZE *monitor_size );
  extern void use_window_client_surface( struct client_surface *surface, BOOL use );
 diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
-index 3b804d5..2185beb 100644
+index c20412e..0bdd143 100644
 --- a/dlls/win32u/window.c
 +++ b/dlls/win32u/window.c
 @@ -24,6 +24,8 @@
@@ -413,3 +413,41 @@ index 3b804d5..2185beb 100644
      }
  
      return ret;
+@@ -2910,7 +3102,9 @@ HWND WINAPI NtUserWindowFromPoint( LONG x, LONG y )
+ {
+     POINT pt = { .x = x, .y = y };
+     INT hittest;
+-    return window_from_point( 0, pt, &hittest, TRUE );
++    HWND ret = window_from_point( 0, pt, &hittest, TRUE );
++    if (ret == get_desktop_window()) return 0;
++    return ret;
+ }
+ 
+ /*******************************************************************
+@@ -3255,6 +3449,13 @@ static BOOL set_window_placement( HWND hwnd, const WINDOWPLACEMENT *wndpl, UINT
+     WINDOWPLACEMENT wp = *wndpl;
+     DWORD style;
+ 
++    /* (-1,-1) is what GetWindowPlacement returns for a position that was
++     * never set; passing it back (as Qt does on every maximize) must not
++     * move the window, else a maximized window gets moved to 0,0 and its
++     * frame no longer hangs over the work area edges. */
++    if ((flags & PLACE_MIN) && empty_point( wp.ptMinPosition )) flags &= ~PLACE_MIN;
++    if ((flags & PLACE_MAX) && empty_point( wp.ptMaxPosition )) flags &= ~PLACE_MAX;
++
+     if (flags & PLACE_MIN) make_point_onscreen( &wp.ptMinPosition );
+     if (flags & PLACE_MAX) make_point_onscreen( &wp.ptMaxPosition );
+     if (flags & PLACE_RECT) make_rect_onscreen( &wp.rcNormalPosition );
+@@ -3889,7 +4090,11 @@ static UINT calc_ncsize( WINDOWPOS *winpos, const struct window_rects *old_rects
+ 
+         wvr_flags |= send_message( winpos->hwnd, WM_NCCALCSIZE, TRUE, (LPARAM)&params );
+ 
+-        new_rects->client = params.rgrc[0];
++        if (is_iconic( winpos->hwnd ))
++            SetRect( &new_rects->client, new_rects->window.left, new_rects->window.top,
++                     new_rects->window.left, new_rects->window.top );
++        else
++            new_rects->client = params.rgrc[0];
+ 
+         TRACE( "hwnd %p old win %s old client %s new win %s new client %s\n", winpos->hwnd,
+                wine_dbgstr_rect(&old_rects->window), wine_dbgstr_rect(&old_rects->client),

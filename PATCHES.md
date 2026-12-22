@@ -1,7 +1,8 @@
 # 패치 설명
 
 `patches/*.patch`는 Wine(wine-staging), `patches/dxvk/*.patch`는 DXVK에 얹는다. 이름순으로 적용한다.
-`winewayland.drv`와 `wpnapps`의 Linux 통신(D-Bus) 및 창 정책·상태 머신 본체는 `rust/` 워크스페이스에 있으며, 세부 설계·FFI 경계는 [rust/PATCHES.md](rust/PATCHES.md)와 [rust/README.md](rust/README.md)에 정리한다.
+Wine 파일 하나는 패치 하나에만 속하고, 번호 사이의 빈자리는 합쳐진 패치다. 뽑는 방법은 [README](README.md#패치-작업)의 `wm-patch`.
+`winewayland.drv`와 `wpnapps`의 Linux 통신(D-Bus) 및 창 정책·상태 머신 본체는 `rust/crates/`의 `winewayland-rs`, `wpnapps-rs`에 있다. 각 패치 절의 **Rust** 항목에서 설명하고, 공통 규약(FFI, 소유권)은 [rust/README.md](rust/README.md)에 있다.
 마지막 절은 패치가 아니라 prefix에 넣는 레지스트리·폰트 설명이다.
 
 각 패치마다 **문제**, **원인**, **수정**, **확인·끄기** 순서로 적는다. 로그는 `WINEDEBUG=<채널> wm-run app.exe`.
@@ -11,15 +12,13 @@
 | [0001](#0001-uac-normal-user) | ntdll, shell32, server | 일반 실행을 앱에 "관리자 아님"으로 보고 |
 | [0002](#0002-wintrust-builtin-signature) | wintrust | 내장 DLL에 가짜 "Microsoft Windows" 서명 |
 | [0003](#0003-gdi32-setbkmode-invalid) | gdi32 | `SetBkMode`에 이상한 값을 주면 투명으로 |
-| [0004](#0004-win32u-placement-unset-pos) | win32u | `SetWindowPlacement`의 (-1,-1) 위치는 "지정 안 함" |
 | [0005](#0005-wpnapps-freedesktop-notifications) | wpnapps | WinRT Toast 알림(`XmlDocument`·`ToastNotification`) + `wpnapps-rs` D-Bus(`zbus`) 어댑터 |
 | [0006](#0006-winewayland-display) | winewayland.drv (`display.c`) | 최대화 크기에서 작업 영역(`rcWork`) 학습, 단일 모드 출력 `DM_POSITION` 보존 |
 | [0007](#0007-winewayland-systray-sni) | winewayland.drv (`wayland_systray.c` 등) | 트레이 아이콘 SNI(`winewayland-rs` `zbus`) 어댑터 및 `wlr-layer-shell` 등록 |
 | [0008](#0008-winewayland-surface) | winewayland.drv (`wayland_surface.c`) | layer-shell 트레이 메뉴/캐처, 알림 팝업 오버레이 레이어, subsurface 재부착·커서 상속, 미매핑 커밋 방지, geometry, configure 상태·ack 판정·size-limits 는 `winewayland-rs` |
 | [0009](#0009-winewayland-pointer) | winewayland.drv (`wayland_pointer.c`) | 전체 화면 `ClipCursor` 완화, 컴포지터 그랩 버튼 해제, 트레이 메뉴 캐처 포인터 처리 |
 | [0010](#0010-winewayland-window) | winewayland.drv (`window.c`, `waylanddrv.h`) | `winewayland-rs` 창 정책·configure 상태 머신·크기 제한 어댑터, 그랩 헬퍼, 빈 창·팝업 owner, 알림 팝업 오버레이·최소화 창 미매핑 |
-| [0011](#0011-win32u-window-from-point-iconic-client) | win32u (`window.c`) | `WindowFromPoint` 데스크톱 폴백 NULL 반환, 최소화(`WS_MINIMIZE`) 창 client rect 비움 |
-| [0012](#0012-win32u-vulkan-present) | win32u (`vulkan.c`, `window.c`) | 빈/숨긴 창 Vulkan present 생략(fence 시그널), 숨기기 전 진행 중 present 대기 (DXVK FIFO 멈춤 방지) |
+| [0012](#0012-win32u-window-vulkan) | win32u (`window.c`, `vulkan.c`) | (-1,-1) 창 위치는 "지정 안 함", `WindowFromPoint` 데스크톱 폴백 NULL, 최소화 창 client rect 비움, 빈/숨긴 창 Vulkan present 생략과 숨기기 전 대기 (DXVK 멈춤 방지) |
 | [0013](#0013-uiautomationcore-pattern-properties) | uiautomationcore (`uia_client.c`, `uia_com_client.c`, `uia_ids.c`) | `ValuePattern`·`LegacyIAccessible` 문자열 프로퍼티 및 `GetCurrentPropertyValue` 지원 |
 | [0014](#0014-gdiplus) | gdiplus (`brush.c`, `graphics.c`) | 선형 그라데이션 회전 구현·경계 색 감김, 경로 그라데이션 브러시 변환 |
 | [0015](#0015-winewayland-hwnd-frames) | wineserver (`window.c`, 프로토콜), win32u (`dce.c`), winewayland.drv (`hwnd_frames.c`), `gdi_driver.h`, `hwnd_dmabuf.h` | 다른 프로세스의 최상위 창 아래에 있는 창, 다른 프로세스 창이 owner 인 팝업에 그린 GDI 그림 표시 (GE-Proton wineland 구조) |
@@ -61,21 +60,15 @@ Windows의 UAC는 일반 실행 토큰에서 Administrators를 deny-only로 바�
 
 ---
 
-## 0004 win32u-placement-unset-pos
-
-**문제**: `SetWindowPlacement`에 `(-1, -1)`을 넘겨 "위치 지정 안 함"을 의도한 창이 화면 밖으로 이동한다.
-
-**수정** (`dlls/win32u/window.c`): `(-1, -1)` 위치를 미지정으로 취급한다.
-
----
-
 ## 0005 wpnapps-freedesktop-notifications
 
 **문제**: LINE 등 Windows 10/11 WinRT Toast 알림 API를 쓰는 앱에서 데스크톱 알림이 뜨지 않는다.
 
-**수정** (`dlls/wpnapps/*`, `rust/crates/wpnapps-rs/` — 상세는 [rust/PATCHES.md](rust/PATCHES.md#wpnapps-rs) 참고)
+**수정** (`dlls/wpnapps/*`, `rust/crates/wpnapps-rs/`)
 - `wpnapps.dll`에 `Windows.Data.Xml.Dom.XmlDocument`와 `ToastNotification`/`IToastNotifier::Show`를 구현하고 STA `HWND_MESSAGE` 디스패치로 `Activated`/`Dismissed` 및 `INotificationActivationCallback::Activate`를 연결한다.
 - `unixlib.c`는 `libwpnapps_rs.a`(`zbus 5`) 정적 라이브러리 호출만 담당하는 얇은 C 어댑터로, `libdbus` 동적 의존성이 없다.
+
+**Rust** (`wpnapps-rs`): 알림 보내기·닫기·이벤트 기다리기. 백그라운드 스레드가 `ActionInvoked`/`NotificationClosed` 를 구독해 64개짜리 이벤트 큐(`wine-ffi` `EventQueue`)에 넣고, 연결이 끊기면 다시 연결한다.
 
 **확인**: `WINEDEBUG=+wpnapps`에서 `Notify ... id=N`, 클릭 시 `ActionInvoked` → `INotificationActivationCallback::Activate returned 0`.
 
@@ -97,9 +90,11 @@ Windows의 UAC는 일반 실행 토큰에서 Administrators를 deny-only로 바�
 
 **문제**: Wayland에는 XEmbed 트레이가 없어 카카오톡·LINE처럼 트레이로 숨는 앱의 아이콘이 보이지 않는다.
 
-**수정** (`dlls/winewayland.drv/wayland_systray.c`, `Makefile.in`, `dllmain.c`, `unixlib.h`, `wayland.c`, `waylanddrv_main.c`, `wlr-layer-shell-unstable-v1.xml`, `rust/crates/winewayland-rs/src/systray.rs` — 상세는 [rust/PATCHES.md](rust/PATCHES.md#winewayland-rs) 참고)
+**수정** (`dlls/winewayland.drv/wayland_systray.c`, `Makefile.in`, `dllmain.c`, `unixlib.h`, `wayland.c`, `waylanddrv_main.c`, `wlr-layer-shell-unstable-v1.xml`, `rust/crates/winewayland-rs/src/systray.rs`)
 - `explorer.exe`가 받는 `Shell_NotifyIcon`을 `libwinewayland_rs.a`(`zbus 5`)를 통해 `org.kde.StatusNotifierItem` D-Bus 객체로 발행한다 (`libdbus` 의존성 없음).
 - `wayland_systray.c`는 `HICON` → ARGB32 변환과 TEB가 필요한 `NtUser*` 클릭 전달·데스크톱 메뉴 좌표 기록·창 생존 확인만 담당한다.
+
+**Rust** (`systray.rs`): 아이콘마다 따로 세션 버스에 연결한다(`org.kde.StatusNotifierItem-<pid>-<n>`). `StatusNotifierWatcher` 가 다시 뜨면 자동으로 다시 등록한다. `ClickTracker` 가 50ms 안의 중복 클릭을 버리고 더블클릭을 알아낸다. `NtUser*` 호출은 TEB 가 있는 Wine systray 스레드에서만 한다.
 
 **확인·끄기**: `WINEDEBUG=+systray`, 끄기 `WINE_WAYLAND_SNI=0`.
 
@@ -139,8 +134,8 @@ Windows의 UAC는 일반 실행 토큰에서 Administrators를 deny-only로 바�
 
 **문제**: 팝업/그림자/장식 창의 managed 오판, 0×0 빈 창(Delphi `TApplication`) 매핑, owner 없는 팝업의 독립 창화, 앱 자체 드래그 이동, 크기·전체화면·최대화·리사이즈 configure 상태 전이 충돌, 카카오톡 알림 팝업의 타일링·포커스 탈취와 겹친 알림의 잘못된 부착, 트레이로 숨긴 창이 `SW_SHOWMINNOACTIVE`로 다시 튀어나옴, 트레이에서 다시 연 창의 최소 크기 소실.
 
-**수정** (`dlls/winewayland.drv/window.c`, `waylanddrv.h`, `winewayland_rs.h`, `rust/crates/winewayland-rs/src/{geom,policy,window_state,toplevel,owner}.rs` — 상세는 [rust/PATCHES.md](rust/PATCHES.md#winewayland-rs) 참고)
-- `winewayland-rs` 의 C 선언(함수·구조체·상수)은 `winewayland_rs.h` 한 곳에 둔다. 다른 패치가 쓰는 SNI·frames 선언도 여기 있다. 사각형은 `struct wayland_rs_rect` 하나다.
+**수정** (`dlls/winewayland.drv/window.c`, `waylanddrv.h`, `winewayland_rs.h`, `rust/crates/winewayland-rs/src/{geom,policy,window_state,toplevel,owner}.rs`)
+- `winewayland-rs` 의 C 선언(함수·구조체·상수)은 `winewayland_rs.h` 한 곳에 둔다. 다른 패치가 쓰는 SNI·frames 선언도 여기 있다. 사각형은 `struct wayland_rs_rect` 하나다. FFI 함수·`repr(C)` 구조체·상수를 바꾸면 이 헤더도 같이 고친다. 상수는 `c_consts_tests.rs` 가 개발 트리의 헤더와 대조한다 (트리가 없으면 건너뜀). 함수와 구조체는 대조하지 못한다.
 - `managed`/`resizeable`, 팝업 부착(`can_attach_popup_to_toplevel`: 관리 창에만), 독립 오버레이 팝업 판정, 최소화 창 미매핑(`should_skip_minimized_map`)은 `winewayland-rs` 정책 함수를 부른다.
 - `wayland_configure_window`는 입력을 모아 `WinState` 상태 머신(`winewayland_win_state_on_configure`)의 결정을 적용한다. configure 상태·컴포지터 전체화면·최소 추적 크기·크기 제한 캐시의 원본은 `WinState`(`wayland_surface` 소유)이고 C에는 복사본을 두지 않는다. 결정 실패 시에도 configure 크기로 리사이즈 후 ack, 배리어 이후 크기 불변 ack는 `processing` 의 serial 이 배리어를 낸 configure 와 같을 때만.
 - `SC_MOVE`/`SC_SIZE`/앱 드래그 이동을 `wayland_start_compositor_grab()` 헬퍼로 통합한다.
@@ -149,13 +144,22 @@ Windows의 UAC는 일반 실행 토큰에서 Administrators를 deny-only로 바�
 - 크기 고정 판정(`decide_window_resizeable`): 테두리 없는 창의 `WS_MAXIMIZEBOX` 는 owner 가 없을 때만(FL Studio 메인 창) 크기 조절 가능으로 본다. owner 가 있는 테두리 없는 창은 대화상자라 min=max 로 크기를 고정한다. WinForms `FormBorderStyle.None` 폼은 `MaximizeBox` 기본값 때문에 이 비트가 남아, 교보eBook 로그인 창(둥근 창 영역)이 niri 타일로 늘어나 영역 밖이 드러나고 웹뷰가 잘렸다.
 - `WM_WAYLAND_FRAMES_WAKE`·`wayland_window_config.client_rect`(0015 가 씀), 창 이동·숨김·파괴 때 `wayland_frames_window_changed`/`_destroyed` 호출.
 
+**Rust**
+- `policy.rs`: `managed`·크기 조절 가능 여부, 표면 역할과 클릭 통과(`decide_surface`), 독립 알림 팝업·그림자 창·호스팅 팝업 판정. 트레이 메뉴 위치는 읽으면 사라지는 값이라 `wants_tray_menu_pos` 가 참일 때만 C 가 읽어 넘긴다.
+- `window_state.rs` (`WinState`): configure 상태는 pending → requested → processing → current 네 단계이고, ack 할 것은 처리된 것 → 첫 configure → 현재 값 순서로 고른다(`ack_for_commit`). `win_data_mutex` 아래에서만 접근한다. `SetRawWindowPos` 는 명령 묶음 마지막의 배리어 명령이고, `AfterSetRawWindowPos` 는 판정만 한다(값을 옮기면 C 가 ack 를 보내지 않게 된다). 창 설정은 보관하지 않고 configure 때 인자로 받는다. 전체 화면 configure 는 항상 호환으로 본다. 아직 보낸 적 없는 크기 제한은 `None`.
+- `geom.rs`: 모니터 안으로 맞추기, 오버레이 앵커·마진. `map_rect_to_surface` 는 C 처럼 변마다 반올림한다 (분수 배율에서 1px 차이).
+- `toplevel.rs`: 최대화·전체 화면 판정, 상태 해제·설정 순서, configure 뒤 최대화 스타일 맞춤. `owner.rs`: owner 와 팝업을 붙일 창 고르기, 앱 자체 드래그 판정.
+
 **확인**: `wm-rust-test` (`scenario_*`, `role_cleared_resets_everything`, `ack_for_commit_picks_processed_then_initial_then_current` 등).
 
 ---
 
-## 0011 win32u-window-from-point-iconic-client
+## 0012 win32u-window-vulkan
+
+### 창 위치·client rect (`dlls/win32u/window.c`)
 
 **문제**
+- `SetWindowPlacement`에 `(-1, -1)`을 넘겨 "위치 지정 안 함"을 의도한 창이 화면 밖으로 이동한다.
 - 카카오톡 "전체화면에서 알림받기"를 끈 상태에서 화면 전체를 덮는 창이 없는데도 알림 팝업·알림음이 울리지 않는다.
 - 트레이로 숨긴 창에 `SW_SHOWMINNOACTIVE`가 호출될 때 최소화(`WS_MINIMIZE`) 상태인데도 non-empty client rect가 남아 DXVK가 숨은 창에 계속 present를 시도한다.
 
@@ -163,13 +167,12 @@ Windows의 UAC는 일반 실행 토큰에서 Administrators를 deny-only로 바�
 - `NtUserWindowFromPoint`가 빈 데스크톱 좌표에서 `NULL` 대신 데스크톱 HWND를 반환해, 앱이 화면 네 모서리를 검사할 때 데스크톱 창을 전체화면 창으로 오판한다(MSDN 명세상 창이 없으면 `NULL`).
 - Windows에서는 최소화(`WS_MINIMIZE`) 창의 `GetClientRect`가 빈 `0×0` 사각형이지만, Wine `calc_ncsize`는 `WM_NCCALCSIZE` 결과를 그대로 유지한다.
 
-**수정** (`dlls/win32u/window.c`)
+**수정**
+- `set_window_placement`: `(-1, -1)` 위치를 미지정으로 취급한다.
 - `NtUserWindowFromPoint`: `window_from_point()`가 데스크톱 창으로 폴백하면 `0`(`NULL`)을 반환한다.
 - `calc_ncsize`: `is_iconic(winpos->hwnd)`이면 `new_rects->client`를 `{left, top, left, top}`(`0×0`)으로 설정한다.
 
----
-
-## 0012 win32u-vulkan-present
+### Vulkan present
 
 **문제**
 - 최소화(`0×0`) 창에서 DXVK(`VK_KHR_swapchain_maintenance1`)가 present할 때 present fence가 시그널되지 않아, 트레이에서 다시 열면 렌더 스레드가 `vkWaitForFences`에서 멈춘다.
@@ -234,10 +237,17 @@ Windows의 UAC는 일반 실행 토큰에서 Administrators를 deny-only로 바�
 - `dlls/win32u/dce.c`: 최상위 창이 다른 프로세스인 창의 client DC 에 드라이버가 표면을 준다 (`window_surface_set_foreign_provider`, window DC 는 제외). `window_surface_register_foreign` 으로 그 표면을 idle flush 목록에 넣어, 수신자가 슬롯을 늦게 돌려줘 못 보낸 프레임을 다시 보낸다.
 - `hwnd_frames.c` 생산자: 창마다 공유 메모리 슬롯 3개, 설명자와 슬롯 fd 를 `SCM_RIGHTS` 로 보내고 최상위 창을 깨운다 (`WM_WAYLAND_FRAMES_WAKE`). 크기가 바뀌면 새 표면(새 생산자 id·세대)을 만든다.
 - `hwnd_frames.c` 수신자: 깨우거나 최상위 창이 reconfigure 할 때 서버 목록을 받아 창마다 입력을 받지 않는 `wl_subsurface`(+ viewport)에 슬롯을 `wl_shm` 버퍼로 얹고, 컴포지터가 놓으면 슬롯을 돌려준다. 붙이기 전에 밀린 프레임은 DROPPED, 사라진 창은 ORPHANED 로 돌려준다.
-- 판정은 `winewayland-rs` `frames.rs` ([rust/PATCHES.md](rust/PATCHES.md)). C 는 소켓·section·Wayland 호출만 한다.
+- 판정은 `winewayland-rs` `frames.rs` (아래 **Rust**). C 는 소켓·section·Wayland 호출만 한다.
 - **punch-through** (`window_surface.c`, `hwnd_frames.c`, `window.c`·`waylanddrv.h` 는 0010): view 의 `wl_subsurface` 는 부모 표면 **아래**에 `place_below` 로 둔다. 서버가 `hwnd_dmabuf_get_visible_region`(protocol 974)으로 준 창의 보이는 영역(형제 가림·최상위 client 기준)을 `frames.rs` `view_holes` 가 부모 표면 좌표 구멍으로 바꾸고, 부모의 window surface flush 가 그 구멍을 ARGB 투명(0)으로 뚫는다. 창 표면 버퍼는 늘 ARGB 이고(XRGB 로 첫 커밋을 한 표면이 나중에 ARGB 로 바뀌면 niri 가 그 아래 창을 계속 안 그린다), 불투명 영역은 `wl_surface.set_opaque_region`(표면 전체에서 구멍을 뺀 것)으로 알린다 (`set_window_surface_opaque_region`; 레이어드·모양 있는 창은 알파가 있어 지정하지 않음). 창 영역(`SetWindowRgn`, 둥근 모서리 등)으로 보이는 영역이 직사각형이 아니면 view 는 사각형마다 **조각**(서브서피스) 하나씩으로 나눠 같은 버퍼를 `viewport` 로 잘라 얹는다 (`view_pieces`: 조각은 최대 16개이고 그보다 많으면 이웃한 사각형을 합친다, 256개를 넘으면 경계 상자 하나). 경계 상자 하나로 얹으면 부모의 잘려 나간 모서리 자리로 view 가 비친다 (교보 로그인 창 아래 모서리에 회색 삼각형). 구멍이 바뀌면(버전) 전체를 다시 복사하고, 최상위 창 스레드가 idle 일 때 flush 하도록 표면을 dirty 로 표시한다 (`wayland_window_surface_invalidate`). 호스트가 자식 위에 그린 GDI 그림(자식이 가리지 않는 부분)과 같은 프로세스 자식 창이 형제 순서대로 보인다.
 - **다른 프로세스의 owned 팝업** (`server/window.c`, `window_surface.c`, `hwnd_frames.c`, `window.c`·`waylanddrv.h` 는 0010): 웹뷰가 띄우는 링크 말풍선·툴팁(WS_POPUP, owner 가 교보 창)이 niri 에 따로 창으로 떴다. owner 사슬에서 처음 만나는 다른 프로세스 창의 최상위 창이 **호스트**가 되어, 팝업을 자기 위(`place_above`) 하위 표면으로 보인다. 팝업 프로세스는 Wayland 표면을 만들지 않고 window surface 를 생산자로 쓴다 (`wayland_create_hosted_popup_surface`; win32u 가 이미 idle flush 목록에 넣으므로 다시 넣지 않는다 — 두 번 넣으면 목록이 순환해 CPU 를 다 쓴다). 서버 `hwnd_list_dmabuf_frames` 는 호스트 아래 창 다음에 이런 팝업과 그 자손(웹뷰 GPU 프로세스의 자식 창)을 `HWND_DMABUF_FRAME_POPUP` 표시와 함께 준다. 팝업 쪽 표면은: 처음 만들 때 비어 있는(전부 0) 프레임은 보내지 않고(오래 안 띄우다 띄우면 검게 보였다), 128 단위 크기로 잡아 말풍선이 글자 따라 커질 때 생산자·채널을 새로 만들지 않으며(말풍선이 늘어날 때 깜빡임), 첫 그림에 알파가 있으면 ARGB 로 보낸다(앱이 칠하지 않은 가장자리가 검게 보이지 않게).
 - 커서(`wayland_pointer.c`, 0009): 다른 프로세스의 커서 핸들은 읽을 수 없어서, 포인터 아래 창에 커서 모양을 물어본다.
+
+**Rust** (`frames.rs`)
+- 생산자: 슬롯마다 바뀐 영역을 따로 기억하고(처음은 전체 복사) release token 을 대조한다. 그리는 스레드와 표면을 버리는 스레드가 함께 써서 `Mutex<Producer>`. 창마다 표면을 다시 쓸지는 `ProducerRegistry`.
+- 수신자: 설명자의 크기·stride·fd 크기·형식을 검증하고, 버퍼를 (생산자, 세대, 슬롯)별로 캐시한다. 생산자가 바뀌면 옛 버퍼를 정리하고, 가렸다 다시 보이면 다시 붙인다.
+- 배치(`compute_geometry`): 최상위 client 와 보이는 영역으로 자르고, 크기 조절 중이라 버퍼 크기가 다르면 창 크기로 늘린다. i64 로 계산하고 viewport 출처는 `wl_fixed_t` 정수로 늘 버퍼 안이다. 팝업은 owner 밖으로 나갈 수 있어 최상위 client 로 자르지 않는다.
+- 쌓기: 아래에 두는 view 는 `restack_plan`, 위에 두는 팝업은 `restack_popups`(아래→위 순서)로 따로 다룬다.
+- 구멍: 창당 32개, 전체 256개(`MAX_HOLES`)를 넘으면 경계 사각형. `holes_applied` 는 모르는 버전을 반영된 것으로 치지 않는다.
 
 **주의**: Wine 의 `TRACE` 인자는 채널이 꺼지면 평가되지 않는다. 생산자 id 를 만드는 호출(`winewayland_frames_producer_channel_opened`)이 `TRACE` 인자 안에 있어서, `WINEDEBUG` 없이는 id 가 0 이라 수신자가 모든 프레임을 버렸다 (고침: 호출을 밖으로 뺌).
 
