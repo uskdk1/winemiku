@@ -116,6 +116,14 @@ wm-build() {
 # prefix 는 ./prefix, override/ 반영을 켠 개발용 설정을 .cache/ 에 만든다.
 WM_RUNTIME="$WM_ROOT/runtime"
 _wm_runtime() {
+    # .#rust·.#webview 셸에는 배포용 runtime 이 없다: 기본 셸에서 만들어 둔 runtime/ 과 실행기를 그대로 쓴다
+    if [ -z "${WM_WIKU_RUNTIME:-}" ]; then
+        if [ -x "$WM_RUNTIME/bin/wine" ] && [ -x "$WM_DEV" ] && [ -d "$(cat "$WM_RUNTIME/.base" 2>/dev/null)/lib/wine" ]; then
+            return 0
+        fi
+        echo "runtime/ 이 없음. 기본 셸(nix develop)에서 wm-run 을 한 번 실행할 것" >&2
+        return 1
+    fi
     if [ "$(cat "$WM_RUNTIME/.base" 2>/dev/null)" != "$WM_WIKU_RUNTIME" ]; then
         [ -x "$WM_RUNTIME/bin/wineserver" ] && "$WM_RUNTIME/bin/wineserver" -k 2>/dev/null
         rm -rf "$WM_RUNTIME"
@@ -201,6 +209,7 @@ wm-clean() {
 # (prefix 레지스트리·폰트는 store 에서 오므로 scripts/gen-prefix-reg.py 를 고쳤으면 nix develop 을 다시 할 것.
 #  내용이 바뀌면 템플릿 key 도 바뀌어서 wm-clean 만으로도 새로 만든다)
 wm-prefix() {
+    _wm_runtime || return 1
     rm -rf "$WM_ROOT/.cache/templates" "$WM_ROOT/.cache/prefix-template"
     wm-clean
 }
@@ -212,22 +221,102 @@ wm-reset() {
     echo "override/ 와 runtime/ 삭제됨 (다음 wm-run 때 다시 만든다)"
 }
 
-# 현재 수정사항을 patches/NNNN-<이름>.patch 로 저장. 예: wm-patch fix-dxgi
+# src/wine-* 의 수정사항을 patches/ 에 반영한다. Wine 파일 하나는 패치 하나에만 속한다.
+#   wm-patch                 이미 패치에 속한 파일들: 그 패치를 다시 뽑는다 (바뀐 것만)
+#   wm-patch <이름>          어느 패치에도 없는 새 파일들을 새 번호 패치로
+#   wm-patch <번호, 예 0010> 어느 패치에도 없는 새 파일들을 그 패치에
+# 기준은 wm-prepare 의 "configured" 커밋이고 작업 트리를 그대로 비교하므로 src/ 안에서 커밋할 필요는 없다.
+# 깨끗한 기준에 patches/ 를 모두 적용한 결과가 작업 트리와 같을 때만 파일을 바꾼다.
 wm-patch() {
-    [ $# -eq 1 ] || { echo "사용법: wm-patch <이름>" >&2; return 1; }
-    local tree; tree=$(_wm_tree) || return 1
-    # 기존 파일 수정분만 담는다. 새로 추가한 소스 파일은 먼저 직접 `git -C <src> add <파일>` 할 것
-    git -C "$tree" add -u
-    if git -C "$tree" diff --cached --quiet; then
-        echo "변경사항 없음" >&2; return 1
-    fi
-    local n; n=$(find "$WM_ROOT/patches" -maxdepth 1 -name '[0-9]*.patch' -printf '%f\n' | sed 's/^\([0-9]*\).*/\1/' | sort -n | tail -n1); n=$((10#${n:-0}))
-    local out; out=$(printf '%s/patches/%04d-%s.patch' "$WM_ROOT" $((n + 1)) "$1")
-    git -C "$tree" diff --cached > "$out"
-    git -C "$tree" -c user.name=wm -c user.email=wm@local commit -qm "$1"
-    git -C "$WM_ROOT" add "$out" 2>/dev/null
-    echo "저장됨: $out"
+    [ $# -le 1 ] || { echo "사용법: wm-patch [<새 패치 이름> | <기존 번호>]" >&2; return 1; }
+    (
+        set -u
+        tree=$(_wm_tree) || exit 1
+        dir="$WM_ROOT/patches"
+        base=$(git -C "$tree" log --format=%H --grep='^configured$' -1)
+        [ -n "$base" ] || { echo "$tree 에 configured 커밋이 없음" >&2; exit 1; }
+        tmp=$(mktemp -d) || exit 1
+        trap 'rm -rf "$tmp"' EXIT
+        mkdir "$tmp/new" "$tmp/files" "$tmp/check"
+        shopt -s nullglob
+
+        # 패치마다 갖고 있는 파일
+        for p in "$dir"/[0-9]*.patch; do
+            sed -n 's|^diff --git a/.* b/||p' "$p" > "$tmp/files/$(basename "$p")"
+        done
+        cat "$tmp"/files/* | sort > "$tmp/owned"
+        dup=$(uniq -d "$tmp/owned")
+        [ -z "$dup" ] || { printf '두 패치에 함께 있는 파일 (하나로 합칠 것):\n%s\n' "$dup" >&2; exit 1; }
+
+        # 바뀌었는데 어느 패치에도 없는 파일
+        { git -C "$tree" diff --name-only --no-renames "$base"
+          # 빌드 결과는 뺀다 (소스가 빠진 .o 는 Wine 이 만드는 .gitignore 에 없어 새 파일로 보인다)
+          git -C "$tree" ls-files --others --exclude-standard -x '*.o' -x '*-windows/'; } | sort -u > "$tmp/changed"
+        comm -23 "$tmp/changed" "$tmp/owned" > "$tmp/unowned"
+        if [ $# -eq 0 ]; then
+            if [ -s "$tmp/unowned" ]; then
+                { echo "어느 패치에도 없는 파일:"; sed 's/^/  /' "$tmp/unowned"
+                  echo "새 패치로: wm-patch <이름>, 기존 패치에: wm-patch <번호>"; } >&2
+                exit 1
+            fi
+        else
+            [ -s "$tmp/unowned" ] || { echo "어느 패치에도 없는 새 파일이 없음 (그냥 wm-patch 로 다시 뽑을 것)" >&2; exit 1; }
+            if [[ "$1" =~ ^[0-9]{4}$ ]]; then
+                target=("$dir/$1"-*.patch)
+                [ ${#target[@]} -eq 1 ] || { echo "$1 번 패치가 없음" >&2; exit 1; }
+                name=$(basename "${target[0]}")
+            else
+                [[ "$1" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "이름은 영문·숫자·-._ 만" >&2; exit 1; }
+                n=$(ls "$tmp/files" | sed 's/-.*//' | sort -n | tail -n1)
+                name=$(printf '%04d-%s.patch' $((10#${n:-0} + 1)) "$1")
+            fi
+            echo "$name 에 넣는 파일:"; sed 's/^/  /' "$tmp/unowned"
+            cat "$tmp/unowned" >> "$tmp/files/$name"
+            # 추적하지 않는 새 파일도 diff 에 나오게
+            (cd "$tree" && xargs -d '\n' git add -N -- < "$tmp/unowned") || exit 1
+        fi
+
+        for f in "$tmp"/files/*; do
+            name=$(basename "$f")
+            mapfile -t files < "$f"
+            git -C "$tree" diff --no-ext-diff --no-color --no-renames --src-prefix=a/ --dst-prefix=b/ \
+                "$base" -- "${files[@]}" > "$tmp/new/$name" || exit 1
+            [ -s "$tmp/new/$name" ] || { echo "$name 이 비게 됨: 필요 없으면 파일을 지우고 다시 실행할 것" >&2; exit 1; }
+        done
+
+        # 확인: 기준 + 새 패치 전부 = 작업 트리
+        cat "$tmp"/files/* | sort -u > "$tmp/all"
+        git -C "$tree" ls-tree -r --name-only "$base" | sort | comm -12 - "$tmp/all" > "$tmp/existing"
+        mapfile -t files < "$tmp/existing"
+        git -C "$tree" archive "$base" -- "${files[@]}" | tar x -C "$tmp/check" || exit 1
+        for p in "$tmp"/new/*; do
+            (cd "$tmp/check" && patch -p1 -s -f --no-backup-if-mismatch < "$p") ||
+                { echo "$(basename "$p") 적용 실패" >&2; exit 1; }
+        done
+        while IFS= read -r f; do
+            if [ -e "$tree/$f" ] || [ -e "$tmp/check/$f" ]; then
+                cmp -s "$tree/$f" "$tmp/check/$f" || { echo "적용 결과가 작업 트리와 다름: $f" >&2; exit 1; }
+            fi
+        done < "$tmp/all"
+
+        changed=0
+        for p in "$tmp"/new/*; do
+            name=$(basename "$p")
+            cmp -s "$p" "$dir/$name" && continue
+            cp "$p" "$dir/$name" || exit 1
+            changed=1
+            # 새 파일은 git 이 추적해야 flake 가 본다
+            git -C "$WM_ROOT" add -N "$dir/$name"
+            echo "저장됨: patches/$name"
+        done
+        [ $changed = 1 ] || echo "바뀐 패치 없음"
+        echo "확인됨: patches/ 전체를 적용하면 작업 트리와 같음"
+    )
 }
 
-echo "winemiku 개발 셸 (wine $("$WM_WIKU_RUNTIME/bin/wine" --version 2>/dev/null) + patches/)"
-echo "  wm-prepare | wm-build <dll> | wm-run <exe> | wm-patch <이름> | wm-clean | wm-kill | wm-reset | wm-prefix"
+if [ -n "${WM_WIKU_RUNTIME:-}" ]; then
+    echo "winemiku 개발 셸 (wine $("$WM_WIKU_RUNTIME/bin/wine" --version 2>/dev/null) + patches/)"
+else
+    echo "winemiku 경량 개발 셸 (wm-run 은 기본 셸에서 만들어 둔 runtime/ 을 쓴다)"
+fi
+echo "  wm-prepare | wm-build <dll> | wm-run <exe> | wm-patch [이름|번호] | wm-clean | wm-kill | wm-reset | wm-prefix"

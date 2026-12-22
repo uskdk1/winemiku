@@ -4,7 +4,7 @@ nixpkgs의 wine-staging(`wineWow64Packages.stagingFull`)에 패치를 얹은 Win
 
 - Wayland 전용, 한국어 로캘·폰트, DXVK, 트레이 아이콘(SNI)·데스크톱 알림
 - WebView2 앱용 [가짜 런타임](#webview2-실험) (WPE WebKit, 실험, 기본 꺼짐)
-- 패치 내용은 [PATCHES.md](PATCHES.md), Rust 모듈 규약·이식 현황은 [rust/README.md](rust/README.md) · [rust/PATCHES.md](rust/PATCHES.md)
+- 패치와 Rust 모듈 내용은 [PATCHES.md](PATCHES.md), Rust 모듈 규약은 [rust/README.md](rust/README.md)
 
 **Nix 전용이고, 단독으로 배포하지 않는다.** [wiku](https://github.com/uskdk1/wiku)(여러 Wine 변형과 prefix 관리)의 변형 `miku`로 쓴다.
 이 저장소는 패치와 prefix 설정, 그리고 그것을 개발하는 환경이다.
@@ -101,14 +101,15 @@ NixOS가 아니면 `/etc/nix/nix.conf`에 같은 내용을(`extra-substituters`,
 
 ```bash
 nix develop          # 빌드 의존성 + Rust 툴체인 + 패치된 Wine(캐시) + 아래 명령
-nix develop .#rust   # 경량 셸 (patches/ 수정 시 wine-miku-modules 재빌드 없이 즉시 진입)
+nix develop .#rust   # 평소에 쓰는 경량 셸. patches/ 를 고쳐도 모듈을 다시 빌드하지 않고 바로 들어간다
+                     # (wm-run 은 기본 셸에서 만들어 둔 runtime/ 을 쓰니 기본 셸에서 wm-run 을 한 번 실행해 둘 것)
 wm-prepare           # src/ 에 같은 버전 소스 풀기, 패치 적용, configure (최초 1회)
 # src/wine-*/dlls/<dll>/ 또는 rust/crates/<모듈>-rs/ 수정
 wm-rust-test         # Rust 워크스페이스 단위 테스트
 wm-rust-build [이름] # Rust 정적 라이브러리(lib*_rs.a) 빌드
 wm-build <dll>       # 대응하는 rust/crates/<모듈>-rs 자동 빌드 후 모듈 빌드·override/ 복사
 wm-run app.exe       # 실행 (prefix 는 ./prefix)
-wm-patch <이름>      # 수정사항을 patches/NNNN-<이름>.patch 로 저장
+wm-patch             # 수정사항을 patches/ 에 반영 (새 파일이 있으면 wm-patch <이름|번호>)
 wm-clean [app.exe]   # prefix 초기화 (+ 바로 실행)
 wm-kill [--all]      # Wine 프로세스 종료 (트레이에 숨은 앱 포함)
 wm-reset             # override/ runtime/ 삭제 (patches/ 만 들어간 상태로)
@@ -145,8 +146,10 @@ WINEDEBUG=+loaddll wm-run app.exe                         # 어떤 DLL 이 로�
 
 ### 패치 작업
 
-- 새로 추가한 소스 파일은 `wm-patch` 전에 `git -C src/wine-* add <파일>`.
-- 패치를 바꾼 뒤 `nix build .#winemiku`로 확인 (약 4분). 모듈 목록: `nix eval .#wine-miku-modules.buildPhase`.
+- Wine 파일 하나는 패치 하나에만 속한다. `wm-patch`는 `src/wine-*`의 작업 트리에서 패치들을 다시 뽑고,
+  깨끗한 소스에 전부 적용한 결과가 작업 트리와 같은지 확인한 뒤에만 저장한다. `src/` 안에서 커밋할 필요는 없다.
+- 어느 패치에도 없는 파일을 고치거나 새로 만들었으면 `wm-patch <이름>`(새 번호) 또는 `wm-patch 0010`(그 패치에 추가).
+- 전체 빌드는 푸시하면 CI가 한다. 미리 보려면 `nix build .#wine-miku-modules` (약 4분). 모듈 목록: `nix eval .#wine-miku-modules.buildPhase`.
   헤더(`include/`)나 여러 모듈이 같이 쓰는 코드를 고쳤으면 모듈만 덮어써서는 안 맞을 수 있다. `nix build .#wine-miku`(전체)로 확인할 것.
 - `scripts/gen-prefix-reg.py`·`gen-fonts.py`를 고쳤으면 `nix develop`을 다시 한다. 다음 실행 때 prefix에 자동으로 다시 적용된다.
 - DXVK: `src/dxvk-<버전>/`에 소스를 풀고 git 기준점을 만든 뒤 고치고 `git diff > patches/dxvk/NNNN-<이름>.patch`.

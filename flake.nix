@@ -73,7 +73,8 @@
           src = ./rust;
           filter = path: type:
             let rel = lib.removePrefix (toString ./rust + "/") (toString path);
-            in rel != "target" && !(lib.hasPrefix "target/" rel);
+            # 문서만 고쳤을 때 Rust 와 Wine 모듈을 다시 빌드하지 않게 .md 는 뺀다
+            in rel != "target" && !(lib.hasPrefix "target/" rel) && !(lib.hasSuffix ".md" rel);
         };
         cargoLock.lockFile = ./rust/Cargo.lock;
         cargoBuildFlags = [ "--workspace" ];
