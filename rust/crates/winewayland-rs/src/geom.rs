@@ -13,21 +13,57 @@ pub struct RawRect {
     pub bottom: i32,
 }
 
+impl RawRect {
+    pub fn new(left: i32, top: i32, right: i32, bottom: i32) -> Self {
+        Self { left, top, right, bottom }
+    }
+
+    /// 왼쪽 위가 원점인 사각형
+    pub fn from_size(width: i32, height: i32) -> Self {
+        Self::new(0, 0, width, height)
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.left >= self.right || self.top >= self.bottom
+    }
+
+    /// 겹치지 않으면 빈 사각형 (`is_empty`, 폭·높이가 음수일 수 있다)
+    pub fn intersect(self, other: Self) -> Self {
+        Self::new(
+            self.left.max(other.left),
+            self.top.max(other.top),
+            self.right.min(other.right),
+            self.bottom.min(other.bottom),
+        )
+    }
+
+    /// 둘을 덮는 경계 상자. 빈 사각형은 치지 않는다.
+    pub fn union(self, other: Self) -> Self {
+        if self.is_empty() {
+            return other;
+        }
+        if other.is_empty() {
+            return self;
+        }
+        Self::new(
+            self.left.min(other.left),
+            self.top.min(other.top),
+            self.right.max(other.right),
+            self.bottom.max(other.bottom),
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Win32Rect(pub RawRect);
 
 impl Win32Rect {
     pub fn new(left: i32, top: i32, right: i32, bottom: i32) -> Self {
-        Self(RawRect {
-            left,
-            top,
-            right,
-            bottom,
-        })
+        Self(RawRect::new(left, top, right, bottom))
     }
 
     pub fn is_empty(self) -> bool {
-        self.0.left >= self.0.right || self.0.top >= self.0.bottom
+        self.0.is_empty()
     }
 
     pub fn offset(self, dx: i32, dy: i32) -> Self {
@@ -38,6 +74,12 @@ impl Win32Rect {
             bottom: self.0.bottom + dy,
         })
     }
+}
+
+/// 시험 코드용 줄임
+#[cfg(test)]
+pub(crate) fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RawRect {
+    RawRect::new(left, top, right, bottom)
 }
 
 /// Wayland toplevel의 가상 Win32 좌표가 리사이즈로 모니터 밖으로 밀려나면
@@ -141,6 +183,17 @@ pub unsafe extern "C" fn winewayland_geom_overlay_layer_layout(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn intersect_and_union_ignore_empty_rects() {
+        let a = rect(0, 0, 10, 10);
+        assert_eq!(a.intersect(rect(5, 5, 20, 20)), rect(5, 5, 10, 10));
+        assert!(a.intersect(rect(10, 0, 20, 10)).is_empty()); // 맞닿기만 함
+        assert!(a.intersect(rect(30, 30, 40, 40)).is_empty());
+        assert_eq!(a.union(rect(5, 5, 20, 20)), rect(0, 0, 20, 20));
+        assert_eq!(a.union(RawRect::default()), a);
+        assert_eq!(rect(9, 9, 1, 1).union(a), a);
+    }
 
     #[test]
     fn clamp_inside_monitor_does_not_move() {

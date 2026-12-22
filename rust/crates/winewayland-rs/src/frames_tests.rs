@@ -1,13 +1,5 @@
 use super::*;
-
-fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RawRect {
-    RawRect {
-        left,
-        top,
-        right,
-        bottom,
-    }
-}
+use crate::geom::rect;
 
 #[test]
 fn layouts_match_c() {
@@ -795,7 +787,7 @@ fn pieces_merge_neighbours_when_there_are_too_many() {
     for r in &many {
         let covered: i64 = pieces
             .iter()
-            .map(|g| rect_area(intersect(g.dst, *r)))
+            .map(|g| rect_area(g.dst.intersect(*r)))
             .sum();
         assert_eq!(covered, rect_area(*r), "{r:?}");
     }

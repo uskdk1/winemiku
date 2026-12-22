@@ -32,7 +32,7 @@
 ## winewayland-rs
 
 - **대상 모듈**: `dlls/winewayland.drv` (`winewayland.so`)
-- **C 선언**: `dlls/winewayland.drv/winewayland_rs.h` (`patches/0010`). FFI 함수·`repr(C)` 구조체·공유 상수를 바꾸면 이 헤더도 같이 고친다 (컴파일러가 두 언어를 대조하지 못함).
+- **C 선언**: `dlls/winewayland.drv/winewayland_rs.h` (`patches/0010`). FFI 함수·`repr(C)` 구조체·공유 상수를 바꾸면 이 헤더도 같이 고친다. 상수는 `c_consts_tests.rs` 가 개발 트리의 헤더와 대조한다 (트리가 없으면 건너뜀). 함수와 구조체는 대조하지 못한다.
 - **완료된 이식**
   1. **SNI 트레이 (`systray.rs`, `patches/0007-winewayland-systray-sni.patch`)**:
      - 기존 `wayland_systray.c` 990줄의 `libdbus` C 구현을 `zbus 5` (`#[zbus::interface(name = "org.kde.StatusNotifierItem")]`)로 이식하고 C 어댑터 380줄로 축소.

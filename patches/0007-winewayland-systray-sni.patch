@@ -135,10 +135,10 @@ index 118ee2d..3d591cd 100644
      {
 diff --git a/dlls/winewayland.drv/wayland_systray.c b/dlls/winewayland.drv/wayland_systray.c
 new file mode 100644
-index 0000000..e5cd6cd
+index 0000000..4137a98
 --- /dev/null
 +++ b/dlls/winewayland.drv/wayland_systray.c
-@@ -0,0 +1,421 @@
+@@ -0,0 +1,389 @@
 +/*
 + * Wayland driver system tray: thin C adapter over winewayland-rs::systray
 + * (org.kde.StatusNotifierItem via zbus).
@@ -263,11 +263,9 @@ index 0000000..e5cd6cd
 +/* convert an icon to the non-premultiplied, big-endian ARGB32 that SNI wants */
 +static BOOL pixels_from_icon(HICON hicon, unsigned char **ret_pixels, int *ret_width, int *ret_height)
 +{
-+    char buffer[FIELD_OFFSET(BITMAPINFO, bmiColors[256])];
-+    BITMAPINFO *info = (BITMAPINFO *)buffer;
-+    unsigned int *bits = NULL, count, i, j;
-+    unsigned char *mask = NULL, *out;
-+    BOOL has_alpha = FALSE, ret = FALSE;
++    unsigned int *bits = NULL, count, i;
++    unsigned char *out;
++    BOOL ret = FALSE;
 +    ICONINFO ii;
 +    BITMAP bm;
 +    HDC hdc;
@@ -278,37 +276,8 @@ index 0000000..e5cd6cd
 +    if (!ii.hbmColor || !NtGdiExtGetObjectW(ii.hbmColor, sizeof(bm), &bm)) goto done;
 +    if (bm.bmWidth <= 0 || bm.bmHeight <= 0 || bm.bmWidth > 1024 || bm.bmHeight > 1024) goto done;
 +    count = bm.bmWidth * bm.bmHeight;
-+
-+    memset(&info->bmiHeader, 0, sizeof(info->bmiHeader));
-+    info->bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-+    info->bmiHeader.biWidth = bm.bmWidth;
-+    info->bmiHeader.biHeight = -bm.bmHeight;
-+    info->bmiHeader.biPlanes = 1;
-+    info->bmiHeader.biBitCount = 32;
-+    info->bmiHeader.biCompression = BI_RGB;
-+    info->bmiHeader.biSizeImage = count * 4;
 +    if (!(bits = malloc(count * 4))) goto done;
-+    if (!NtGdiGetDIBitsInternal(hdc, ii.hbmColor, 0, bm.bmHeight, bits, info, DIB_RGB_COLORS, 0, 0))
-+        goto done;
-+
-+    for (i = 0; i < count; i++)
-+        if ((has_alpha = (bits[i] & 0xff000000) != 0)) break;
-+
-+    if (!has_alpha)
-+    {
-+        /* generate the alpha channel from the mask */
-+        unsigned int width_bytes = (bm.bmWidth + 31) / 32 * 4;
-+
-+        info->bmiHeader.biBitCount = 1;
-+        info->bmiHeader.biSizeImage = width_bytes * bm.bmHeight;
-+        if (!(mask = malloc(info->bmiHeader.biSizeImage))) goto done;
-+        if (!NtGdiGetDIBitsInternal(hdc, ii.hbmMask, 0, bm.bmHeight, mask, info, DIB_RGB_COLORS, 0, 0))
-+            goto done;
-+        for (i = 0; i < bm.bmHeight; i++)
-+            for (j = 0; j < bm.bmWidth; j++)
-+                if (!((mask[i * width_bytes + j / 8] << (j % 8)) & 0x80))
-+                    bits[i * bm.bmWidth + j] |= 0xff000000;
-+    }
++    if (!get_color_bitmap_argb(hdc, ii.hbmColor, ii.hbmMask, &bm, bits)) goto done;
 +
 +    if (!(out = malloc(count * 4))) goto done;
 +    for (i = 0; i < count; i++)
@@ -325,7 +294,6 @@ index 0000000..e5cd6cd
 +
 +done:
 +    free(bits);
-+    free(mask);
 +    NtGdiDeleteObjectApp(hdc);
 +    if (ii.hbmColor) NtGdiDeleteObjectApp(ii.hbmColor);
 +    if (ii.hbmMask) NtGdiDeleteObjectApp(ii.hbmMask);

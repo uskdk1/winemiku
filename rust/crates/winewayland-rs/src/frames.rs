@@ -11,7 +11,7 @@
 use crate::geom::RawRect;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use wine_ffi::ffi_guard;
+use wine_ffi::{ffi_guard, lock, slice_or_empty};
 
 /// 생산자가 돌려 쓰는 슬롯 수
 pub const RING_SIZE: usize = 3;
@@ -100,34 +100,6 @@ pub struct FrameInfo {
     pub reserved: u32,
 }
 
-fn rect_is_empty(r: RawRect) -> bool {
-    r.left >= r.right || r.top >= r.bottom
-}
-
-fn intersect(a: RawRect, b: RawRect) -> RawRect {
-    RawRect {
-        left: a.left.max(b.left),
-        top: a.top.max(b.top),
-        right: a.right.min(b.right),
-        bottom: a.bottom.min(b.bottom),
-    }
-}
-
-fn union(a: RawRect, b: RawRect) -> RawRect {
-    if rect_is_empty(a) {
-        return b;
-    }
-    if rect_is_empty(b) {
-        return a;
-    }
-    RawRect {
-        left: a.left.min(b.left),
-        top: a.top.min(b.top),
-        right: a.right.max(b.right),
-        bottom: a.bottom.max(b.bottom),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // 생산자
 // ---------------------------------------------------------------------------
@@ -195,12 +167,7 @@ impl Producer {
     }
 
     fn bounds(&self) -> RawRect {
-        RawRect {
-            left: 0,
-            top: 0,
-            right: self.width as i32,
-            bottom: self.height as i32,
-        }
+        RawRect::from_size(self.width as i32, self.height as i32)
     }
 
     /// 이 표면은 알파가 있는 그림이다(이후 프레임은 ARGB 로 보낸다). 첫 프레임을 보내기 전에만 부른다:
@@ -234,12 +201,12 @@ impl Producer {
 
     /// 그린 부분을 모든 슬롯의 손상 영역에 더한다.
     pub fn add_damage(&mut self, dirty: RawRect) {
-        let dirty = intersect(dirty, self.bounds());
-        if rect_is_empty(dirty) {
+        let dirty = dirty.intersect(self.bounds());
+        if dirty.is_empty() {
             return;
         }
         for slot in &mut self.slots {
-            slot.damage = union(slot.damage, dirty);
+            slot.damage = slot.damage.union(dirty);
         }
     }
 
@@ -309,8 +276,8 @@ impl Producer {
             ..Default::default()
         };
         desc.plane_strides[0] = self.stride;
-        let dirty = intersect(dirty, self.bounds());
-        if !rect_is_empty(dirty) {
+        let dirty = dirty.intersect(self.bounds());
+        if !dirty.is_empty() {
             desc.dirty_count = 1;
             desc.dirty_rects[0] = [
                 dirty.left.min(0xffff) as u16,
@@ -349,7 +316,7 @@ pub type ProducerHandle = Mutex<Producer>;
 /// # Safety
 /// `p` 는 `winewayland_frames_producer_new` 의 결과로 아직 해제되지 않았어야 한다.
 unsafe fn with_producer<R>(p: *const ProducerHandle, f: impl FnOnce(&mut Producer) -> R) -> R {
-    let mut guard = (*p).lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = lock(&*p);
     f(&mut guard)
 }
 
@@ -559,7 +526,7 @@ impl ProducerRegistry {
 static PRODUCERS: Mutex<ProducerRegistry> = Mutex::new(ProducerRegistry::new());
 
 fn producers() -> std::sync::MutexGuard<'static, ProducerRegistry> {
-    PRODUCERS.lock().unwrap_or_else(|e| e.into_inner())
+    lock(&PRODUCERS)
 }
 
 #[no_mangle]
@@ -698,6 +665,13 @@ pub struct HostGeometry {
     pub client_height: i32,
 }
 
+impl HostGeometry {
+    /// 최상위 client 영역 (그 원점 기준)
+    fn client(&self) -> RawRect {
+        RawRect::from_size(self.client_width, self.client_height)
+    }
+}
+
 /// 하위 표면 배치. `dst` 는 부모 표면의 창 좌표(배율 적용 전, 크기는 1 이상).
 /// `src_*` 는 `wl_fixed_t` 값(1/256 픽셀)으로, `wp_viewport.set_source` 의 조건(x,y ≥ 0,
 /// w,h > 0, 버퍼 안)을 늘 만족한다. `full_source` 면 출처를 쓰지 않는다(-1 로 해제).
@@ -758,17 +732,11 @@ pub fn compute_geometry(info: &FrameInfo, host: &HostGeometry, buffer_width: u32
         return hidden;
     }
     let clipped = if popup {
-        intersect(frame, info.visible)
+        frame.intersect(info.visible)
     } else {
-        let host_client = RawRect {
-            left: 0,
-            top: 0,
-            right: host.client_width,
-            bottom: host.client_height,
-        };
-        intersect(intersect(frame, host_client), info.visible)
+        frame.intersect(host.client()).intersect(info.visible)
     };
-    if rect_is_empty(clipped) {
+    if clipped.is_empty() {
         return hidden;
     }
     // 잘린 구간을 창 원점 기준으로 (모두 0..fw / 0..fh 안)
@@ -800,7 +768,7 @@ pub fn compute_geometry(info: &FrameInfo, host: &HostGeometry, buffer_width: u32
         right: clamp_i32(frame.left as i64 + x1 + host.client_x as i64),
         bottom: clamp_i32(frame.top as i64 + y1 + host.client_y as i64),
     };
-    if rect_is_empty(dst) {
+    if dst.is_empty() {
         return hidden;
     }
     Geometry {
@@ -834,13 +802,13 @@ fn merge_rects(rects: &[RawRect], max: usize) -> Vec<RawRect> {
         let mut best = 0;
         let mut best_cost = i64::MAX;
         for i in 0..rects.len() - 1 {
-            let cost = rect_area(union(rects[i], rects[i + 1])) - rect_area(rects[i]) - rect_area(rects[i + 1]);
+            let cost = rect_area(rects[i].union(rects[i + 1])) - rect_area(rects[i]) - rect_area(rects[i + 1]);
             if cost < best_cost {
                 best_cost = cost;
                 best = i;
             }
         }
-        rects[best] = union(rects[best], rects[best + 1]);
+        rects[best] = rects[best].union(rects[best + 1]);
         rects.remove(best + 1);
     }
     rects
@@ -926,7 +894,7 @@ pub const MAX_VIEW_HOLES: usize = 32;
 pub const MAX_HOLES: usize = 256;
 
 fn bounding(rects: &[RawRect]) -> RawRect {
-    rects.iter().fold(RawRect::default(), |acc, &r| union(acc, r))
+    rects.iter().fold(RawRect::default(), |acc, &r| acc.union(r))
 }
 
 /// 서버가 준 보이는 영역(최상위 client 기준) → 부모 표면 좌표의 구멍. 최상위 client 영역과 자식
@@ -935,24 +903,18 @@ pub fn view_holes(rects: &[RawRect], client: RawRect, host: &HostGeometry) -> Ve
     if host.client_width <= 0 || host.client_height <= 0 {
         return Vec::new();
     }
-    let host_client = RawRect {
-        left: 0,
-        top: 0,
-        right: host.client_width,
-        bottom: host.client_height,
-    };
-    let limit = intersect(host_client, client);
+    let limit = host.client().intersect(client);
     let mut holes: Vec<RawRect> = rects
         .iter()
-        .map(|&r| intersect(r, limit))
-        .filter(|&r| !rect_is_empty(r))
+        .map(|&r| r.intersect(limit))
+        .filter(|r| !r.is_empty())
         .map(|r| RawRect {
             left: clamp_i32(r.left as i64 + host.client_x as i64),
             top: clamp_i32(r.top as i64 + host.client_y as i64),
             right: clamp_i32(r.right as i64 + host.client_x as i64),
             bottom: clamp_i32(r.bottom as i64 + host.client_y as i64),
         })
-        .filter(|&r| !rect_is_empty(r))
+        .filter(|r| !r.is_empty())
         .collect();
     if holes.len() > MAX_VIEW_HOLES {
         holes = vec![bounding(&holes)];
@@ -1303,7 +1265,6 @@ impl Consumer {
         true
     }
 
-    /// 쌓기 순서(위에서 아래)가 바뀌었으면 기록하고 true.
     /// 쌓기 순서(위에서 아래)가 바뀌었거나 `force` 면 `place_above` 요청들을 돌려준다.
     /// 이 최상위 창의 view 이면서 지금 `parent_id` 표면에 붙어 있는 것만 넣는다: 그래야 기준이
     /// 늘 진짜 형제거나 부모다.
@@ -1455,7 +1416,7 @@ impl Consumer {
 static CONSUMER: Mutex<Consumer> = Mutex::new(Consumer::new());
 
 fn consumer() -> std::sync::MutexGuard<'static, Consumer> {
-    CONSUMER.lock().unwrap_or_else(|e| e.into_inner())
+    lock(&CONSUMER)
 }
 
 /// 이 최상위 창에 view 가 있었는지.
@@ -1553,15 +1514,10 @@ pub unsafe extern "C" fn winewayland_frames_pieces(
     changed: *mut i32,
 ) -> usize {
     ffi_guard("winewayland_frames_pieces", 0, || {
-        let slice = if count == 0 || rects.is_null() {
-            &[][..]
-        } else {
-            std::slice::from_raw_parts(rects, count)
-        };
         let mut c = consumer();
         let (w, h) = c.current_size(hwnd);
         let whole = compute_geometry(&*info, &*host, w, h);
-        let mut pieces = view_pieces(&*info, slice, &*host, w, h);
+        let mut pieces = view_pieces(&*info, slice_or_empty(rects, count), &*host, w, h);
         pieces.truncate(max.min(MAX_PIECES));
         *changed = i32::from(c.set_pieces(hwnd, whole, &pieces));
         copy_out(pieces, out)
@@ -1583,16 +1539,7 @@ pub unsafe extern "C" fn winewayland_frames_restack_popups(
     max: usize,
 ) -> usize {
     ffi_guard("winewayland_frames_restack_popups", 0, || {
-        let slice = if count == 0 || order.is_null() {
-            &[][..]
-        } else {
-            std::slice::from_raw_parts(order, count)
-        };
-        let mut plan = consumer().restack_popups(toplevel, parent_id, slice, force != 0);
-        if plan.len() > max {
-            plan.clear();
-        }
-        copy_out(plan, out)
+        copy_plan(consumer().restack_popups(toplevel, parent_id, slice_or_empty(order, count), force != 0), out, max)
     })
 }
 
@@ -1616,17 +1563,7 @@ pub unsafe extern "C" fn winewayland_frames_restack(
     max: usize,
 ) -> usize {
     ffi_guard("winewayland_frames_restack", 0, || {
-        let slice = if count == 0 || order.is_null() {
-            &[][..]
-        } else {
-            std::slice::from_raw_parts(order, count)
-        };
-        let mut plan = consumer().restack(toplevel, parent_id, slice, force != 0);
-        // 다 못 담으면 아무것도 하지 않는다 (일부만 쌓으면 순서가 섞인다)
-        if plan.len() > max {
-            plan.clear();
-        }
-        copy_out(plan, out)
+        copy_plan(consumer().restack(toplevel, parent_id, slice_or_empty(order, count), force != 0), out, max)
     })
 }
 
@@ -1643,12 +1580,7 @@ pub unsafe extern "C" fn winewayland_frames_set_view_holes(
     host: *const HostGeometry,
 ) {
     ffi_guard("winewayland_frames_set_view_holes", (), || {
-        let slice = if count == 0 || rects.is_null() {
-            &[][..]
-        } else {
-            std::slice::from_raw_parts(rects, count)
-        };
-        let holes = view_holes(slice, (*info).client, &*host);
+        let holes = view_holes(slice_or_empty(rects, count), (*info).client, &*host);
         consumer().set_view_holes(hwnd, holes);
     })
 }
@@ -1688,6 +1620,14 @@ pub unsafe extern "C" fn winewayland_frames_holes(
 #[no_mangle]
 pub extern "C" fn winewayland_frames_holes_applied(toplevel: usize, version: u64) {
     ffi_guard("winewayland_frames_holes_applied", (), || consumer().holes_applied(toplevel, version))
+}
+
+/// 쌓기 요청들을 `out` 에. `max` 개에 다 못 담으면 아무것도 하지 않는다 (일부만 쌓으면 순서가 섞인다).
+fn copy_plan(plan: Vec<Restack>, out: *mut Restack, max: usize) -> usize {
+    if plan.len() > max {
+        return 0;
+    }
+    copy_out(plan, out)
 }
 
 fn copy_out<T: Copy>(items: Vec<T>, out: *mut T) -> usize {

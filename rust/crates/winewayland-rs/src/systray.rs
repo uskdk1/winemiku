@@ -5,14 +5,14 @@
 //! D-Bus 연결·SNI 객체 발행·`StatusNotifierWatcher` 감시/재등록·50ms 중복/더블클릭 판정은
 //! 이 모듈이 소유한다.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::ffi::{c_char, CStr};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use wine_ffi::{ffi_guard, wine_trace, wine_warn};
+use wine_ffi::{ffi_guard, lock, wine_trace, wine_warn, EventQueue};
 use zbus::blocking::connection::Builder as ConnBuilder;
 use zbus::blocking::{Connection, MessageIterator};
 use zbus::message::Type as MessageType;
@@ -65,34 +65,7 @@ pub struct SniClickEvent {
     pub y: i32,
 }
 
-#[derive(Default)]
-struct ClickQueue {
-    items: Mutex<VecDeque<RawClick>>,
-    cvar: Condvar,
-}
-
-impl ClickQueue {
-    fn push(&self, ev: RawClick) {
-        let mut q = self.items.lock().unwrap_or_else(|e| e.into_inner());
-        if q.len() >= 64 {
-            q.pop_front();
-        }
-        q.push_back(ev);
-        self.cvar.notify_one();
-    }
-
-    fn wait_pop(&self, timeout: Duration) -> Option<RawClick> {
-        let mut q = self.items.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ev) = q.pop_front() {
-            return Some(ev);
-        }
-        let (mut q, _) = self
-            .cvar
-            .wait_timeout(q, timeout)
-            .unwrap_or_else(|e| e.into_inner());
-        q.pop_front()
-    }
-}
+type ClickQueue = EventQueue<RawClick>;
 
 /// waybar 등 GTK 호스트의 50ms 중복 Activate 필터링 + 더블클릭 판정.
 #[derive(Default)]
@@ -162,12 +135,12 @@ impl SniItem {
 
     #[zbus(property)]
     fn title(&self) -> String {
-        self.data.lock().unwrap_or_else(|e| e.into_inner()).tip.clone()
+        lock(&self.data).tip.clone()
     }
 
     #[zbus(property)]
     fn status(&self) -> &'static str {
-        if self.data.lock().unwrap_or_else(|e| e.into_inner()).hidden {
+        if lock(&self.data).hidden {
             "Passive"
         } else {
             "Active"
@@ -186,7 +159,7 @@ impl SniItem {
 
     #[zbus(property)]
     fn icon_pixmap(&self) -> Vec<(i32, i32, Vec<u8>)> {
-        let guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = lock(&self.data);
         match guard.pixels {
             Some(ref p) => vec![p.clone()],
             None => Vec::new(),
@@ -210,7 +183,7 @@ impl SniItem {
 
     #[zbus(property)]
     fn tool_tip(&self) -> (String, Vec<(i32, i32, Vec<u8>)>, String, String) {
-        let tip = self.data.lock().unwrap_or_else(|e| e.into_inner()).tip.clone();
+        let tip = lock(&self.data).tip.clone();
         (String::new(), Vec::new(), tip, String::new())
     }
 
@@ -449,6 +422,21 @@ fn spawn_dbus_worker(
     tx
 }
 
+impl SystrayManager {
+    /// 아이콘을 없애고 D-Bus 에서도 내린다. 있었으면 true.
+    fn remove(&self, key: IconKey) -> bool {
+        let removed = lock(&self.icons).remove(&key).is_some();
+        if removed {
+            let _ = self.cmd_tx.send(WorkerCmd::Disconnect(key));
+        }
+        removed
+    }
+
+    fn keys(&self) -> Vec<IconKey> {
+        lock(&self.icons).keys().copied().collect()
+    }
+}
+
 fn manager() -> Option<&'static SystrayManager> {
     MANAGER.get().and_then(|o| o.as_ref())
 }
@@ -537,12 +525,12 @@ pub unsafe extern "C" fn winewayland_sni_add(
     ffi_guard("winewayland_sni_add", 0, || {
         let Some(mgr) = manager() else { return 0 };
         let key = IconKey { owner, id };
-        let mut icons = mgr.icons.lock().unwrap_or_else(|e| e.into_inner());
+        let mut icons = lock(&mgr.icons);
         if icons.contains_key(&key) {
             return 0;
         }
         let number = {
-            let mut n = mgr.next_number.lock().unwrap_or_else(|e| e.into_inner());
+            let mut n = lock(&mgr.next_number);
             *n += 1;
             *n
         };
@@ -590,7 +578,7 @@ pub unsafe extern "C" fn winewayland_sni_modify(
         let Some(mgr) = manager() else { return 0 };
         let key = IconKey { owner, id };
         let data = {
-            let icons = mgr.icons.lock().unwrap_or_else(|e| e.into_inner());
+            let icons = lock(&mgr.icons);
             match icons.get(&key) {
                 Some(d) => Arc::clone(d),
                 None => return 0,
@@ -601,7 +589,7 @@ pub unsafe extern "C" fn winewayland_sni_modify(
         let mut tip_changed = false;
         let mut status_changed = None;
         {
-            let mut d = data.lock().unwrap_or_else(|e| e.into_inner());
+            let mut d = lock(&data);
             if (mod_mask & SNI_MOD_STATE) != 0 {
                 let new_hidden = hidden != 0;
                 if new_hidden != d.hidden {
@@ -639,19 +627,7 @@ pub unsafe extern "C" fn winewayland_sni_modify(
 pub extern "C" fn winewayland_sni_delete(owner: u64, id: u32) -> i32 {
     ffi_guard("winewayland_sni_delete", 0, || {
         let Some(mgr) = manager() else { return 0 };
-        let key = IconKey { owner, id };
-        let removed = mgr
-            .icons
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&key)
-            .is_some();
-        if removed {
-            let _ = mgr.cmd_tx.send(WorkerCmd::Disconnect(key));
-            1
-        } else {
-            0
-        }
+        i32::from(mgr.remove(IconKey { owner, id }))
     })
 }
 
@@ -661,11 +637,11 @@ pub extern "C" fn winewayland_sni_set_version(owner: u64, id: u32, version: u32)
     ffi_guard("winewayland_sni_set_version", 0, || {
         let Some(mgr) = manager() else { return 0 };
         let key = IconKey { owner, id };
-        let icons = mgr.icons.lock().unwrap_or_else(|e| e.into_inner());
+        let icons = lock(&mgr.icons);
         let Some(data) = icons.get(&key) else {
             return 0;
         };
-        data.lock().unwrap_or_else(|e| e.into_inner()).version = version;
+        lock(&data).version = version;
         1
     })
 }
@@ -675,17 +651,7 @@ pub extern "C" fn winewayland_sni_set_version(owner: u64, id: u32, version: u32)
 pub extern "C" fn winewayland_sni_has_icon(owner: u64, id: u32) -> i32 {
     ffi_guard("winewayland_sni_has_icon", 0, || {
         let Some(mgr) = manager() else { return 0 };
-        let key = IconKey { owner, id };
-        if mgr
-            .icons
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(&key)
-        {
-            1
-        } else {
-            0
-        }
+        i32::from(lock(&mgr.icons).contains_key(&IconKey { owner, id }))
     })
 }
 
@@ -694,16 +660,8 @@ pub extern "C" fn winewayland_sni_has_icon(owner: u64, id: u32) -> i32 {
 pub extern "C" fn winewayland_sni_cleanup_owner(owner: u64) {
     ffi_guard("winewayland_sni_cleanup_owner", (), || {
         let Some(mgr) = manager() else { return };
-        let keys: Vec<IconKey> = {
-            let mut icons = mgr.icons.lock().unwrap_or_else(|e| e.into_inner());
-            let dead: Vec<IconKey> = icons.keys().copied().filter(|k| k.owner == owner).collect();
-            for k in &dead {
-                icons.remove(k);
-            }
-            dead
-        };
-        for k in keys {
-            let _ = mgr.cmd_tx.send(WorkerCmd::Disconnect(k));
+        for key in mgr.keys().into_iter().filter(|k| k.owner == owner) {
+            mgr.remove(key);
         }
     });
 }
@@ -721,25 +679,10 @@ pub unsafe extern "C" fn winewayland_sni_prune_dead_owners(
         let (Some(mgr), Some(check)) = (manager(), is_alive) else {
             return;
         };
-        let keys: Vec<IconKey> = mgr
-            .icons
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .keys()
-            .copied()
-            .collect();
-        for key in keys {
+        for key in mgr.keys() {
             if check(key.owner, user_data) == 0 {
                 wine_warn!("window {:#x} was destroyed, removing icon {:#x}", key.owner, key.id);
-                let removed = mgr
-                    .icons
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&key)
-                    .is_some();
-                if removed {
-                    let _ = mgr.cmd_tx.send(WorkerCmd::Disconnect(key));
-                }
+                mgr.remove(key);
             }
         }
     });
@@ -772,20 +715,16 @@ pub unsafe extern "C" fn winewayland_sni_poll_click(
     };
 
     ffi_guard("winewayland_sni_poll_click_post", 0, || {
-        let kind = mgr
-            .click_tracker
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .classify(raw.key, raw.button, raw.at_ms, dblclk_ms);
+        let kind = lock(&mgr.click_tracker).classify(raw.key, raw.button, raw.at_ms, dblclk_ms);
         if kind == ClickKind::Ignore {
             return 0;
         }
         let (callback_message, version) = {
-            let icons = mgr.icons.lock().unwrap_or_else(|e| e.into_inner());
+            let icons = lock(&mgr.icons);
             let Some(data) = icons.get(&raw.key) else {
                 return 0;
             };
-            let d = data.lock().unwrap_or_else(|e| e.into_inner());
+            let d = lock(&data);
             (d.callback_message, d.version)
         };
         if !out.is_null() {

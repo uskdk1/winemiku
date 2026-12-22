@@ -94,10 +94,7 @@ pub extern "C" fn winewayland_owner_is_app_drag(is_toplevel: u32, style: u32, ol
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RawRect {
-        RawRect { left, top, right, bottom }
-    }
+    use crate::geom::rect;
 
     #[test]
     fn owner_is_shadow_target_then_hint_for_unmanaged_then_root() {

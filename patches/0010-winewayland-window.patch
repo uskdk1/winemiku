@@ -1,5 +1,5 @@
 diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
-index 1cb525b..6c8934a 100644
+index 1cb525b..10fb12a 100644
 --- a/dlls/winewayland.drv/waylanddrv.h
 +++ b/dlls/winewayland.drv/waylanddrv.h
 @@ -37,6 +37,7 @@
@@ -208,7 +208,15 @@ index 1cb525b..6c8934a 100644
  POINT map_point_from_surface(struct wayland_surface *surface, POINT point);
  void wayland_client_surface_attach(struct wayland_client_surface *client, HWND toplevel, const RECT *rect);
  void wayland_surface_ensure_contents(struct wayland_surface *surface);
-@@ -392,6 +432,7 @@ struct wayland_win_data
+@@ -367,6 +407,7 @@ struct wayland_shm_buffer *wayland_shm_buffer_create(int width, int height,
+                                                      enum wl_shm_format format);
+ struct wayland_shm_buffer *wayland_shm_buffer_from_color_bitmaps(HDC hdc, HBITMAP color,
+                                                                  HBITMAP mask, BOOL allow_padding);
++BOOL get_color_bitmap_argb(HDC hdc, HBITMAP color, HBITMAP mask, const BITMAP *bm, unsigned int *bits);
+ void wayland_shm_buffer_ref(struct wayland_shm_buffer *shm_buffer);
+ void wayland_shm_buffer_unref(struct wayland_shm_buffer *shm_buffer);
+ 
+@@ -392,6 +433,7 @@ struct wayland_win_data
      BOOL resizeable;
      BOOL managed;
      BOOL layered_attribs_set;
@@ -216,7 +224,7 @@ index 1cb525b..6c8934a 100644
  };
  
  struct wayland_win_data *wayland_win_data_get(HWND hwnd);
-@@ -399,6 +440,7 @@ void wayland_win_data_release(struct wayland_win_data *data);
+@@ -399,6 +441,7 @@ void wayland_win_data_release(struct wayland_win_data *data);
  
  struct wayland_client_surface *get_client_surface(HWND hwnd);
  void set_client_surface(HWND hwnd, struct wayland_client_surface *client);
@@ -224,7 +232,7 @@ index 1cb525b..6c8934a 100644
  BOOL set_window_surface_contents(HWND hwnd, struct wayland_shm_buffer *shm_buffer, HRGN damage_region);
  struct wayland_shm_buffer *get_window_surface_contents(HWND hwnd);
  void wayland_window_init(void);
-@@ -420,6 +462,7 @@ void activate_keyboard_hkl(HWND hwnd, BOOL ime);
+@@ -420,6 +463,7 @@ void activate_keyboard_hkl(HWND hwnd, BOOL ime);
  void wayland_pointer_init(struct wl_pointer *wl_pointer);
  void wayland_pointer_deinit(void);
  void wayland_pointer_clear_constraint(void);
@@ -232,7 +240,7 @@ index 1cb525b..6c8934a 100644
  
  /**********************************************************************
   *          Wayland text input
-@@ -433,6 +476,7 @@ void wayland_text_input_deinit(void);
+@@ -433,6 +477,7 @@ void wayland_text_input_deinit(void);
   */
  
  void wayland_data_device_init(void);
@@ -240,7 +248,26 @@ index 1cb525b..6c8934a 100644
  
  /**********************************************************************
   *          Helpers
-@@ -459,11 +503,27 @@ RGNDATA *get_region_data(HRGN region);
+@@ -447,6 +492,18 @@ static inline BOOL intersect_rect(RECT *dst, const RECT *src1, const RECT *src2)
+     return !IsRectEmpty(dst);
+ }
+ 
++static inline struct wayland_rs_rect rs_rect(const RECT *rect)
++{
++    struct wayland_rs_rect ret = {rect->left, rect->top, rect->right, rect->bottom};
++    return ret;
++}
++
++static inline RECT rect_from_rs(const struct wayland_rs_rect *rect)
++{
++    RECT ret = {rect->left, rect->top, rect->right, rect->bottom};
++    return ret;
++}
++
+ static inline LRESULT send_message(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
+ {
+     return NtUserMessageCall(hwnd, msg, wparam, lparam, NULL, NtUserSendMessage, FALSE);
+@@ -459,11 +516,27 @@ RGNDATA *get_region_data(HRGN region);
   */
  
  LRESULT WAYLAND_ClipboardWindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
@@ -269,7 +296,7 @@ index 1cb525b..6c8934a 100644
  void WAYLAND_SetLayeredWindowAttributes(HWND hwnd, COLORREF key, BYTE alpha, DWORD flags);
  void WAYLAND_SetWindowIcons(HWND hwnd, HICON icon, const ICONINFO *ii, HICON icon_small, const ICONINFO *ii_small);
 diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
-index 270fdfb..b571a38 100644
+index 270fdfb..78f3fd1 100644
 --- a/dlls/winewayland.drv/window.c
 +++ b/dlls/winewayland.drv/window.c
 @@ -35,6 +35,29 @@
@@ -302,16 +329,7 @@ index 270fdfb..b571a38 100644
  
  static int wayland_win_data_cmp_rb(const void *key,
                                     const struct rb_entry *entry)
-@@ -132,35 +155,33 @@ void wayland_win_data_release(struct wayland_win_data *data)
-     pthread_mutex_unlock(&win_data_mutex);
- }
- 
-+static struct wayland_rs_rect rs_rect(const RECT *rect)
-+{
-+    struct wayland_rs_rect ret = {rect->left, rect->top, rect->right, rect->bottom};
-+    return ret;
-+}
-+
+@@ -135,32 +158,24 @@ void wayland_win_data_release(struct wayland_win_data *data)
  static void wayland_win_data_get_config(struct wayland_win_data *data,
                                          struct wayland_window_config *conf)
  {
@@ -353,7 +371,7 @@ index 270fdfb..b571a38 100644
      conf->managed = data->managed;
  }
  
-@@ -174,20 +195,41 @@ static void reapply_cursor_clipping(void)
+@@ -174,20 +189,38 @@ static void reapply_cursor_clipping(void)
  
  static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *data, struct wayland_surface *owner_surface)
  {
@@ -373,10 +391,7 @@ index 270fdfb..b571a38 100644
 -               (!(exstyle & WS_EX_LAYERED) || data->layered_attribs_set);
 +    input.style = NtUserGetWindowLongW(data->hwnd, GWL_STYLE);
 +    input.ex_style = NtUserGetWindowLongW(data->hwnd, GWL_EXSTYLE);
-+    input.window_rect.left = data->rects.window.left;
-+    input.window_rect.top = data->rects.window.top;
-+    input.window_rect.right = data->rects.window.right;
-+    input.window_rect.bottom = data->rects.window.bottom;
++    input.window_rect = rs_rect(&data->rects.window);
 +    input.layered_attribs_set = !!data->layered_attribs_set;
 +    input.managed = !!data->managed;
 +    input.is_owner_shadow = !!data->is_owner_shadow;
@@ -403,7 +418,7 @@ index 270fdfb..b571a38 100644
  
      /* we can temporarily clear the role of a surface but cannot assign a different one after it's set */
      if ((surface = data->wayland_surface) && role && surface->role && surface->role != role)
-@@ -202,11 +244,9 @@ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *dat
+@@ -202,11 +235,9 @@ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *dat
  
      if (!(surface = data->wayland_surface) && !(surface = wayland_surface_create(data->hwnd))) return FALSE;
  
@@ -418,7 +433,7 @@ index 270fdfb..b571a38 100644
      wl_surface_set_input_region(surface->wl_surface, input_region);
      if (input_region) wl_region_destroy(input_region);
  
-@@ -224,6 +264,12 @@ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *dat
+@@ -224,6 +255,12 @@ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *dat
      case WAYLAND_SURFACE_ROLE_SUBSURFACE:
          wayland_surface_make_subsurface(surface, owner_surface);
          break;
@@ -431,7 +446,7 @@ index 270fdfb..b571a38 100644
      }
  
      wayland_win_data_get_config(data, &surface->window);
-@@ -239,55 +285,21 @@ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *dat
+@@ -239,55 +276,21 @@ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *dat
  
  static void wayland_surface_update_state_toplevel(struct wayland_surface *surface)
  {
@@ -502,7 +517,7 @@ index 270fdfb..b571a38 100644
  }
  
  static void wayland_win_data_update_wayland_state(struct wayland_win_data *data)
-@@ -306,8 +318,13 @@ static void wayland_win_data_update_wayland_state(struct wayland_win_data *data)
+@@ -306,8 +309,13 @@ static void wayland_win_data_update_wayland_state(struct wayland_win_data *data)
          TRACE("hwnd=%p subsurface owner=%p\n", surface->hwnd, surface->owner_hwnd);
          /* Although subsurfaces don't have a dedicated surface config mechanism,
           * we use the config fields to mark them as updated. */
@@ -518,7 +533,7 @@ index 270fdfb..b571a38 100644
          break;
      }
  
-@@ -357,46 +374,74 @@ static BOOL has_owned_popups(HWND hwnd)
+@@ -357,46 +365,74 @@ static BOOL has_owned_popups(HWND hwnd)
      return ret;
  }
  
@@ -542,8 +557,7 @@ index 270fdfb..b571a38 100644
   */
 -static BOOL is_window_managed(HWND hwnd, UINT swp_flags, BOOL fullscreen)
 +static BOOL is_popup_near_toplevel(HWND toplevel, const RECT *rect)
- {
--    DWORD style, ex_style;
++{
 +    struct wayland_win_data *data;
 +    struct wayland_rs_rect owner_rect, popup_rect;
 +    BOOL ret;
@@ -558,6 +572,13 @@ index 270fdfb..b571a38 100644
 +    wayland_win_data_release(data);
 +    return ret;
 +}
++
++static HWND find_popup_owner(HWND hwnd, const RECT *rect)
+ {
+-    DWORD style, ex_style;
++    HWND *list, ret = 0;
++    BOOL below = FALSE;
++    UINT i;
  
 -    /* child windows are not managed */
 -    style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
@@ -583,12 +604,6 @@ index 270fdfb..b571a38 100644
 -    if (has_owned_popups(hwnd)) return TRUE;
 -    /* default: not managed */
 -    return FALSE;
-+static HWND find_popup_owner(HWND hwnd, const RECT *rect)
-+{
-+    HWND *list, ret = 0;
-+    BOOL below = FALSE;
-+    UINT i;
-+
 +    if (!(list = build_hwnd_list())) return 0;
 +
 +    for (i = 0; list[i] != HWND_BOTTOM && !ret; i++)
@@ -628,7 +643,7 @@ index 270fdfb..b571a38 100644
  }
  
  /***********************************************************************
-@@ -408,7 +453,10 @@ void WAYLAND_DestroyWindow(HWND hwnd)
+@@ -408,7 +444,10 @@ void WAYLAND_DestroyWindow(HWND hwnd)
  
      TRACE("%p\n", hwnd);
  
@@ -639,7 +654,7 @@ index 270fdfb..b571a38 100644
      wayland_win_data_destroy(data);
  }
  
-@@ -434,26 +482,118 @@ BOOL WAYLAND_WindowPosChanging(HWND hwnd, UINT swp_flags, BOOL shaped, const str
+@@ -434,26 +473,118 @@ BOOL WAYLAND_WindowPosChanging(HWND hwnd, UINT swp_flags, BOOL shaped, const str
  void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT swp_flags,
                                const struct window_rects *new_rects, struct window_surface *surface)
  {
@@ -763,7 +778,7 @@ index 270fdfb..b571a38 100644
  
      if (!surface)
      {
-@@ -466,24 +606,107 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+@@ -466,24 +597,106 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
      else if (wayland_win_data_create_wayland_surface(data, owner_surface))
      {
          wayland_win_data_update_wayland_state(data);
@@ -781,6 +796,24 @@ index 270fdfb..b571a38 100644
 +
 +    if (expose) NtUserExposeWindowSurface(hwnd, 0, NULL);
 +    if (dragged) wayland_pointer_release_left_button(hwnd, button_serial);
++}
++
++/* Monitor info in raw (per-monitor aware) coordinates, whatever the thread's DPI awareness is. */
++static BOOL get_raw_monitor_info(HMONITOR monitor, MONITORINFO *mi)
++{
++    UINT context = NtUserSetThreadDpiAwarenessContext(NTUSER_DPI_PER_MONITOR_AWARE);
++    BOOL ret = NtUserGetMonitorInfo(monitor, mi);
++    NtUserSetThreadDpiAwarenessContext(context);
++    return ret;
++}
++
++/* The monitor nearest to the window and its raw info, or 0. */
++static HMONITOR get_raw_window_monitor(HWND hwnd, MONITORINFO *mi)
++{
++    UINT context = NtUserSetThreadDpiAwarenessContext(NTUSER_DPI_PER_MONITOR_AWARE);
++    HMONITOR monitor = NtUserMonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
++    NtUserSetThreadDpiAwarenessContext(context);
++    return monitor && get_raw_monitor_info(monitor, mi) ? monitor : 0;
 +}
 +
 +/**********************************************************************
@@ -806,9 +839,7 @@ index 270fdfb..b571a38 100644
 +    if ((surface = data->wayland_surface) && wayland_surface_is_toplevel(surface))
 +    {
 +        winewayland_win_state_configs(surface->rs_state, &configs);
-+        if (configs.requested.serial &&
-+            (configs.requested.state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED) &&
-+            !(configs.requested.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN))
++        if (configs.requested.serial && winewayland_config_fills_work_area(configs.requested.state))
 +        {
 +            SetRect(&rect, 0, 0, configs.requested.width, configs.requested.height);
 +            rect = map_rect_from_surface(surface, rect);
@@ -819,13 +850,7 @@ index 270fdfb..b571a38 100644
 +    width = rect.right - rect.left;
 +    height = rect.bottom - rect.top;
 +    if (width <= 0 || height <= 0 || width > 0xffff || height > 0xffff) return FALSE;
-+    {
-+        UINT context = NtUserSetThreadDpiAwarenessContext(NTUSER_DPI_PER_MONITOR_AWARE);
-+        BOOL ok = (monitor = NtUserMonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)) &&
-+                  NtUserGetMonitorInfo(monitor, &mi);
-+        NtUserSetThreadDpiAwarenessContext(context);
-+        if (!ok) return FALSE;
-+    }
++    if (!(monitor = get_raw_window_monitor(hwnd, &mi))) return FALSE;
 +    if (mi.rcWork.right - mi.rcWork.left == width && mi.rcWork.bottom - mi.rcWork.top == height)
 +        return FALSE;
 +
@@ -836,12 +861,7 @@ index 270fdfb..b571a38 100644
 +                      MAKELONG(mi.rcMonitor.left, mi.rcMonitor.top), MAKELONG(width, height),
 +                      &params, NtUserSendMessageTimeout, FALSE);
 +
-+    {
-+        UINT context = NtUserSetThreadDpiAwarenessContext(NTUSER_DPI_PER_MONITOR_AWARE);
-+        BOOL ok = NtUserGetMonitorInfo(monitor, &new_mi);
-+        NtUserSetThreadDpiAwarenessContext(context);
-+        if (!ok || EqualRect(&new_mi.rcWork, &mi.rcWork)) return FALSE;
-+    }
++    if (!get_raw_monitor_info(monitor, &new_mi) || EqualRect(&new_mi.rcWork, &mi.rcWork)) return FALSE;
 +    SetRect(moved, new_mi.rcWork.left - mi.rcWork.left, new_mi.rcWork.top - mi.rcWork.top,
 +            new_mi.rcWork.right - mi.rcWork.right, new_mi.rcWork.bottom - mi.rcWork.bottom);
 +    return TRUE;
@@ -854,8 +874,7 @@ index 270fdfb..b571a38 100644
 -    UINT flags = 0;
 +    RECT work_moved = {0};
 +    MONITORINFO mi = {.cbSize = sizeof(mi)};
-+    BOOL has_monitor = FALSE;
-+    BOOL work_changed = wayland_learn_work_area(hwnd, &work_moved);
++    BOOL has_monitor, work_changed = wayland_learn_work_area(hwnd, &work_moved);
      uint32_t state;
 -    DWORD style;
 -    BOOL needs_enter_size_move = FALSE;
@@ -869,16 +888,11 @@ index 270fdfb..b571a38 100644
 +    struct wayland_rs_configure_input rs_inp = {0};
 +    int32_t rs_err;
 +
-+    {
-+        UINT context = NtUserSetThreadDpiAwarenessContext(NTUSER_DPI_PER_MONITOR_AWARE);
-+        HMONITOR monitor = NtUserMonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-+        has_monitor = monitor && NtUserGetMonitorInfo(monitor, &mi);
-+        NtUserSetThreadDpiAwarenessContext(context);
-+    }
++    has_monitor = !!get_raw_window_monitor(hwnd, &mi);
  
      if (!(data = wayland_win_data_get(hwnd))) return;
      if (!(surface = data->wayland_surface))
-@@ -499,115 +722,148 @@ static void wayland_configure_window(HWND hwnd)
+@@ -499,115 +712,125 @@ static void wayland_configure_window(HWND hwnd)
          return;
      }
  
@@ -886,36 +900,15 @@ index 270fdfb..b571a38 100644
 +    cur_style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
 +
 +    rs_inp.cur_style = cur_style;
-+    rs_inp.cur_window_rect.left = data->rects.window.left;
-+    rs_inp.cur_window_rect.top = data->rects.window.top;
-+    rs_inp.cur_window_rect.right = data->rects.window.right;
-+    rs_inp.cur_window_rect.bottom = data->rects.window.bottom;
-+    rs_inp.cur_client_rect.left = data->rects.client.left;
-+    rs_inp.cur_client_rect.top = data->rects.client.top;
-+    rs_inp.cur_client_rect.right = data->rects.client.right;
-+    rs_inp.cur_client_rect.bottom = data->rects.client.bottom;
-+    rs_inp.cur_visible_rect.left = data->rects.visible.left;
-+    rs_inp.cur_visible_rect.top = data->rects.visible.top;
-+    rs_inp.cur_visible_rect.right = data->rects.visible.right;
-+    rs_inp.cur_visible_rect.bottom = data->rects.visible.bottom;
++    rs_inp.cur_window_rect = rs_rect(&data->rects.window);
++    rs_inp.cur_client_rect = rs_rect(&data->rects.client);
++    rs_inp.cur_visible_rect = rs_rect(&data->rects.visible);
 +    rs_inp.has_monitor = has_monitor ? 1 : 0;
-+    rs_inp.monitor_rect.left = mi.rcMonitor.left;
-+    rs_inp.monitor_rect.top = mi.rcMonitor.top;
-+    rs_inp.monitor_rect.right = mi.rcMonitor.right;
-+    rs_inp.monitor_rect.bottom = mi.rcMonitor.bottom;
-+    rs_inp.work_rect.left = mi.rcWork.left;
-+    rs_inp.work_rect.top = mi.rcWork.top;
-+    rs_inp.work_rect.right = mi.rcWork.right;
-+    rs_inp.work_rect.bottom = mi.rcWork.bottom;
++    rs_inp.monitor_rect = rs_rect(&mi.rcMonitor);
++    rs_inp.work_rect = rs_rect(&mi.rcWork);
 +    rs_inp.work_changed = work_changed ? 1 : 0;
-+    rs_inp.work_moved.left = work_moved.left;
-+    rs_inp.work_moved.top = work_moved.top;
-+    rs_inp.work_moved.right = work_moved.right;
-+    rs_inp.work_moved.bottom = work_moved.bottom;
-+    rs_inp.window_rect.left = surface->window.rect.left;
-+    rs_inp.window_rect.top = surface->window.rect.top;
-+    rs_inp.window_rect.right = surface->window.rect.right;
-+    rs_inp.window_rect.bottom = surface->window.rect.bottom;
++    rs_inp.work_moved = rs_rect(&work_moved);
++    rs_inp.window_rect = rs_rect(&surface->window.rect);
 +    rs_inp.window_state = surface->window.state;
 +    rs_inp.window_scale = surface->window.scale;
 +    rs_inp.window_resizeable = surface->window.resizeable ? 1 : 0;
@@ -1080,9 +1073,7 @@ index 270fdfb..b571a38 100644
 +    if (rs_dec.has_set_pos)
      {
 -        flags |= SWP_NOSENDCHANGING;
-+        SetRect(&rect, rs_dec.set_pos_rect.left, rs_dec.set_pos_rect.top,
-+                rs_dec.set_pos_rect.right, rs_dec.set_pos_rect.bottom);
-+        NtUserSetRawWindowPos(hwnd, rect, rs_dec.set_pos_flags, FALSE);
++        NtUserSetRawWindowPos(hwnd, rect_from_rs(&rs_dec.set_pos_rect), rs_dec.set_pos_flags, FALSE);
      }
  
 -    NtUserSetRawWindowPos(hwnd, rect, flags, FALSE);
@@ -1109,7 +1100,7 @@ index 270fdfb..b571a38 100644
  }
  
  /**********************************************************************
-@@ -623,9 +879,26 @@ LRESULT WAYLAND_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+@@ -623,9 +846,26 @@ LRESULT WAYLAND_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
      case WM_WAYLAND_CONFIGURE:
          wayland_configure_window(hwnd);
          return 0;
@@ -1136,7 +1127,7 @@ index 270fdfb..b571a38 100644
      default:
          FIXME("got window msg %x hwnd %p wp %lx lp %lx\n", msg, hwnd, (long)wp, lp);
          return 0;
-@@ -748,8 +1021,6 @@ LRESULT WAYLAND_SysCommand(HWND hwnd, WPARAM wparam, LPARAM lparam, const POINT
+@@ -748,8 +988,6 @@ LRESULT WAYLAND_SysCommand(HWND hwnd, WPARAM wparam, LPARAM lparam, const POINT
      LRESULT ret = -1;
      WPARAM command = wparam & 0xfff0;
      uint32_t button_serial;
@@ -1145,7 +1136,7 @@ index 270fdfb..b571a38 100644
      struct wayland_win_data *data;
  
      TRACE("cmd=%lx hwnd=%p, %lx, %lx\n",
-@@ -764,25 +1035,14 @@ LRESULT WAYLAND_SysCommand(HWND hwnd, WPARAM wparam, LPARAM lparam, const POINT
+@@ -764,25 +1002,14 @@ LRESULT WAYLAND_SysCommand(HWND hwnd, WPARAM wparam, LPARAM lparam, const POINT
  
      if (command == SC_MOVE || command == SC_SIZE)
      {
@@ -1176,7 +1167,7 @@ index 270fdfb..b571a38 100644
              ret = 0;
          }
      }
-@@ -837,6 +1097,47 @@ void set_client_surface(HWND hwnd, struct wayland_client_surface *new_client)
+@@ -837,6 +1064,47 @@ void set_client_surface(HWND hwnd, struct wayland_client_surface *new_client)
      wayland_win_data_release(data);
  }
  
@@ -1224,7 +1215,7 @@ index 270fdfb..b571a38 100644
  BOOL set_window_surface_contents(HWND hwnd, struct wayland_shm_buffer *shm_buffer, HRGN damage_region)
  {
      struct wayland_surface *wayland_surface;
-@@ -847,7 +1148,18 @@ BOOL set_window_surface_contents(HWND hwnd, struct wayland_shm_buffer *shm_buffe
+@@ -847,7 +1115,18 @@ BOOL set_window_surface_contents(HWND hwnd, struct wayland_shm_buffer *shm_buffe
  
      if ((wayland_surface = data->wayland_surface))
      {
@@ -1246,10 +1237,10 @@ index 270fdfb..b571a38 100644
              wl_surface_commit(wayland_surface->wl_surface);
 diff --git a/dlls/winewayland.drv/winewayland_rs.h b/dlls/winewayland.drv/winewayland_rs.h
 new file mode 100644
-index 0000000..1362287
+index 0000000..696d6ef
 --- /dev/null
 +++ b/dlls/winewayland.drv/winewayland_rs.h
-@@ -0,0 +1,448 @@
+@@ -0,0 +1,451 @@
 +/*
 + * C declarations of winewayland-rs (rust/crates/winewayland-rs)
 + *
@@ -1460,6 +1451,9 @@ index 0000000..1362287
 +C_ASSERT(sizeof(struct wayland_rs_configs) == 60);
 +C_ASSERT(sizeof(struct wayland_rs_configure_input) == 144);
 +C_ASSERT(sizeof(struct wayland_rs_configure_decision) == 64);
++
++/* maximized and not fullscreen: the window fits the work area, not the monitor */
++extern int32_t winewayland_config_fills_work_area(uint32_t state);
 +
 +extern void *winewayland_win_state_new(void);
 +extern void winewayland_win_state_free(void *ptr);

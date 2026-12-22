@@ -133,10 +133,10 @@ index 67d3dc8..6580831 100644
  }
 diff --git a/dlls/winewayland.drv/hwnd_frames.c b/dlls/winewayland.drv/hwnd_frames.c
 new file mode 100644
-index 0000000..ff9432f
+index 0000000..c57415e
 --- /dev/null
 +++ b/dlls/winewayland.drv/hwnd_frames.c
-@@ -0,0 +1,1092 @@
+@@ -0,0 +1,1079 @@
 +/*
 + * Frames of windows whose toplevel belongs to another process
 + *
@@ -413,7 +413,8 @@ index 0000000..ff9432f
 +{
 +}
 +
-+static BOOL slot_has_pixels(const char *bits, int stride, const struct wayland_rs_rect *copy)
++/* does any pixel have one of the mask bits set? */
++static BOOL slot_has_bits(const char *bits, int stride, const struct wayland_rs_rect *copy, UINT32 mask)
 +{
 +    int x, y;
 +
@@ -422,22 +423,7 @@ index 0000000..ff9432f
 +        const UINT32 *row = (const UINT32 *)(bits + (size_t)y * stride);
 +
 +        for (x = copy->left; x < copy->right; x++)
-+            if (row[x]) return TRUE;
-+    }
-+    return FALSE;
-+}
-+
-+/* does the picture carry alpha (the web view's composition does, GDI drawing leaves it 0)? */
-+static BOOL slot_has_alpha(const char *bits, int stride, const struct wayland_rs_rect *copy)
-+{
-+    int x, y;
-+
-+    for (y = copy->top; y < copy->bottom; y++)
-+    {
-+        const UINT32 *row = (const UINT32 *)(bits + (size_t)y * stride);
-+
-+        for (x = copy->left; x < copy->right; x++)
-+            if (row[x] >> 24) return TRUE;
++            if (row[x] & mask) return TRUE;
 +    }
 +    return FALSE;
 +}
@@ -447,7 +433,7 @@ index 0000000..ff9432f
 +                           const BITMAPINFO *shape_info, const void *shape_bits)
 +{
 +    struct producer_surface *surface = producer_cast(window_surface);
-+    struct wayland_rs_rect rs_dirty = {dirty->left, dirty->top, dirty->right, dirty->bottom}, copy;
++    struct wayland_rs_rect rs_dirty = rs_rect(dirty), copy;
 +    HWND hwnd = window_surface->hwnd;
 +    hwnd_dmabuf_frame_desc_t desc;
 +    int slot, err, y, stride = surface->layout.stride;
@@ -483,9 +469,12 @@ index 0000000..ff9432f
 +    /* not sent, not committed: the damage stays for the flush after the app painted */
 +    if (surface->skip_blank && !surface->has_content)
 +    {
-+        if (!slot_has_pixels((const char *)surface->slots[slot].bits, stride, &copy)) return TRUE;
-+        /* shown with its alpha: the parts the app left transparent (rounded corners, margins) are not black */
-+        if (slot_has_alpha((const char *)surface->slots[slot].bits, stride, &copy))
++        const char *bits = surface->slots[slot].bits;
++
++        if (!slot_has_bits(bits, stride, &copy, 0xffffffff)) return TRUE;
++        /* The picture carries alpha (the web view's composition does, GDI drawing leaves it 0). It is
++         * shown with it: the parts the app left transparent (rounded corners, margins) are not black */
++        if (slot_has_bits(bits, stride, &copy, 0xff000000))
 +            winewayland_frames_producer_set_argb(surface->rs);
 +        surface->has_content = TRUE;
 +    }
@@ -934,10 +923,8 @@ index 0000000..ff9432f
 +static void piece_apply_geometry(struct frame_piece *piece, struct wayland_surface *parent,
 +                                 const struct wayland_rs_frame_geometry *geometry)
 +{
-+    RECT rect;
++    RECT rect = map_rect_to_surface(parent, rect_from_rs(&geometry->dst));
 +
-+    SetRect(&rect, geometry->dst.left, geometry->dst.top, geometry->dst.right, geometry->dst.bottom);
-+    rect = map_rect_to_surface(parent, rect);
 +    wl_subsurface_set_position(piece->wl_subsurface, rect.left, rect.top);
 +    if (geometry->full_source)
 +        wp_viewport_set_source(piece->wp_viewport, wl_fixed_from_int(-1), wl_fixed_from_int(-1),
@@ -1230,7 +1217,7 @@ index 0000000..ff9432f
 +    pthread_mutex_unlock(&consumer_mutex);
 +}
 diff --git a/dlls/winewayland.drv/window_surface.c b/dlls/winewayland.drv/window_surface.c
-index 36a825a..0c55cd7 100644
+index 36a825a..e59930d 100644
 --- a/dlls/winewayland.drv/window_surface.c
 +++ b/dlls/winewayland.drv/window_surface.c
 @@ -46,8 +46,15 @@ struct wayland_window_surface
@@ -1267,7 +1254,7 @@ index 36a825a..0c55cd7 100644
 +
 +    for (i = 0; i < count; i++)
 +    {
-+        SetRect(&hole, holes[i].left, holes[i].top, holes[i].right, holes[i].bottom);
++        hole = rect_from_rs(&holes[i]);
 +        if (!intersect_rect(&rect, &hole, &buffer_rect)) continue;
 +        for (y = rect.top; y < rect.bottom; y++)
 +            memset((UINT32 *)buffer->map_data + (size_t)y * buffer->width + rect.left, 0,
@@ -1376,7 +1363,7 @@ index 36a825a..0c55cd7 100644
 +            size_t k;
 +
 +            for (k = 0; k < hole_count; k++)
-+                SetRect(&hole_rects[k], holes[k].left, holes[k].top, holes[k].right, holes[k].bottom);
++                hole_rects[k] = rect_from_rs(&holes[k]);
 +            if (set_window_surface_opaque_region(window_surface->hwnd, opaque, hole_rects, hole_count))
 +                wws->opaque_region = opaque;
 +        }

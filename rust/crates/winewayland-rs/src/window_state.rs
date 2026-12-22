@@ -10,7 +10,7 @@
 //! - 고정 명령 배열(`MAX_COMMANDS = 16`)을 초과하면 조용히 자르지 않고 에러를 반환한다.
 
 use crate::geom::{clamp_rect_to_monitor, RawRect, Win32Rect};
-use crate::policy::WS_MAXIMIZE;
+use crate::policy::{SWP_NOACTIVATE, WS_MAXIMIZE};
 use crate::toplevel::{plan_state_sync, StateSync};
 use wine_ffi::ffi_guard;
 
@@ -24,10 +24,14 @@ pub const STATE_FULLSCREEN: u32 = 1 << 3;
 pub const SWP_NOSIZE: u32 = 0x0001;
 pub const SWP_NOMOVE: u32 = 0x0002;
 pub const SWP_NOZORDER: u32 = 0x0004;
-pub const SWP_NOACTIVATE: u32 = 0x0010;
 pub const SWP_FRAMECHANGED: u32 = 0x0020;
 pub const SWP_NOOWNERZORDER: u32 = 0x0200;
 pub const SWP_NOSENDCHANGING: u32 = 0x0400;
+
+/// 최대화(전체화면은 아님): 창은 모니터가 아니라 작업 영역에 맞추고, 그 밖으로 나간 프레임은 잘라 낸다.
+pub fn fills_work_area(state: u32) -> bool {
+    state & (STATE_MAXIMIZED | STATE_FULLSCREEN) == STATE_MAXIMIZED
+}
 
 pub const MAX_COMMANDS: usize = 16;
 
@@ -79,15 +83,19 @@ pub struct WindowConfig {
 }
 
 impl WindowConfig {
+    fn valid_scale(&self) -> f64 {
+        if self.scale > 0.0 { self.scale } else { 1.0 }
+    }
+
     fn map_from_surface(&self, w: i32, h: i32) -> (i32, i32) {
-        let s = if self.scale > 0.0 { self.scale } else { 1.0 };
+        let s = self.valid_scale();
         ((w as f64 * s).round() as i32, (h as f64 * s).round() as i32)
     }
 
     /// C `map_rect_to_surface`와 같게 각 변을 따로 반올림한 뒤 폭·높이를 구한다.
     /// (폭을 한 번에 반올림하면 분수 배율에서 1px 어긋나 `cw == width` 같은 정확 비교가 달라진다)
     fn map_rect_to_surface(&self, r: Win32Rect) -> (i32, i32) {
-        let s = if self.scale > 0.0 { self.scale } else { 1.0 };
+        let s = self.valid_scale();
         let map = |v: i32| (v as f64 / s).round() as i32;
         (map(r.0.right) - map(r.0.left), map(r.0.bottom) - map(r.0.top))
     }
@@ -225,18 +233,6 @@ fn config_is_compatible(cfg: &SurfaceConfig, surface_w: i32, surface_h: i32, win
     true
 }
 
-fn intersect_rect(a: Win32Rect, b: Win32Rect) -> Option<Win32Rect> {
-    let left = a.0.left.max(b.0.left);
-    let top = a.0.top.max(b.0.top);
-    let right = a.0.right.min(b.0.right);
-    let bottom = a.0.bottom.min(b.0.bottom);
-    if left < right && top < bottom {
-        Some(Win32Rect::new(left, top, right, bottom))
-    } else {
-        None
-    }
-}
-
 /// 상태 전이 함수: 이벤트를 받아 상태를 바꾸고, C 가 실행할 명령을 돌려준다.
 pub fn step(state: &mut WinState, ev: Event) -> Result<Vec<Command>, StepError> {
     let mut cmds = Vec::new();
@@ -341,14 +337,14 @@ pub fn step(state: &mut WinState, ev: Event) -> Result<Vec<Command>, StepError> 
                 && config_is_compatible(&state.processing, surf_w, surf_h, window.state)
             {
                 flags |= SWP_NOSIZE;
-            } else if (cfg_state & STATE_MAXIMIZED) != 0
-                && (cfg_state & STATE_FULLSCREEN) == 0
+            } else if fills_work_area(cfg_state)
                 && (window.state & STATE_MAXIMIZED) != 0
             {
                 let (cw, ch) = window.map_rect_to_surface(cur_client_rect);
                 let vis_surf = monitor
-                    .and_then(|m| intersect_rect(m.work, cur_window_rect))
-                    .map(|v| window.map_rect_to_surface(v))
+                    .map(|m| m.work.0.intersect(cur_window_rect.0))
+                    .filter(|v| !v.is_empty())
+                    .map(|v| window.map_rect_to_surface(Win32Rect(v)))
                     .unwrap_or((0, 0));
                 if cw == width && ch == height {
                     flags |= SWP_NOSIZE;
@@ -890,6 +886,12 @@ pub unsafe extern "C" fn winewayland_win_state_on_configure(
     })
 }
 
+/// `fills_work_area` 의 C 진입점. `state` 는 `enum wayland_surface_config_state`.
+#[no_mangle]
+pub extern "C" fn winewayland_config_fills_work_area(state: u32) -> i32 {
+    i32::from(fills_work_area(state))
+}
+
 /// 1 이면 C 는 `wayland_surface_reconfigure` 후 커밋한다.
 #[no_mangle]
 pub unsafe extern "C" fn winewayland_win_state_on_after_set_pos(
@@ -1268,6 +1270,15 @@ mod tests {
         let (sync, limits) = st.plan_state_sync(STATE_MAXIMIZED, false).unwrap();
         assert_eq!(sync.set_maximized, 1);
         assert_eq!((limits.set_min, limits.set_max, limits.max_width), (1, 1, 0));
+    }
+
+    #[test]
+    fn only_maximized_without_fullscreen_fills_work_area() {
+        assert!(fills_work_area(STATE_MAXIMIZED));
+        assert!(fills_work_area(STATE_MAXIMIZED | STATE_RESIZING | STATE_TILED));
+        assert!(!fills_work_area(STATE_MAXIMIZED | STATE_FULLSCREEN));
+        assert!(!fills_work_area(STATE_FULLSCREEN));
+        assert!(!fills_work_area(0));
     }
 
     #[test]

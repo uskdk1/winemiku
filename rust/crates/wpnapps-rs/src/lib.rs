@@ -3,15 +3,15 @@
 //! C 어댑터(`dlls/wpnapps/unixlib.c`)는 Wine Unixlib 진입점과 문자열/정수 전달만 담당하고,
 //! D-Bus 연결·메서드 호출·시그널 구독·이벤트 큐는 이 크레이트가 소유한다.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::ffi::{c_char, CStr};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
-use wine_ffi::{ffi_guard, wine_trace, wine_warn};
+use wine_ffi::{ffi_guard, lock, wine_trace, wine_warn, EventQueue};
 use zbus::blocking::Connection;
 use zbus::blocking::MessageIterator;
 use zbus::message::Type as MessageType;
@@ -21,8 +21,6 @@ use zbus::MatchRule;
 const NOTIF_BUS_NAME: &str = "org.freedesktop.Notifications";
 const NOTIF_OBJ_PATH: &str = "/org/freedesktop/Notifications";
 const NOTIF_IFACE: &str = "org.freedesktop.Notifications";
-
-const EVENT_QUEUE_CAP: usize = 64;
 
 pub const NOTIF_EVENT_NONE: u32 = 0;
 pub const NOTIF_EVENT_ACTIVATED: u32 = 1;
@@ -35,35 +33,6 @@ struct NotifEvent {
     reason: u32,
 }
 
-#[derive(Default)]
-struct EventQueue {
-    items: Mutex<VecDeque<NotifEvent>>,
-    cvar: Condvar,
-}
-
-impl EventQueue {
-    fn push(&self, ev: NotifEvent) {
-        let mut q = self.items.lock().unwrap_or_else(|e| e.into_inner());
-        if q.len() >= EVENT_QUEUE_CAP {
-            q.pop_front();
-        }
-        q.push_back(ev);
-        self.cvar.notify_one();
-    }
-
-    fn wait_pop(&self, timeout: Duration) -> Option<NotifEvent> {
-        let mut q = self.items.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ev) = q.pop_front() {
-            return Some(ev);
-        }
-        let (mut q, _) = self
-            .cvar
-            .wait_timeout(q, timeout)
-            .unwrap_or_else(|e| e.into_inner());
-        q.pop_front()
-    }
-}
-
 /// 세대 번호가 붙은 세션 버스 연결. 리스너 스레드는 자기 세대가 최신일 때만 이벤트를 넣는다.
 struct LiveConn {
     generation: u64,
@@ -73,7 +42,7 @@ struct LiveConn {
 struct State {
     conn: Mutex<Option<LiveConn>>,
     generation: AtomicU64,
-    events: Arc<EventQueue>,
+    events: Arc<EventQueue<NotifEvent>>,
 }
 
 impl State {
@@ -87,7 +56,7 @@ impl State {
 
     /// 세션 D-Bus 연결을 확보하고, 새로 연결됐으면 시그널 리스너 스레드를 띄운다.
     fn ensure_connection(&self) -> Result<Connection, zbus::Error> {
-        let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = lock(&self.conn);
         if let Some(ref live) = *guard {
             return Ok(live.conn.clone());
         }
@@ -109,7 +78,7 @@ impl State {
     /// `generation` 세대의 연결이 아직 현재 연결이면 버린다 (다음 호출 때 재연결).
     /// 이미 새 연결로 바뀌었으면 그대로 둔다.
     fn reset_connection(&self, generation: u64) {
-        let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = lock(&self.conn);
         if guard.as_ref().is_some_and(|live| live.generation == generation) {
             *guard = None;
             // 옛 리스너가 남아 있어도 더는 이벤트를 넣지 못하게 세대를 올린다
@@ -118,7 +87,7 @@ impl State {
     }
 
     fn current_generation(&self) -> Option<u64> {
-        let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = lock(&self.conn);
         guard.as_ref().map(|live| live.generation)
     }
 }
@@ -134,7 +103,15 @@ fn state() -> &'static State {
     STATE.get_or_init(State::new)
 }
 
-fn spawn_signal_listener(conn: Connection, events: Arc<EventQueue>, generation: u64) {
+/// 세션 버스 연결. 실패하면 로그를 남기고 `None`.
+fn connection() -> Option<Connection> {
+    state()
+        .ensure_connection()
+        .inspect_err(|e| wine_warn!("failed to connect to session D-Bus: {e}"))
+        .ok()
+}
+
+fn spawn_signal_listener(conn: Connection, events: Arc<EventQueue<NotifEvent>>, generation: u64) {
     let rule = match MatchRule::builder()
         .msg_type(MessageType::Signal)
         .interface(NOTIF_IFACE)
@@ -233,13 +210,7 @@ pub unsafe extern "C" fn wpnapps_rs_notify(
         let body = cstr_to_str(body);
         let image_path = cstr_to_str(image_path);
 
-        let conn = match state().ensure_connection() {
-            Ok(c) => c,
-            Err(e) => {
-                wine_warn!("failed to connect to session D-Bus: {e}");
-                return -1;
-            }
-        };
+        let Some(conn) = connection() else { return -1 };
 
         let actions: Vec<&str> = vec!["default", "Open"];
         let mut hints: HashMap<&str, Value<'_>> = HashMap::new();
@@ -294,13 +265,7 @@ pub extern "C" fn wpnapps_rs_close(id: u32) -> i32 {
         if id == 0 {
             return 0;
         }
-        let conn = match state().ensure_connection() {
-            Ok(c) => c,
-            Err(e) => {
-                wine_warn!("failed to connect to session D-Bus: {e}");
-                return -1;
-            }
-        };
+        let Some(conn) = connection() else { return -1 };
         if let Err(e) = conn.call_method(
             Some(NOTIF_BUS_NAME),
             NOTIF_OBJ_PATH,
@@ -362,21 +327,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn event_queue_fifo_and_bounded() {
-        let q = EventQueue::default();
-        for i in 0..(EVENT_QUEUE_CAP as u32 + 5) {
-            q.push(NotifEvent {
-                ev_type: NOTIF_EVENT_ACTIVATED,
-                id: i,
-                reason: 0,
-            });
-        }
-        // 가장 오래된 5개는 버려지고 id=5부터 남아야 함
-        let first = q.wait_pop(Duration::from_millis(1)).unwrap();
-        assert_eq!(first.id, 5);
-    }
-
-    #[test]
     fn only_transport_errors_trigger_reconnect() {
         // 알림 데몬이 없을 때(ServiceUnknown)는 버스 연결이 살아 있으므로 재연결(=리스너 중복) 금지
         let no_daemon = zbus::Error::FDO(Box::new(zbus::fdo::Error::ServiceUnknown(
@@ -388,11 +338,5 @@ mod tests {
             std::io::ErrorKind::BrokenPipe,
         )));
         assert!(is_connection_error(&broken));
-    }
-
-    #[test]
-    fn event_queue_timeout_returns_none() {
-        let q = EventQueue::default();
-        assert!(q.wait_pop(Duration::from_millis(5)).is_none());
     }
 }

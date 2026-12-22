@@ -157,7 +157,7 @@ pub fn is_owner_shadow(style: u32, ex_style: u32, rect: RawRect, owner_rect: Raw
     if (style & WS_CAPTION) == WS_CAPTION || (style & (WS_THICKFRAME | WS_SYSMENU)) != 0 {
         return false;
     }
-    if owner_rect.left >= owner_rect.right || owner_rect.top >= owner_rect.bottom {
+    if owner_rect.is_empty() {
         return false;
     }
     let margins = [
@@ -214,20 +214,16 @@ pub fn can_attach_popup_to_toplevel(
     if !owner_managed || !owner_is_toplevel {
         return false;
     }
-    if owner_rect.left >= owner_rect.right || owner_rect.top >= owner_rect.bottom {
+    if owner_rect.is_empty() {
         return false;
     }
-    let near_left = popup_rect.left.saturating_sub(POPUP_OWNER_SLACK);
-    let near_top = popup_rect.top.saturating_sub(POPUP_OWNER_SLACK);
-    let near_right = popup_rect.right.saturating_add(POPUP_OWNER_SLACK);
-    let near_bottom = popup_rect.bottom.saturating_add(POPUP_OWNER_SLACK);
-    if near_left >= near_right || near_top >= near_bottom {
-        return false;
-    }
-    owner_rect.left < near_right
-        && owner_rect.right > near_left
-        && owner_rect.top < near_bottom
-        && owner_rect.bottom > near_top
+    let near = RawRect::new(
+        popup_rect.left.saturating_sub(POPUP_OWNER_SLACK),
+        popup_rect.top.saturating_sub(POPUP_OWNER_SLACK),
+        popup_rect.right.saturating_add(POPUP_OWNER_SLACK),
+        popup_rect.bottom.saturating_add(POPUP_OWNER_SLACK),
+    );
+    !near.is_empty() && !owner_rect.intersect(near).is_empty()
 }
 
 #[no_mangle]
@@ -334,10 +330,8 @@ pub struct SurfaceDecision {
 fn is_unmappable(input: &SurfaceInput) -> bool {
     let visible = (input.style & WS_VISIBLE) != 0
         && ((input.ex_style & WS_EX_LAYERED) == 0 || input.layered_attribs_set != 0);
-    let rect = input.window_rect;
     !visible
-        || rect.left >= rect.right
-        || rect.top >= rect.bottom
+        || input.window_rect.is_empty()
         || should_skip_minimized_map(input.style, input.has_active_role != 0)
 }
 
@@ -418,6 +412,7 @@ pub extern "C" fn winewayland_policy_decide_surface(input: SurfaceInput) -> Surf
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::geom::rect;
 
     #[test]
     fn qt_noactivate_menu_with_caption_is_unmanaged() {
@@ -458,10 +453,6 @@ mod tests {
             ..Default::default()
         };
         assert!(!decide_window_managed(overlay));
-    }
-
-    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RawRect {
-        RawRect { left, top, right, bottom }
     }
 
     fn shown(style: u32, ex_style: u32) -> SurfaceInput {

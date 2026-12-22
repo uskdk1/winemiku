@@ -7,6 +7,9 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::Mutex;
 
+mod sync;
+pub use sync::{lock, EventQueue};
+
 /// C 쪽(Wine)에서 등록하는 로그 콜백 시그니처: `void (*fn)(int level, const char *msg)`
 /// level: 0 = ERR, 1 = WARN, 2 = TRACE
 pub type LogCallback = unsafe extern "C" fn(level: i32, msg: *const c_char);
@@ -60,7 +63,7 @@ pub fn log_msg(level: i32, msg: &str) {
         if let Ok(cstr) = CString::new(msg.as_str()) {
             // SAFETY: winemiku_rs_set_logger 로 등록된 유효한 LogCallback 함수 포인터
             let cb: LogCallback = unsafe { std::mem::transmute(ptr) };
-            let _guard = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _guard = lock(&LOG_LOCK);
             unsafe { cb(level, cstr.as_ptr()) };
             return;
         }
@@ -152,6 +155,18 @@ where
             log_msg(LOG_ERR, &format!("panic in {fn_name}: {reason}"));
             fallback
         }
+    }
+}
+
+/// C 가 준 배열 → 슬라이스 (널이거나 0 개면 빈 슬라이스).
+///
+/// # Safety
+/// 널이 아니면 `ptr` 는 `'a` 동안 `T` `count` 개를 읽을 수 있어야 한다.
+pub unsafe fn slice_or_empty<'a, T>(ptr: *const T, count: usize) -> &'a [T] {
+    if count == 0 || ptr.is_null() {
+        &[]
+    } else {
+        std::slice::from_raw_parts(ptr, count)
     }
 }
 

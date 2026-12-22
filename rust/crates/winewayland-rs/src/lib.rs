@@ -10,3 +10,6 @@ pub mod policy;
 pub mod systray;
 pub mod toplevel;
 pub mod window_state;
+
+#[cfg(test)]
+mod c_consts_tests;

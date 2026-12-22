@@ -1,5 +1,5 @@
 diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
-index 3265d74..e931d29 100644
+index 3265d74..25aea7e 100644
 --- a/dlls/win32u/vulkan.c
 +++ b/dlls/win32u/vulkan.c
 @@ -155,6 +155,7 @@ struct swapchain
@@ -29,33 +29,44 @@ index 3265d74..e931d29 100644
      instance->p_insert_object( instance, &swapchain->obj.obj );
  
      *ret = swapchain->obj.client.swapchain;
-@@ -1965,6 +1969,12 @@ static VkResult win32u_vkAcquireNextImage2KHR( VkDevice client_device, const VkA
+@@ -1953,6 +1957,18 @@ static void win32u_vkDestroySwapchainKHR( VkDevice client_device, VkSwapchainKHR
+     free( swapchain );
+ }
+ 
++/* Whether the window of the swapchain is gone, hidden or empty, or was unmapped since the swapchain was
++ * created. Otherwise client_rect is its client rect. */
++static BOOL is_swapchain_out_of_date( struct swapchain *swapchain, RECT *client_rect )
++{
++    HWND hwnd = swapchain->surface->hwnd;
++
++    return client_surface_is_unmapped( hwnd ) ||
++           swapchain->unmap_serial != client_surface_get_unmap_serial( hwnd ) ||
++           !get_surface_rect( hwnd, client_rect, get_dpi_for_window( hwnd ) ) ||
++           IsRectEmpty( client_rect );
++}
++
+ static VkResult win32u_vkAcquireNextImage2KHR( VkDevice client_device, const VkAcquireNextImageInfoKHR *acquire_info,
+                                                uint32_t *image_index )
+ {
+@@ -1965,6 +1981,8 @@ static VkResult win32u_vkAcquireNextImage2KHR( VkDevice client_device, const VkA
      RECT client_rect;
      VkResult res;
  
-+    if (client_surface_is_unmapped( surface->hwnd ) ||
-+        swapchain->unmap_serial != client_surface_get_unmap_serial( surface->hwnd ) ||
-+        !get_surface_rect( surface->hwnd, &client_rect, get_dpi_for_window( surface->hwnd ) ) ||
-+        IsRectEmpty( &client_rect ))
-+        return VK_ERROR_OUT_OF_DATE_KHR;
++    if (is_swapchain_out_of_date( swapchain, &client_rect )) return VK_ERROR_OUT_OF_DATE_KHR;
 +
      acquire_info_host.swapchain = swapchain->obj.host.swapchain;
      acquire_info_host.semaphore = semaphore ? semaphore->host.semaphore : 0;
      acquire_info_host.fence = fence ? fence->host.fence : 0;
-@@ -1992,6 +2002,12 @@ static VkResult win32u_vkAcquireNextImageKHR( VkDevice client_device, VkSwapchai
+@@ -1992,6 +2010,8 @@ static VkResult win32u_vkAcquireNextImageKHR( VkDevice client_device, VkSwapchai
      RECT client_rect;
      VkResult res;
  
-+    if (client_surface_is_unmapped( surface->hwnd ) ||
-+        swapchain->unmap_serial != client_surface_get_unmap_serial( surface->hwnd ) ||
-+        !get_surface_rect( surface->hwnd, &client_rect, get_dpi_for_window( surface->hwnd ) ) ||
-+        IsRectEmpty( &client_rect ))
-+        return VK_ERROR_OUT_OF_DATE_KHR;
++    if (is_swapchain_out_of_date( swapchain, &client_rect )) return VK_ERROR_OUT_OF_DATE_KHR;
 +
      res = device->p_vkAcquireNextImageKHR( device->host.device, swapchain->obj.host.swapchain, timeout,
                                                semaphore ? semaphore->host.semaphore : 0, fence ? fence->host.fence : 0,
                                                image_index );
-@@ -2014,6 +2030,7 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
+@@ -2014,6 +2034,7 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
      VkSwapchainKHR swapchains_buffer[16], *swapchains = swapchains_buffer;
      struct vulkan_device *device = queue->device;
      const VkSwapchainKHR *client_swapchains;
@@ -63,7 +74,7 @@ index 3265d74..e931d29 100644
      VkResult res;
  
      TRACE( "queue %p, present_info %p\n", queue, present_info );
-@@ -2045,7 +2062,50 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
+@@ -2045,7 +2066,50 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
          client_surface_update( surface->client );
      }
  
@@ -114,15 +125,12 @@ index 3265d74..e931d29 100644
  
      for (uint32_t i = 0; i < present_info->swapchainCount; i++)
      {
-@@ -2057,9 +2117,12 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
+@@ -2057,9 +2121,9 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
          client_surface_present( surface->client );
  
          if (swapchain_res < VK_SUCCESS) continue;
 -        if (!get_surface_rect( surface->hwnd, &client_rect, get_dpi_for_window( surface->hwnd ) ))
-+        if (client_surface_is_unmapped( surface->hwnd ) ||
-+            swapchain->unmap_serial != client_surface_get_unmap_serial( surface->hwnd ) ||
-+            !get_surface_rect( surface->hwnd, &client_rect, get_dpi_for_window( surface->hwnd ) ) ||
-+            IsRectEmpty( &client_rect ))
++        if (is_swapchain_out_of_date( swapchain, &client_rect ))
          {
 -            WARN( "Swapchain window %p is invalid, returning VK_ERROR_OUT_OF_DATE_KHR\n", surface->hwnd );
 +            WARN( "Swapchain window %p is invalid, hidden, or empty, returning VK_ERROR_OUT_OF_DATE_KHR\n", surface->hwnd );
