@@ -2,7 +2,7 @@
 //! 기본 저장 위치는 Edge 처럼 사용자 "다운로드" 폴더, 이름이 겹치면 "이름 (n).확장자".
 //! 일시 정지·이어 받기는 WebKit 이 지원하지 않아 CanResume = FALSE.
 
-use crate::args::Deferral;
+use crate::args::DeferralSlot;
 use crate::host::HostConn;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -76,7 +76,7 @@ pub struct StartingArgs {
     cancel: Cell<BOOL>,
     path: RefCell<String>,
     handled: Cell<BOOL>,
-    deferral: RefCell<Option<ComPtr>>,
+    deferral: DeferralSlot,
 }
 
 com_class!(StartingArgs, ICoreWebView2DownloadStartingEventArgs, |vt| {
@@ -92,12 +92,7 @@ unsafe extern "system" fn args_get_op(this: *mut c_void, out: *mut *mut c_void) 
 }
 
 unsafe extern "system" fn args_get_deferral(this: *mut c_void, out: *mut *mut c_void) -> HRESULT {
-    let me = &Obj::<StartingArgs>::from_this(this).inner;
-    let mut d = me.deferral.borrow_mut();
-    if d.is_none() {
-        *d = ComPtr::from_owned(Obj::new(Deferral { on_complete: Default::default() }));
-    }
-    wv_com::strings::out_val(out, d.as_ref().unwrap().clone().into_raw())
+    Obj::<StartingArgs>::from_this(this).inner.deferral.get(out)
 }
 
 /// 사용자 "다운로드" 폴더 (USERPROFILE\Downloads, 없으면 만든다)
@@ -149,13 +144,14 @@ pub fn starting(webview: *mut c_void, events: &Events, conn: Rc<HostConn>, id: u
             cancel: Cell::new(0),
             path: RefCell::new(path),
             handled: Cell::new(0),
-            deferral: RefCell::new(None),
+            deferral: Default::default(),
         }))
         .unwrap()
     };
     fire!(events, "DownloadStarting", ICoreWebView2DownloadStartingEventHandler, webview, args.as_ptr());
-    let finish = move |args: &ComPtr| {
-        let a = unsafe { &Obj::<StartingArgs>::from_this(args.as_ptr()).inner };
+    let keep = args.clone();
+    unsafe { Obj::<StartingArgs>::from_this(args.as_ptr()) }.inner.deferral.run(move || {
+        let a = unsafe { &Obj::<StartingArgs>::from_this(keep.as_ptr()).inner };
         let o = unsafe { &Obj::<Operation>::from_this(a.op.as_ptr()).inner };
         let win = a.path.borrow().clone();
         let unix = (a.cancel.get() == 0).then(|| crate::host::unix_path(&win)).flatten();
@@ -169,16 +165,7 @@ pub fn starting(webview: *mut c_void, events: &Events, conn: Rc<HostConn>, id: u
                 o.conn.send(ToHost::DownloadDecide { id: o.id, path: String::new() });
             }
         }
-    };
-    let deferral = unsafe { Obj::<StartingArgs>::from_this(args.as_ptr()) }.inner.deferral.borrow().clone();
-    match deferral {
-        Some(d) => {
-            let a2 = args.clone();
-            let slot = &unsafe { Obj::<Deferral>::from_this(d.as_ptr()) }.inner.on_complete;
-            *slot.borrow_mut() = Some(Box::new(move || finish(&a2)));
-        }
-        None => finish(&args),
-    }
+    });
 }
 
 fn op(conn: u32, id: u64) -> Option<ComPtr> {

@@ -158,6 +158,7 @@
             pkgs.rustfmt
             pkgs.rust-analyzer
             pkgs.pkg-config
+            pkgs.python3 # webview/scripts/wv-install-runtime.sh 의 .reg 만들기
           ]
           ++ extra;
           # mingw pthread 는 Windows 대상 링크에만 (buildInputs 에 두면 리눅스 링크에 섞인다)

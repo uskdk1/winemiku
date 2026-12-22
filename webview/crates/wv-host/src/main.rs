@@ -346,33 +346,14 @@ fn handle(m: ToHost) {
             }
             ToHost::ExecuteScript { view, req, script } => {
                 if let Some((wv, _)) = view_ptrs(view) {
-                    let s = c(&script);
                     let data = Box::into_raw(Box::new((view, req))) as Ptr;
-                    webkit_web_view_evaluate_javascript(
-                        wv,
-                        s.as_ptr(),
-                        -1,
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        std::ptr::null_mut(),
-                        Some(on_script_done),
-                        data,
-                    );
+                    evaluate_js(wv, &script, Some(on_script_done), data);
                 }
             }
             ToHost::AddUserScript { view, id, script } => {
                 with(|h| {
                     if let Some(v) = h.views.get_mut(&view) {
-                        let s = c(&script);
-                        let us = webkit_user_script_new(
-                            s.as_ptr(),
-                            WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
-                            WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START,
-                            std::ptr::null(),
-                            std::ptr::null(),
-                        );
-                        webkit_user_content_manager_add_script(v.ucm, us);
-                        v.scripts.insert(id, us);
+                        v.scripts.insert(id, add_document_start_script(v.ucm, &script));
                     }
                 });
             }
@@ -389,17 +370,8 @@ fn handle(m: ToHost) {
             ToHost::PostWebMessage { view, json } => {
                 if let Some((wv, _)) = view_ptrs(view) {
                     // json 은 그대로 JS 식이 된다 (DLL 이 문자열 메시지는 JSON 문자열로 바꿔 보낸다)
-                    let s = c(&format!("window.__wmWebViewDispatch && window.__wmWebViewDispatch({json});"));
-                    webkit_web_view_evaluate_javascript(
-                        wv,
-                        s.as_ptr(),
-                        -1,
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        std::ptr::null_mut(),
-                        None,
-                        std::ptr::null_mut(),
-                    );
+                    let js = format!("window.__wmWebViewDispatch && window.__wmWebViewDispatch({json});");
+                    evaluate_js(wv, &js, None, std::ptr::null_mut());
                 }
             }
             ToHost::SetUserAgent { view, user_agent } => {
@@ -533,16 +505,8 @@ unsafe fn new_engine_view(id: ViewId, related: Ptr, width: u32, height: u32) -> 
     let ucm = webkit_user_content_manager_new();
     webkit_user_content_manager_register_script_message_handler(ucm, c"wmWebView".as_ptr(), std::ptr::null());
     // chrome.webview + navigator.userAgentData (Chromium 전용 API, WebView2 와 같은 brands)
-    let poly = c(&format!("{}\n{POLYFILL}\n{}", wv_proto::identity::user_agent_data_js(), wv_proto::hostobj::JS));
-    let us = webkit_user_script_new(
-        poly.as_ptr(),
-        WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
-        WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START,
-        std::ptr::null(),
-        std::ptr::null(),
-    );
-    webkit_user_content_manager_add_script(ucm, us);
-    webkit_user_script_unref(us);
+    let poly = format!("{}\n{POLYFILL}\n{}", wv_proto::identity::user_agent_data_js(), wv_proto::hostobj::JS);
+    webkit_user_script_unref(add_document_start_script(ucm, &poly));
 
     let wv = if related.is_null() {
         g_object_new(
@@ -711,8 +675,7 @@ unsafe fn probe(wv: Ptr) {
             g_object_unref(v);
         }
     }
-    let s = c(&js);
-    webkit_web_view_evaluate_javascript(wv, s.as_ptr(), -1, std::ptr::null(), std::ptr::null(), std::ptr::null_mut(), Some(done), std::ptr::null_mut());
+    evaluate_js(wv, &js, Some(done), std::ptr::null_mut());
 }
 
 unsafe extern "C" fn on_load_failed(_wv: Ptr, _event: c_int, uri: *const c_char, err: *mut GError, data: Ptr) -> gboolean {

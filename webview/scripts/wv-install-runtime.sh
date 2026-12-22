@@ -11,8 +11,7 @@
 #       EBWebView\x64\EmbeddedBrowserWebView.dll
 #       EBWebView\x86\EmbeddedBrowserWebView.dll
 #       EBWebView\{x64,x86}\wm-webview-host.path   (호스트 유닉스 경로)
-#   HKLM\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-…}  pv, location, name
-#   HKLM\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\ClientState\{F3017226-…}  EBWebView
+# 레지스트리는 배포본과 같은 scripts/gen-webview-reg.py 가 만든다 (python3 은 .#webview 셸에 있다)
 set -euo pipefail
 
 WINE=${1:?wine 실행 파일}
@@ -20,10 +19,10 @@ HERE=$(cd "$(dirname "$0")/.." && pwd)
 HOST=${2:-$HERE/target/debug/wm-webview-host}
 : "${WINEPREFIX:?WINEPREFIX 를 정할 것}"
 unset DISPLAY
+command -v python3 >/dev/null || { echo "python3 이 없음 (nix develop .#webview 안에서 실행할 것)" >&2; exit 1; }
 
 VER=$(sed -n 's/^pub const FULL_VERSION: &str = "\(.*\)";/\1/p' "$HERE/crates/wv-proto/src/identity.rs")
 [ -n "$VER" ] || { echo "버전을 identity.rs 에서 못 읽음" >&2; exit 1; }
-GUID='{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
 APP="$WINEPREFIX/drive_c/Program Files (x86)/Microsoft/EdgeWebView/Application"
 DIR="$APP/$VER"
 
@@ -42,11 +41,9 @@ done
 rm -f "$DIR/msedgewebview2.exe"
 cp "$HERE/target/x86_64-pc-windows-gnu/debug/wv-sample.exe" "$DIR/msedgewebview2.exe"
 
-WIN_APP='C:\Program Files (x86)\Microsoft\EdgeWebView\Application'
-reg() { "$WINE" reg add "$@" /f >/dev/null; }
-K='HKLM\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate'
-reg "$K\\Clients\\$GUID" /v pv /t REG_SZ /d "$VER"
-reg "$K\\Clients\\$GUID" /v location /t REG_SZ /d "$WIN_APP"
-reg "$K\\Clients\\$GUID" /v name /t REG_SZ /d "Microsoft Edge WebView2 Runtime"
-reg "$K\\ClientState\\$GUID" /v EBWebView /t REG_SZ /d "$WIN_APP\\$VER"
+REG=$(mktemp -d)
+trap 'rm -rf "$REG"' EXIT
+python3 -I "$HERE/../scripts/gen-webview-reg.py" "$REG" \
+    'C:\Program Files (x86)\Microsoft\EdgeWebView\Application\'"$VER" "$VER"
+(cd "$REG" && "$WINE" regedit /S on.reg)
 echo "설치함: $DIR (호스트 $HOST)"

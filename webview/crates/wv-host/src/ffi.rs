@@ -227,6 +227,105 @@ extern "C" {
     pub fn g_memory_input_stream_new_from_bytes(b: Ptr) -> Ptr;
 }
 
+// 웹 프로세스 확장에 보내는 메시지, 쿠키
+#[repr(C)]
+pub struct GList {
+    pub data: Ptr,
+    pub next: *mut GList,
+    pub prev: *mut GList,
+}
+
+extern "C" {
+    pub fn webkit_web_view_send_message_to_page(wv: Ptr, msg: Ptr, c: Ptr, cb: Ptr, data: Ptr);
+    pub fn webkit_user_message_new(name: *const c_char, params: Ptr) -> Ptr;
+    pub fn webkit_network_session_get_cookie_manager(s: Ptr) -> Ptr;
+    pub fn webkit_cookie_manager_get_cookies(cm: Ptr, uri: *const c_char, c: Ptr, cb: Option<AsyncReady>, data: Ptr);
+    pub fn webkit_cookie_manager_get_cookies_finish(cm: Ptr, res: Ptr, err: *mut *mut GError) -> *mut GList;
+    pub fn webkit_cookie_manager_add_cookie(cm: Ptr, cookie: Ptr, c: Ptr, cb: Option<AsyncReady>, data: Ptr);
+    pub fn soup_cookie_free(c: Ptr);
+    pub fn g_list_free(l: *mut GList);
+}
+
+/// JS 실행. 결과가 필요하면 `cb` 에서 `webkit_web_view_evaluate_javascript_finish`
+pub unsafe fn evaluate_js(wv: Ptr, js: &str, cb: Option<AsyncReady>, data: Ptr) {
+    let s = c(js);
+    webkit_web_view_evaluate_javascript(wv, s.as_ptr(), -1, std::ptr::null(), std::ptr::null(), std::ptr::null_mut(), cb, data);
+}
+
+/// 모든 프레임의 문서 시작 때 실행할 스크립트를 넣는다 (돌려준 것은 webkit_user_script_unref 해야 함)
+pub unsafe fn add_document_start_script(ucm: Ptr, js: &str) -> Ptr {
+    let s = c(js);
+    let us = webkit_user_script_new(
+        s.as_ptr(),
+        WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
+        WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START,
+        std::ptr::null(),
+        std::ptr::null(),
+    );
+    webkit_user_content_manager_add_script(ucm, us);
+    us
+}
+
+/// 웹 프로세스 확장에 페이지 메시지(이름, 문자열)를 보낸다
+pub unsafe fn send_page_message(wv: Ptr, name: &std::ffi::CStr, text: &str) {
+    let s = c(text);
+    let msg = webkit_user_message_new(name.as_ptr(), g_variant_new_string(s.as_ptr()));
+    webkit_web_view_send_message_to_page(wv, msg, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+}
+
+/// 우리가 응답하는 스킴을 등록한다 (https·file 페이지에서 부를 수 있게). 시작할 때 한 번, 뷰를 만들기 전
+pub unsafe fn register_scheme(scheme: &std::ffi::CStr, cb: SchemeCallback) {
+    let ctx = webkit_web_context_get_default();
+    webkit_web_context_register_uri_scheme(ctx, scheme.as_ptr(), cb, std::ptr::null_mut(), std::ptr::null_mut());
+    let sm = webkit_web_context_get_security_manager(ctx);
+    webkit_security_manager_register_uri_scheme_as_cors_enabled(sm, scheme.as_ptr());
+    webkit_security_manager_register_uri_scheme_as_secure(sm, scheme.as_ptr());
+}
+
+/// 스킴 요청의 본문 (GInputStream, 메모리에 있다)을 끝까지 읽는다
+pub unsafe fn read_request_body(req: Ptr) -> Vec<u8> {
+    let mut out = Vec::new();
+    let stream = webkit_uri_scheme_request_get_http_body(req);
+    if stream.is_null() {
+        return out;
+    }
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let mut n = 0usize;
+        let mut err: *mut GError = std::ptr::null_mut();
+        let ok = g_input_stream_read_all(stream, buf.as_mut_ptr(), buf.len(), &mut n, std::ptr::null_mut(), &mut err);
+        if !err.is_null() {
+            g_error_free(err);
+        }
+        out.extend_from_slice(&buf[..n]);
+        if ok == 0 || n < buf.len() {
+            break;
+        }
+    }
+    g_object_unref(stream);
+    out
+}
+
+/// 스킴 요청에 `body` 로 응답한다. `fill(응답, 머리글)` 이 상태·종류·머리글을 채운다
+pub unsafe fn respond(req: Ptr, body: &[u8], fill: impl FnOnce(Ptr, Ptr)) {
+    let bytes = g_bytes_new(body.as_ptr(), body.len());
+    let stream = g_memory_input_stream_new_from_bytes(bytes);
+    let resp = webkit_uri_scheme_response_new(stream, body.len() as i64);
+    let headers = soup_message_headers_new(1 /* SOUP_MESSAGE_HEADERS_RESPONSE */);
+    fill(resp, headers);
+    webkit_uri_scheme_response_set_http_headers(resp, headers);
+    webkit_uri_scheme_request_finish_with_response(req, resp);
+    g_object_unref(resp);
+    g_object_unref(stream);
+    g_bytes_unref(bytes);
+}
+
+/// 머리글 하나를 더한다
+pub unsafe fn append_header(headers: Ptr, name: &str, value: &str) {
+    let (n, v) = (c(name), c(value));
+    soup_message_headers_append(headers, n.as_ptr(), v.as_ptr());
+}
+
 // glue.c 입력기 컨텍스트
 extern "C" {
     pub fn wm_im_set_preedit(view: Ptr, text: *const c_char, cursor: c_uint);

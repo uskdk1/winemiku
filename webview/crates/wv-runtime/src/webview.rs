@@ -620,29 +620,21 @@ fn resource_requested(this: *mut c_void, req: u64, raw: crate::resource::RawRequ
     let a = Obj::new(resource::RequestedArgs {
         request: unsafe { ComPtr::from_owned(request).unwrap() },
         response: RefCell::new(None),
-        deferral: RefCell::new(None),
+        deferral: Default::default(),
         context: if main { COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT } else { COREWEBVIEW2_WEB_RESOURCE_CONTEXT_OTHER },
     });
     let args = unsafe { ComPtr::from_owned(a).unwrap() };
     fire!(w.events, "WebResourceRequested", ICoreWebView2WebResourceRequestedEventHandler, this, args.as_ptr());
-    let finish = move |this: *mut c_void, args: &ComPtr| {
-        let a = unsafe { &Obj::<resource::RequestedArgs>::from_this(args.as_ptr()).inner };
+    let (webview, keep) = (unsafe { ComPtr::from_borrowed(this).unwrap() }, args.clone());
+    unsafe { Obj::<resource::RequestedArgs>::from_this(args.as_ptr()) }.inner.deferral.run(move || {
+        let w = me(webview.as_ptr());
+        let a = unsafe { &Obj::<resource::RequestedArgs>::from_this(keep.as_ptr()).inner };
         let resp = a.response.borrow().clone();
         match resp {
-            Some(r) => reply(me(this), unsafe { resource::response_parts(&r) }),
-            None => go_on(me(this), unsafe { resource::Request::to_raw(&a.request) }),
+            Some(r) => reply(w, unsafe { resource::response_parts(&r) }),
+            None => go_on(w, unsafe { resource::Request::to_raw(&a.request) }),
         }
-    };
-    let deferral = unsafe { Obj::<resource::RequestedArgs>::from_this(args.as_ptr()) }.inner.deferral.borrow().clone();
-    match deferral {
-        Some(d) => {
-            let keep = unsafe { ComPtr::from_borrowed(this).unwrap() };
-            let a2 = args.clone();
-            let slot = &unsafe { Obj::<args::Deferral>::from_this(d.as_ptr()) }.inner.on_complete;
-            *slot.borrow_mut() = Some(Box::new(move || finish(keep.as_ptr(), &a2)));
-        }
-        None => finish(this, &args),
-    }
+    });
 }
 
 /// 모아 둔 새 창 메시지 재생 (이제 VIEWS 에 붙어 있다)
@@ -669,16 +661,11 @@ fn new_window_requested(this: *mut c_void, conn: u32, pending: ViewId, uri: Stri
     let args = unsafe { ComPtr::from_owned(a).unwrap() };
     let w = me(this);
     fire!(w.events, "NewWindowRequested", ICoreWebView2NewWindowRequestedEventHandler, this, args.as_ptr());
-    let opener = unsafe { ComPtr::from_borrowed(this).unwrap() };
-    let deferral = unsafe { Obj::<args::NewWindowRequested>::from_this(args.as_ptr()) }.inner.deferral.borrow().clone();
-    match deferral {
-        Some(d) => {
-            let a2 = args.clone();
-            let slot = &unsafe { Obj::<args::Deferral>::from_this(d.as_ptr()) }.inner.on_complete;
-            *slot.borrow_mut() = Some(Box::new(move || decide_new_window(opener.as_ptr(), conn, pending, &uri, a2.as_ptr())));
-        }
-        None => decide_new_window(opener.as_ptr(), conn, pending, &uri, args.as_ptr()),
-    }
+    let (opener, keep) = (unsafe { ComPtr::from_borrowed(this).unwrap() }, args.clone());
+    unsafe { Obj::<args::NewWindowRequested>::from_this(args.as_ptr()) }
+        .inner
+        .deferral
+        .run(move || decide_new_window(opener.as_ptr(), conn, pending, &uri, keep.as_ptr()));
 }
 
 fn decide_new_window(opener: *mut c_void, conn: u32, pending: ViewId, uri: &str, args: *mut c_void) {
@@ -892,21 +879,13 @@ fn script_dialog(this: *mut c_void, req: u64, kind: COREWEBVIEW2_SCRIPT_DIALOG_K
         default_text: default_text.clone(),
         accepted: Cell::new(false),
         result_text: RefCell::new(default_text),
-        deferral: RefCell::new(None),
+        deferral: Default::default(),
     });
     let args = unsafe { ComPtr::from_owned(a).unwrap() };
     fire!(w.events, "ScriptDialogOpening", ICoreWebView2ScriptDialogOpeningEventHandler, this, args.as_ptr());
-    let finish = move |args: &ComPtr| {
-        let a = unsafe { &Obj::<args::ScriptDialogOpening>::from_this(args.as_ptr()).inner };
+    let keep = args.clone();
+    unsafe { Obj::<args::ScriptDialogOpening>::from_this(args.as_ptr()) }.inner.deferral.run(move || {
+        let a = unsafe { &Obj::<args::ScriptDialogOpening>::from_this(keep.as_ptr()).inner };
         reply(a.accepted.get(), a.result_text.borrow().clone());
-    };
-    let deferral = unsafe { Obj::<args::ScriptDialogOpening>::from_this(args.as_ptr()) }.inner.deferral.borrow().clone();
-    match deferral {
-        Some(d) => {
-            let a2 = args.clone();
-            let slot = &unsafe { Obj::<args::Deferral>::from_this(d.as_ptr()) }.inner.on_complete;
-            *slot.borrow_mut() = Some(Box::new(move || finish(&a2)));
-        }
-        None => finish(&args),
-    }
+    });
 }

@@ -2,7 +2,7 @@
 //! Edge 처럼 허용/차단을 묻는다. 기본 대화 상자의 답은 이 프로세스가 끝날 때까지 (사이트, 종류)별로 기억한다.
 //! 카메라+마이크처럼 여럿이면 차례로 묻고, 하나라도 거부면 거부.
 
-use crate::args::Deferral;
+use crate::args::DeferralSlot;
 use crate::host::HostConn;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -25,7 +25,7 @@ pub struct PermArgs {
     state: Cell<COREWEBVIEW2_PERMISSION_STATE>,
     handled: Cell<BOOL>,
     saves: Cell<BOOL>,
-    deferral: RefCell<Option<ComPtr>>,
+    deferral: DeferralSlot,
 }
 
 com_class!(PermArgs, ICoreWebView2PermissionRequestedEventArgs3, |vt| {
@@ -39,12 +39,7 @@ com_class!(PermArgs, ICoreWebView2PermissionRequestedEventArgs3, |vt| {
 });
 
 unsafe extern "system" fn perm_get_deferral(this: *mut c_void, out: *mut *mut c_void) -> HRESULT {
-    let me = &Obj::<PermArgs>::from_this(this).inner;
-    let mut d = me.deferral.borrow_mut();
-    if d.is_none() {
-        *d = ComPtr::from_owned(Obj::new(Deferral { on_complete: Default::default() }));
-    }
-    wv_com::strings::out_val(out, d.as_ref().unwrap().clone().into_raw())
+    Obj::<PermArgs>::from_this(this).inner.deferral.get(out)
 }
 
 fn kind_name(k: COREWEBVIEW2_PERMISSION_KIND) -> &'static str {
@@ -81,14 +76,15 @@ pub fn ask(r: Rc<Request>, idx: usize) {
             state: Cell::new(COREWEBVIEW2_PERMISSION_STATE_DEFAULT),
             handled: Cell::new(0),
             saves: Cell::new(1),
-            deferral: RefCell::new(None),
+            deferral: Default::default(),
         }))
         .unwrap()
     };
     (r.fire)(args.as_ptr());
     let r2 = r.clone();
-    let finish = move |args: &ComPtr| {
-        let a = unsafe { &Obj::<PermArgs>::from_this(args.as_ptr()).inner };
+    let keep = args.clone();
+    unsafe { Obj::<PermArgs>::from_this(args.as_ptr()) }.inner.deferral.run(move || {
+        let a = unsafe { &Obj::<PermArgs>::from_this(keep.as_ptr()).inner };
         let allow = match a.state.get() {
             COREWEBVIEW2_PERMISSION_STATE_ALLOW => true,
             COREWEBVIEW2_PERMISSION_STATE_DENY => false,
@@ -100,16 +96,7 @@ pub fn ask(r: Rc<Request>, idx: usize) {
         } else {
             r2.conn.send(ToHost::PermissionReply { req: r2.req, allow: false });
         }
-    };
-    let deferral = unsafe { Obj::<PermArgs>::from_this(args.as_ptr()) }.inner.deferral.borrow().clone();
-    match deferral {
-        Some(d) => {
-            let a2 = args.clone();
-            let slot = &unsafe { Obj::<Deferral>::from_this(d.as_ptr()) }.inner.on_complete;
-            *slot.borrow_mut() = Some(Box::new(move || finish(&a2)));
-        }
-        None => finish(&args),
-    }
+    });
 }
 
 /// Edge 의 권한 묻기 대신: 예/아니요 (사이트·종류별로 기억)

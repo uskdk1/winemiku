@@ -106,6 +106,33 @@ unsafe extern "system" fn deferral_complete(this: *mut c_void) -> HRESULT {
     }
 }
 
+/// 이벤트 인자의 GetDeferral. 앱이 받아 갔으면 결정은 Complete 때, 아니면 이벤트가 끝난 뒤 바로 한다
+#[derive(Default)]
+pub struct DeferralSlot(std::cell::RefCell<Option<ComPtr>>);
+
+impl DeferralSlot {
+    /// GetDeferral: 처음 부를 때 만들고 그 뒤로는 같은 객체를 준다
+    pub unsafe fn get(&self, out: *mut *mut c_void) -> HRESULT {
+        let mut d = self.0.borrow_mut();
+        if d.is_none() {
+            *d = ComPtr::from_owned(Obj::new(Deferral { on_complete: Default::default() }));
+        }
+        wv_com::strings::out_val(out, d.as_ref().unwrap().clone().into_raw())
+    }
+
+    /// 이벤트를 다 부른 뒤: 앱의 결정을 읽어 처리하는 `finish` 를 지금 또는 Complete 때 부른다
+    pub fn run(&self, finish: impl FnOnce() + 'static) {
+        let deferral = self.0.borrow().clone();
+        match deferral {
+            Some(d) => {
+                let slot = &unsafe { Obj::<Deferral>::from_this(d.as_ptr()) }.inner.on_complete;
+                *slot.borrow_mut() = Some(Box::new(finish));
+            }
+            None => finish(),
+        }
+    }
+}
+
 /// window.open 의 창 기능 (아직 위치·크기를 받지 않으므로 "지정 없음")
 pub struct WindowFeatures;
 
@@ -128,8 +155,7 @@ pub struct NewWindowRequested {
     pub user_initiated: BOOL,
     pub handled: Cell<BOOL>,
     pub new_window: std::cell::RefCell<Option<ComPtr>>,
-    /// GetDeferral 로 넘긴 지연 객체 (Complete 될 때 결정을 이어 간다)
-    pub deferral: std::cell::RefCell<Option<ComPtr>>,
+    pub deferral: DeferralSlot,
 }
 
 com_class!(NewWindowRequested, ICoreWebView2NewWindowRequestedEventArgs3, |vt| {
@@ -154,12 +180,7 @@ unsafe extern "system" fn nwr_get_new_window(this: *mut c_void, out: *mut *mut c
 }
 
 unsafe extern "system" fn nwr_get_deferral(this: *mut c_void, out: *mut *mut c_void) -> HRESULT {
-    let me = &Obj::<NewWindowRequested>::from_this(this).inner;
-    let mut d = me.deferral.borrow_mut();
-    if d.is_none() {
-        *d = ComPtr::from_owned(Obj::new(Deferral { on_complete: Default::default() }));
-    }
-    wv_com::strings::out_val(out, d.as_ref().unwrap().clone().into_raw())
+    Obj::<NewWindowRequested>::from_this(this).inner.deferral.get(out)
 }
 
 unsafe extern "system" fn nwr_get_window_features(_this: *mut c_void, out: *mut *mut c_void) -> HRESULT {
@@ -181,7 +202,7 @@ pub struct ScriptDialogOpening {
     pub default_text: String,
     pub accepted: Cell<bool>,
     pub result_text: std::cell::RefCell<String>,
-    pub deferral: std::cell::RefCell<Option<ComPtr>>,
+    pub deferral: DeferralSlot,
 }
 
 com_class!(ScriptDialogOpening, ICoreWebView2ScriptDialogOpeningEventArgs, |vt| {
@@ -200,12 +221,7 @@ unsafe extern "system" fn sdo_accept(this: *mut c_void) -> HRESULT {
 }
 
 unsafe extern "system" fn sdo_get_deferral(this: *mut c_void, out: *mut *mut c_void) -> HRESULT {
-    let me = &Obj::<ScriptDialogOpening>::from_this(this).inner;
-    let mut d = me.deferral.borrow_mut();
-    if d.is_none() {
-        *d = ComPtr::from_owned(Obj::new(Deferral { on_complete: Default::default() }));
-    }
-    wv_com::strings::out_val(out, d.as_ref().unwrap().clone().into_raw())
+    Obj::<ScriptDialogOpening>::from_this(this).inner.deferral.get(out)
 }
 
 /// ProcessFailed. 프레임 정보는 없다 (빈 모음)

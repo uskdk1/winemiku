@@ -174,7 +174,7 @@ nix develop .#webview32 -c bash -c 'cd webview && cargo build -p wv-runtime -p w
 | `wv-stub` | 자리만 채우는 `msedgewebview2.exe` |
 | `wv-sample` | 시험 앱 |
 
-`webview/scripts/wv-install-runtime.sh <wine> [호스트]`는 빌드한 런타임을 `WINEPREFIX`에 설치한다 (개발·시험용).
+`webview/scripts/wv-install-runtime.sh <wine> [호스트]`는 빌드한 런타임을 `WINEPREFIX`에 설치한다 (개발·시험용). `python3`이 필요하니 `.#webview` 셸에서 실행한다.
 
 ## 라이선스
 

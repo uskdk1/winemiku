@@ -1,6 +1,6 @@
 //! WebResourceRequested: 요청·응답·헤더 COM 객체, 앱 응답(IStream) 읽기, 가상 호스트 폴더 응답.
 
-use crate::args::Deferral;
+use crate::args::DeferralSlot;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use wv_com::strings::{from_wide, out_str, out_val};
@@ -12,13 +12,7 @@ pub type HeaderList = Rc<RefCell<Vec<(String, String)>>>;
 
 pub fn parse_headers(s: &str) -> HeaderList {
     Rc::new(RefCell::new(
-        s.lines()
-            .filter_map(|l| {
-                let (n, v) = l.split_once(':')?;
-                let n = n.trim();
-                (!n.is_empty()).then(|| (n.to_string(), v.trim().to_string()))
-            })
-            .collect(),
+        wv_proto::conv::header_lines(s).map(|(n, v)| (n.to_string(), v.to_string())).collect(),
     ))
 }
 
@@ -308,7 +302,7 @@ pub unsafe fn response_parts(resp: &ComPtr) -> (i32, String, String, Vec<u8>) {
 pub struct RequestedArgs {
     pub request: ComPtr,
     pub response: RefCell<Option<ComPtr>>,
-    pub deferral: RefCell<Option<ComPtr>>,
+    pub deferral: DeferralSlot,
     pub context: COREWEBVIEW2_WEB_RESOURCE_CONTEXT,
 }
 
@@ -336,12 +330,7 @@ unsafe extern "system" fn args_put_response(this: *mut c_void, r: *mut c_void) -
 }
 
 unsafe extern "system" fn args_get_deferral(this: *mut c_void, out: *mut *mut c_void) -> HRESULT {
-    let me = &Obj::<RequestedArgs>::from_this(this).inner;
-    let mut d = me.deferral.borrow_mut();
-    if d.is_none() {
-        *d = ComPtr::from_owned(Obj::new(Deferral { on_complete: Default::default() }));
-    }
-    out_val(out, d.as_ref().unwrap().clone().into_raw())
+    Obj::<RequestedArgs>::from_this(this).inner.deferral.get(out)
 }
 
 /// 가상 호스트 폴더에서 파일 응답 (없으면 404)

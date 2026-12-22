@@ -10,11 +10,6 @@ use crate::ffi::*;
 use crate::with;
 use wv_proto::{conv, ViewId};
 
-extern "C" {
-    fn webkit_web_view_send_message_to_page(wv: Ptr, msg: Ptr, c: Ptr, cb: Ptr, data: Ptr);
-    fn webkit_user_message_new(name: *const std::ffi::c_char, params: Ptr) -> Ptr;
-}
-
 /// 뷰의 UA 를 정한다. 빈 문자열이면 기본값
 pub unsafe fn set(view: ViewId, ua: &str) {
     let Some((wv, ucm, default)) = with(|h| h.views.get(&view).map(|v| (v.wv, v.ucm, h.user_agent.clone()))).flatten() else { return };
@@ -43,15 +38,7 @@ pub unsafe fn set(view: ViewId, ua: &str) {
         webkit_user_script_unref(old);
     }
     if let Some(ua) = &over {
-        let js = c(&navigator_js(ua));
-        let us = webkit_user_script_new(
-            js.as_ptr(),
-            WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
-            WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START,
-            std::ptr::null(),
-            std::ptr::null(),
-        );
-        webkit_user_content_manager_add_script(ucm, us);
+        let us = add_document_start_script(ucm, &navigator_js(ua));
         with(|h| h.views.get_mut(&view).map(|v| v.ua_script = us));
     }
     push(wv, over.as_deref().unwrap_or(""));
@@ -60,9 +47,7 @@ pub unsafe fn set(view: ViewId, ua: &str) {
 
 /// 웹 확장에 바꿀 UA 를 알린다 (빈 문자열 = 안 바꿈). 바뀔 때와 로드 시작 때마다 (새 웹 프로세스도 받게)
 pub unsafe fn push(wv: Ptr, ua: &str) {
-    let s = c(ua);
-    let msg = webkit_user_message_new(c"wm-ua".as_ptr(), g_variant_new_string(s.as_ptr()));
-    webkit_web_view_send_message_to_page(wv, msg, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+    send_page_message(wv, c"wm-ua", ua);
 }
 
 /// navigator.userAgent / appVersion 을 바꾸는 문서 시작 스크립트 (워커 안의 navigator 는 못 바꾼다)

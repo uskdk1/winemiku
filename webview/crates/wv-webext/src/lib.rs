@@ -56,20 +56,7 @@ pub fn rewrite(uri: &str, filters: &[String]) -> Option<String> {
     filters
         .iter()
         .any(|f| wv_proto::conv::uri_matches(f, uri))
-        .then(|| format!("wm-res://r/?{}", encode_component(uri)))
-}
-
-/// URL 구성 요소용 %XX (영숫자와 -_.~ 만 그대로)
-pub fn encode_component(s: &str) -> String {
-    let mut o = String::with_capacity(s.len() * 3);
-    for &c in s.as_bytes() {
-        if c.is_ascii_alphanumeric() || b"-_.~".contains(&c) {
-            o.push(c as char);
-        } else {
-            o.push_str(&format!("%{c:02X}"));
-        }
-    }
-    o
+        .then(|| format!("wm-res://r/?{}", wv_proto::conv::percent_encode_component(uri)))
 }
 
 /// (이름, 값) — 확장이 처음 불릴 때 한 번 정한다
@@ -82,12 +69,9 @@ static PROCESS_UA: Mutex<Option<CString>> = Mutex::new(None);
 
 /// "이름: 값" 줄들 → (이름, 값). 이름이나 값이 비면 버린다
 pub fn parse_headers(s: &str) -> Vec<(String, String)> {
-    s.lines()
-        .filter_map(|l| {
-            let (n, v) = l.split_once(':')?;
-            let (n, v) = (n.trim(), v.trim());
-            (!n.is_empty() && !v.is_empty()).then(|| (n.to_string(), v.to_string()))
-        })
+    wv_proto::conv::header_lines(s)
+        .filter(|(_, v)| !v.is_empty())
+        .map(|(n, v)| (n.to_string(), v.to_string()))
         .collect()
 }
 

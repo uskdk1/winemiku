@@ -301,11 +301,26 @@ pub fn percent_decode(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+/// "이름: 값" 줄들을 (이름, 값) 으로. 앞뒤 공백은 떼고, 이름이 빈 줄과 ':' 없는 줄은 건너뛴다
+pub fn header_lines(s: &str) -> impl Iterator<Item = (&str, &str)> {
+    s.lines().filter_map(|l| l.split_once(':')).map(|(n, v)| (n.trim(), v.trim())).filter(|(n, _)| !n.is_empty())
+}
+
 /// 파일 URL 경로 부분으로 쓸 수 있게 %XX 로 감싸기 ('/' 와 안전한 문자는 그대로)
 pub fn percent_encode_path(s: &str) -> String {
+    percent_encode(s, b"/-._~!$&'()*+,;=:@")
+}
+
+/// URL 구성 요소용 %XX (영숫자와 -_.~ 만 그대로)
+pub fn percent_encode_component(s: &str) -> String {
+    percent_encode(s, b"-_.~")
+}
+
+/// 영숫자와 `safe` 가 아닌 바이트를 %XX 로
+fn percent_encode(s: &str, safe: &[u8]) -> String {
     let mut o = String::with_capacity(s.len());
     for &c in s.as_bytes() {
-        if c.is_ascii_alphanumeric() || b"/-._~!$&'()*+,;=:@".contains(&c) {
+        if c.is_ascii_alphanumeric() || safe.contains(&c) {
             o.push(c as char);
         } else {
             o.push_str(&format!("%{c:02X}"));
@@ -481,6 +496,14 @@ pub fn is_valid_user_agent(ua: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn headers_and_encoding() {
+        let h: Vec<_> = header_lines("A: 1\r\n b :x:y\nEmpty:\n: no\nbad\n").collect();
+        assert_eq!(h, [("A", "1"), ("b", "x:y"), ("Empty", "")]);
+        assert_eq!(percent_encode_path("/a b&가"), "/a%20b&%EA%B0%80");
+        assert_eq!(percent_encode_component("/a b&~"), "%2Fa%20b%26~");
+    }
 
     #[test]
     fn keysyms() {

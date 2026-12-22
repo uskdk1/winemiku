@@ -8,9 +8,12 @@ wiku 기능 `webview` 로 prefix 마다 켜고 끈다 (flake.nix common.features
             (켜기 전에 진짜 Edge WebView2 를 깔아 두었던 prefix 는 켤 때 그 등록이 덮어써졌으므로, 끈 뒤에는
             진짜 런타임을 다시 설치해야 한다)
 
-사용법: gen-webview-reg.py <출력 폴더> <런타임 버전 폴더(유닉스)> <버전>
+사용법: gen-webview-reg.py <출력 폴더> <런타임 버전 폴더> <버전>
+  런타임 폴더는 유닉스 경로(Z: 로 바꿔 등록) 또는 C:\\… 같은 Windows 경로(그대로 등록,
+  webview/scripts/wv-install-runtime.sh 가 쓴다)
 """
 import os
+import re
 import sys
 
 # Edge WebView2 런타임의 EdgeUpdate 제품 GUID
@@ -28,8 +31,11 @@ def write(path: str, lines: list) -> None:
 
 
 def main() -> None:
-    out, unix_dir, version = sys.argv[1], sys.argv[2], sys.argv[3]
-    win_dir = "Z:" + unix_dir.rstrip("/").replace("/", "\\")
+    out, runtime_dir, version = sys.argv[1], sys.argv[2], sys.argv[3]
+    if re.match(r"[A-Za-z]:\\", runtime_dir):
+        win_dir = runtime_dir.rstrip("\\")
+    else:
+        win_dir = "Z:" + runtime_dir.rstrip("/").replace("/", "\\")
     os.makedirs(out, exist_ok=True)
     write(os.path.join(out, "on.reg"), [
         f"[{KEY}\\Clients\\{GUID}]",

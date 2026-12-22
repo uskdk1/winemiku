@@ -18,23 +18,14 @@ extern "C" {
     fn webkit_uri_scheme_request_get_uri(req: Ptr) -> *const c_char;
     fn webkit_uri_scheme_request_get_http_method(req: Ptr) -> *const c_char;
     fn webkit_uri_scheme_request_get_http_headers(req: Ptr) -> Ptr;
-    fn webkit_uri_scheme_request_get_http_body(req: Ptr) -> Ptr;
     fn webkit_uri_scheme_response_set_status(resp: Ptr, status: u32, reason: *const c_char);
     fn webkit_uri_request_new(uri: *const c_char) -> Ptr;
     fn webkit_uri_request_get_http_method(r: Ptr) -> *const c_char;
     fn webkit_uri_request_get_http_headers(r: Ptr) -> Ptr;
     fn webkit_web_view_load_request(wv: Ptr, r: Ptr);
     fn webkit_web_view_load_bytes(wv: Ptr, bytes: Ptr, mime: *const c_char, encoding: *const c_char, base_uri: *const c_char);
-    fn webkit_web_view_send_message_to_page(wv: Ptr, msg: Ptr, c: Ptr, cb: Ptr, data: Ptr);
-    fn webkit_user_message_new(name: *const c_char, params: Ptr) -> Ptr;
-    fn webkit_network_session_get_cookie_manager(s: Ptr) -> Ptr;
-    fn webkit_cookie_manager_get_cookies(cm: Ptr, uri: *const c_char, c: Ptr, cb: Option<AsyncReady>, data: Ptr);
-    fn webkit_cookie_manager_get_cookies_finish(cm: Ptr, res: Ptr, err: *mut *mut GError) -> *mut GList;
-    fn webkit_cookie_manager_add_cookie(cm: Ptr, cookie: Ptr, c: Ptr, cb: Option<AsyncReady>, data: Ptr);
     fn soup_cookies_to_cookie_header(cookies: *mut GSList) -> *mut c_char;
     fn soup_cookies_from_response(msg: Ptr) -> *mut GSList;
-    fn soup_cookie_free(c: Ptr);
-    fn g_list_free(l: *mut GList);
     fn g_slist_free(l: *mut GSList);
     fn g_slist_prepend(l: *mut GSList, data: Ptr) -> *mut GSList;
     fn soup_message_headers_foreach(h: Ptr, f: unsafe extern "C" fn(*const c_char, *const c_char, Ptr), data: Ptr);
@@ -52,13 +43,6 @@ extern "C" {
     fn soup_session_send_and_read_async(s: Ptr, m: Ptr, prio: c_int, c: Ptr, cb: AsyncReady, data: Ptr);
     fn soup_session_send_and_read_finish(s: Ptr, res: Ptr, err: *mut *mut GError) -> Ptr;
     fn g_bytes_get_data(b: Ptr, size: *mut usize) -> *const u8;
-}
-
-#[repr(C)]
-pub struct GList {
-    data: Ptr,
-    next: *mut GList,
-    prev: *mut GList,
 }
 
 #[repr(C)]
@@ -83,18 +67,12 @@ pub struct State {
 }
 
 pub unsafe fn register() {
-    let ctx = webkit_web_context_get_default();
-    webkit_web_context_register_uri_scheme(ctx, SCHEME.as_ptr(), on_request, std::ptr::null_mut(), std::ptr::null_mut());
-    let sm = webkit_web_context_get_security_manager(ctx);
-    webkit_security_manager_register_uri_scheme_as_cors_enabled(sm, SCHEME.as_ptr());
-    webkit_security_manager_register_uri_scheme_as_secure(sm, SCHEME.as_ptr());
+    register_scheme(SCHEME, on_request);
 }
 
 /// 필터를 웹 프로세스(확장)에 보낸다. 바뀔 때와 로드 시작 때마다 (새 웹 프로세스도 받게)
 pub unsafe fn push_filters(wv: Ptr, filters: &str) {
-    let s = c(filters);
-    let msg = webkit_user_message_new(c"wm-filters".as_ptr(), g_variant_new_string(s.as_ptr()));
-    webkit_web_view_send_message_to_page(wv, msg, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+    send_page_message(wv, c"wm-filters", filters);
 }
 
 /// 필터 목록(줄 단위)에 맞는가
@@ -117,7 +95,7 @@ unsafe fn headers_string(h: Ptr) -> String {
 }
 
 fn header<'a>(headers: &'a str, name: &str) -> Option<&'a str> {
-    headers.lines().filter_map(|l| l.split_once(':')).find(|(n, _)| n.trim().eq_ignore_ascii_case(name)).map(|(_, v)| v.trim())
+    conv::header_lines(headers).find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v)
 }
 
 unsafe fn next_id() -> Option<u64> {
@@ -125,28 +103,6 @@ unsafe fn next_id() -> Option<u64> {
         h.res.next += 1;
         h.res.next
     })
-}
-
-/// GInputStream 을 끝까지 읽는다 (요청 본문: 메모리에 있다)
-unsafe fn read_all(stream: Ptr) -> Vec<u8> {
-    let mut out = Vec::new();
-    if stream.is_null() {
-        return out;
-    }
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        let mut n = 0usize;
-        let mut err: *mut GError = std::ptr::null_mut();
-        let ok = g_input_stream_read_all(stream, buf.as_mut_ptr(), buf.len(), &mut n, std::ptr::null_mut(), &mut err);
-        if !err.is_null() {
-            g_error_free(err);
-        }
-        out.extend_from_slice(&buf[..n]);
-        if ok == 0 || n < buf.len() {
-            break;
-        }
-    }
-    out
 }
 
 unsafe extern "C" fn on_request(req: Ptr, _data: Ptr) {
@@ -173,14 +129,7 @@ unsafe extern "C" fn on_request(req: Ptr, _data: Ptr) {
         finish(req, 204, "No Content", &h, b"", origin.as_deref());
         return;
     }
-    let body = {
-        let s = webkit_uri_scheme_request_get_http_body(req);
-        let b = read_all(s);
-        if !s.is_null() {
-            g_object_unref(s);
-        }
-        b
-    };
+    let body = read_request_body(req);
     let Some(id) = next_id() else { return };
     with(|h| h.res.pending.insert(id, Pending::Sub { req: g_object_ref(req), origin }));
     send(ToClient::ResourceRequest { view, req: id, uri, method, headers, main: false, body });
@@ -246,8 +195,8 @@ unsafe fn load_modified(view: ViewId, uri: &str, headers: &str) {
     let r = webkit_uri_request_new(u.as_ptr());
     let h = webkit_uri_request_get_http_headers(r);
     if !h.is_null() {
-        for (n, v) in headers.lines().filter_map(|l| l.split_once(':')) {
-            let (nn, vv) = (c(n.trim()), c(v.trim()));
+        for (n, v) in conv::header_lines(headers) {
+            let (nn, vv) = (c(n), c(v));
             soup_message_headers_replace(h, nn.as_ptr(), vv.as_ptr());
         }
     }
@@ -293,44 +242,33 @@ fn content_type(headers: &str) -> (String, Option<String>) {
 /// 사용자 스킴 응답. 페이지와 다른 스킴이라 CORS 머리글을 붙인다 (원래는 같은 출처였을 요청).
 /// Origin 이 있으면 그 출처 + 자격 증명 허용, 없으면 *. 모든 머리글을 JS 에 보이게 한다
 unsafe fn finish(req: Ptr, status: u32, reason: &str, headers: &str, body: &[u8], origin: Option<&str>) {
-    let bytes = g_bytes_new(body.as_ptr(), body.len());
-    let stream = g_memory_input_stream_new_from_bytes(bytes);
-    let resp = webkit_uri_scheme_response_new(stream, body.len() as i64);
-    let r = c(if reason.is_empty() { "OK" } else { reason });
-    webkit_uri_scheme_response_set_status(resp, status, r.as_ptr());
-    let h = soup_message_headers_new(1 /* SOUP_MESSAGE_HEADERS_RESPONSE */);
-    let mut names = Vec::new();
-    for (n, v) in headers.lines().filter_map(|l| l.split_once(':')) {
-        let (n, v) = (n.trim(), v.trim());
-        if n.is_empty() || n.to_ascii_lowercase().starts_with("access-control-") {
-            continue;
+    respond(req, body, |resp, h| {
+        let r = c(if reason.is_empty() { "OK" } else { reason });
+        webkit_uri_scheme_response_set_status(resp, status, r.as_ptr());
+        let mut names = Vec::new();
+        for (n, v) in conv::header_lines(headers) {
+            if n.to_ascii_lowercase().starts_with("access-control-") {
+                continue;
+            }
+            if n.eq_ignore_ascii_case("content-type") {
+                let ct = c(v);
+                webkit_uri_scheme_response_set_content_type(resp, ct.as_ptr());
+            }
+            names.push(n.to_string());
+            append_header(h, n, v);
         }
-        if n.eq_ignore_ascii_case("content-type") {
-            let ct = c(v);
-            webkit_uri_scheme_response_set_content_type(resp, ct.as_ptr());
+        for (n, v) in cors_headers(headers, origin, &names) {
+            append_header(h, &n, &v);
         }
-        names.push(n.to_string());
-        let (nn, vv) = (c(n), c(v));
-        soup_message_headers_append(h, nn.as_ptr(), vv.as_ptr());
-    }
-    for (n, v) in cors_headers(headers, origin, &names) {
-        let (nn, vv) = (c(&n), c(&v));
-        soup_message_headers_append(h, nn.as_ptr(), vv.as_ptr());
-    }
-    webkit_uri_scheme_response_set_http_headers(resp, h);
-    webkit_uri_scheme_request_finish_with_response(req, resp);
-    g_object_unref(resp);
-    g_object_unref(stream);
-    g_bytes_unref(bytes);
+    });
 }
 
 fn cors_headers(headers: &str, origin: Option<&str>, names: &[String]) -> Vec<(String, String)> {
     let mut out = Vec::new();
     // 사전 요청 응답 등에서 넘어온 허용 목록은 그대로
-    for (n, v) in headers.lines().filter_map(|l| l.split_once(':')) {
-        let n = n.trim();
+    for (n, v) in conv::header_lines(headers) {
         if n.to_ascii_lowercase().starts_with("access-control-") && !n.eq_ignore_ascii_case("access-control-allow-origin") && !n.eq_ignore_ascii_case("access-control-allow-credentials") {
-            out.push((n.to_string(), v.trim().to_string()));
+            out.push((n.to_string(), v.to_string()));
         }
     }
     match origin.filter(|o| !o.is_empty() && *o != "null") {
@@ -400,13 +338,10 @@ unsafe fn fetch_hop(mut f: Fetch) {
     }
     soup_message_set_flags(msg, 1 << 1 /* SOUP_MESSAGE_NO_REDIRECT */);
     let rh = soup_message_get_request_headers(msg);
-    for (n, v) in f.headers.lines().filter_map(|l| l.split_once(':')) {
-        let n = n.trim();
-        if n.is_empty() || skip_request_header(n) {
-            continue;
+    for (n, v) in conv::header_lines(&f.headers) {
+        if !skip_request_header(n) {
+            append_header(rh, n, v);
         }
-        let (nn, vv) = (c(n), c(v.trim()));
-        soup_message_headers_append(rh, nn.as_ptr(), vv.as_ptr());
     }
     if !f.body.is_empty() {
         let b = g_bytes_new(f.body.as_ptr(), f.body.len());

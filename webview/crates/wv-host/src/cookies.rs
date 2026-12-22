@@ -6,27 +6,14 @@ use crate::send;
 use std::ffi::{c_char, c_int};
 use wv_proto::{Cookie, ToClient, ViewId};
 
-#[repr(C)]
-struct GList {
-    data: Ptr,
-    next: *mut GList,
-    prev: *mut GList,
-}
-
 extern "C" {
-    fn webkit_network_session_get_cookie_manager(s: Ptr) -> Ptr;
-    fn webkit_cookie_manager_get_cookies(cm: Ptr, uri: *const c_char, c: Ptr, cb: Option<AsyncReady>, data: Ptr);
-    fn webkit_cookie_manager_get_cookies_finish(cm: Ptr, res: Ptr, err: *mut *mut GError) -> *mut GList;
     fn webkit_cookie_manager_get_all_cookies(cm: Ptr, c: Ptr, cb: Option<AsyncReady>, data: Ptr);
     fn webkit_cookie_manager_get_all_cookies_finish(cm: Ptr, res: Ptr, err: *mut *mut GError) -> *mut GList;
-    fn webkit_cookie_manager_add_cookie(cm: Ptr, cookie: Ptr, c: Ptr, cb: Option<AsyncReady>, data: Ptr);
     fn webkit_cookie_manager_delete_cookie(cm: Ptr, cookie: Ptr, c: Ptr, cb: Option<AsyncReady>, data: Ptr);
-    fn g_list_free(l: *mut GList);
     fn g_date_time_to_unix(dt: Ptr) -> i64;
     fn g_date_time_new_from_unix_utc(t: i64) -> Ptr;
     fn g_date_time_unref(dt: Ptr);
     fn soup_cookie_new(name: *const c_char, value: *const c_char, domain: *const c_char, path: *const c_char, max_age: c_int) -> Ptr;
-    fn soup_cookie_free(c: Ptr);
     fn soup_cookie_get_name(c: Ptr) -> *const c_char;
     fn soup_cookie_get_value(c: Ptr) -> *const c_char;
     fn soup_cookie_get_domain(c: Ptr) -> *const c_char;

@@ -26,13 +26,10 @@
 
 ## 중복 정리
 
-- [ ] C·Rust 양쪽의 좌표 변환과 "최대화 창은 작업 영역과 교차" 규칙
-- [ ] C·Rust 상수(`ROLE_*`, `STATE_*`, `ACTION_*`, `RING_SIZE`, `MAX_*`)를 컴파일러가 검사하지 않음
-- [ ] 아이콘 픽셀 변환: 트레이 `pixels_from_icon` 과 `wayland_shm_buffer_from_color_bitmaps`
-- [ ] `make_layer` 와 `make_overlay_layer` 의 출력 고르는 루프
-- [ ] DPI 모드를 바꿔 모니터 정보를 읽는 코드 (`window.c` 3곳, `wayland_surface.c` 1곳)
-- [ ] `win32u/vulkan.c` 의 같은 `OUT_OF_DATE` 조건 3곳
-- [ ] 웹뷰: `wv-install-runtime.sh` 와 `gen-webview-reg.py`, `wv-runtime` 과 `wv-webext` 의 `parse_headers` (웹뷰 Rust 는 일부만 검토했음)
+2026-12-23 에 정리함. 아래는 일부러 남긴 것.
+
+- 창↔표면 좌표 변환 (`map_rect_*_surface`): C 쪽은 Wine 원본 함수라 두고, Rust 시험이 같은 반올림을 확인한다.
+- `reapply_cursor_clipping`: Wine 원본에 있던 중복.
 
 ## 입력
 
@@ -45,7 +42,11 @@
 - [ ] 웹 알림 표시 (권한은 되지만 `show-notification` 미처리)
 - [ ] 다운로드 진행·완료 표시
 - [ ] `ContextMenuRequested` (지금은 기본 메뉴만)
-- [ ] 앱 종료 뒤 `wm-webview-host` 가 남은 사례: 재현 조건과 앱 감시가 그때 동작하는지 확인
+- [ ] 앱 종료 뒤 `wm-webview-host` 가 남은 사례: 재현 조건과 앱 감시가 그때 동작하는지 확인. 아래 소켓 이름 충돌 때 한 번 재현됨 (2026-12-23)
+- [ ] 소켓 이름 `/tmp/wm-webview-<Wine PID>-<번호>.sock` 이 prefix 끼리 겹칠 수 있음 (Wine PID 는 prefix 마다 따로). 두 prefix 의 앱을 동시에 띄우면 한쪽 웹뷰가 안 뜸 (`wv-runtime` `host.rs`)
+- [ ] 앱이 이벤트 처리 함수 안에서 `GetDeferral` 뒤 바로 `Complete` 를 부르면 `E_UNEXPECTED` 가 나고 결정이 끝나지 않음 (`wv-runtime` `DeferralSlot`)
+- [ ] 리소스 필터가 `*` 이면 가로챈 요청의 `User-Agent` 가 앱이 정한 값(`put_UserAgent`)이 아니라 기본값으로 나감
+- [ ] 리소스 필터가 `*` 이면 iframe 의 첨부 파일 응답에서 `DownloadStarting` 이 안 옴
 - 범위 밖: 위치(GeoClue 없음), 카메라·마이크(WPE 캡처 미빌드)
 
 ## 앱 호환성
