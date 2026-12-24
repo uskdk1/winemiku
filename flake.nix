@@ -60,8 +60,9 @@
       '';
 
       # 가짜 WebView2 런타임 등록 켜기(on.reg)·되돌리기(off.reg). wiku 기능 webview 로 prefix 마다. scripts/gen-webview-reg.py
+      # 경로만 적고 의존성은 뗀다: 런타임(과 WPE WebKit)은 기능을 켠 prefix 만 받는다 (아래 features.webview.requires)
       winemiku-webview-reg = pkgs.runCommand "winemiku-webview-reg" { nativeBuildInputs = [ pkgs.python3 ]; } ''
-        python3 -I ${./scripts/gen-webview-reg.py} $out ${wm-webview-runtime.dir} ${wm-webview-runtime.version}
+        python3 -I ${./scripts/gen-webview-reg.py} $out ${builtins.unsafeDiscardStringContext wm-webview-runtime.dir} ${wm-webview-runtime.version}
       '';
 
       # 드라이버/모듈별 Rust staticlib (rust/crates/*-rs -> $out/lib/lib*_rs.a)
@@ -119,6 +120,7 @@
           default = false;
           on.reg = "${winemiku-webview-reg}/on.reg";
           off.reg = "${winemiku-webview-reg}/off.reg";
+          requires = [ wm-webview-runtime ];
         };
       };
 
