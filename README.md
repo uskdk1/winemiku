@@ -79,7 +79,7 @@ nix.settings = {
 NixOS가 아니면 `/etc/nix/nix.conf`에 같은 내용을(`extra-substituters`, `extra-trusted-public-keys`) 넣거나 root로 `cachix use winemiku`.
 넣지 않으면 `warning: ignoring untrusted substituter` 경고와 함께 직접 빌드한다.
 
-캐시는 CI가 올린다 (`.github/workflows/build.yml`, wiku의 재사용 워크플로). 손으로: `nix build .#winemiku --print-out-paths | cachix push winemiku`.
+캐시는 CI가 올린다. Wine 쪽은 `.github/workflows/build.yml`(wiku의 재사용 워크플로), WebKit과 웹뷰 런타임은 `.github/workflows/webview.yml`. 손으로: `nix build .#winemiku --print-out-paths | cachix push winemiku`.
 
 ### 패키지
 
@@ -93,7 +93,7 @@ NixOS가 아니면 `/etc/nix/nix.conf`에 같은 내용을(`extra-substituters`,
 | `winemiku-reg`, `winemiku-fonts`, `winemiku-cjk-fonts` | prefix 레지스트리와 폰트 ([PATCHES.md](PATCHES.md#prefix-레지스트리폰트)) |
 | `wm-webview-runtime` | 가짜 WebView2 런타임 (64·32비트 DLL과 리눅스 호스트) |
 | `winemiku-webview-reg` | 그 런타임을 등록·해제하는 `.reg` (wiku 기능 `webview`) |
-| `wpewebkit` | 런타임이 쓰는 WPE WebKit (CI: `.github/workflows/wpewebkit.yml`) |
+| `wpewebkit` | 런타임이 쓰는 WPE WebKit (CI: `.github/workflows/webview.yml`) |
 
 ## 개발
 

@@ -13,7 +13,6 @@ on:
       - patches/**
       - rust/**
       - scripts/**
-      - webview/**
       - '!**.md'
       - .github/workflows/build.yml
   pull_request:
@@ -23,7 +22,6 @@ on:
       - patches/**
       - rust/**
       - scripts/**
-      - webview/**
       - '!**.md'
   workflow_dispatch:
 
@@ -36,8 +34,7 @@ jobs:
     uses: uskdk1/wiku/.github/workflows/build.yml@master
     with:
       cachix: winemiku
-      # wm-webview-runtime: 가짜 WebView2 런타임 (wiku 기능 webview 로 켠 prefix 에 winemiku-webview-reg 가 등록.
-      # wpewebkit 은 wpewebkit.yml 이 따로 올린다)
-      packages: winemiku winemiku-unpatched wine-miku-modules wm-webview-runtime winemiku-reg winemiku-webview-reg
+      # WebKit 이 필요한 wm-webview-runtime 은 넣지 않는다: webview.yml 이 만든다 (여기 넣으면 WebKit 을 두 번 빌드한다)
+      packages: winemiku winemiku-unpatched wine-miku-modules winemiku-reg
     secrets:
       CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
