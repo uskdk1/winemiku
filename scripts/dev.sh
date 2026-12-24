@@ -104,78 +104,25 @@ wm-build() {
     done
 }
 
-# runtime/ = 배포용 runtime(WM_WIKU_RUNTIME: vanilla wine + 패치된 모듈, 내장 Tahoma·Arial 제외)의
-# 심볼릭 링크 복제본. 그 위에 override/(wm-build 결과)를 덮어쓴다 (wiku 가 --env 때 반영).
+# runtime/ (배포용 runtime 의 고칠 수 있는 링크 복제본)과 개발용 실행기 .cache/wiku-dev 는 wiku 가 만든다
+# (WM_DEV_SETUP = wiku 의 scripts/dev-setup.sh). 그 위에 override/(wm-build 결과)를 덮어쓴다 (wiku 가 --env 때 반영).
 # 그래서 override/ 가 비어 있어도 patches/ 가 다 들어간 Wine 으로 돈다.
-# Wine 은 ntdll.so 의 realpath 기준 디렉터리를 WINEDLLPATH 보다 먼저 찾기 때문에
-# (dlls/ntdll/unix/loader.c set_dll_path) WINEDLLPATH 로는 빌트인 DLL 을 덮어쓸 수 없다.
-# 그래서 wine 실행파일과 ntdll.so 만 실제 복사해서 기준 디렉터리를 runtime/ 으로 옮긴다.
-#
 # prefix 준비는 wiku 가, 실행은 wm-run 이 runtime/bin/wine 으로 직접 한다 (wiku <prefix> --env).
-# 배포용 설정(WM_WIKU_CONFIG: prefix 레지스트리·폰트·DXVK·env 는 store)에서 wine 만 runtime/ 으로,
-# prefix 는 ./prefix, override/ 반영을 켠 개발용 설정을 .cache/ 에 만든다.
-WM_RUNTIME="$WM_ROOT/runtime"
-_wm_runtime() {
-    # .#rust·.#webview 셸에는 배포용 runtime 이 없다: 기본 셸에서 만들어 둔 runtime/ 과 실행기를 그대로 쓴다
-    if [ -z "${WM_WIKU_RUNTIME:-}" ]; then
-        if [ -x "$WM_RUNTIME/bin/wine" ] && [ -x "$WM_DEV" ] && [ -d "$(cat "$WM_RUNTIME/.base" 2>/dev/null)/lib/wine" ]; then
-            return 0
-        fi
-        echo "runtime/ 이 없음. 기본 셸(nix develop)에서 wm-run 을 한 번 실행할 것" >&2
-        return 1
-    fi
-    if [ "$(cat "$WM_RUNTIME/.base" 2>/dev/null)" != "$WM_WIKU_RUNTIME" ]; then
-        [ -x "$WM_RUNTIME/bin/wineserver" ] && "$WM_RUNTIME/bin/wineserver" -k 2>/dev/null
-        rm -rf "$WM_RUNTIME"
-        cp -rs "$WM_WIKU_RUNTIME/." "$WM_RUNTIME/" && chmod -R u+w "$WM_RUNTIME" || return 1
-        local f
-        for f in bin/wine bin/.wine lib/wine/x86_64-unix/{wine,wine-preloader,ntdll.so}; do
-            [ -e "$WM_WIKU_RUNTIME/$f" ] || continue
-            rm -f "$WM_RUNTIME/$f"; cp -L "$WM_WIKU_RUNTIME/$f" "$WM_RUNTIME/$f"
-        done
-        # bin/wine 은 배포용 runtime 경로를 박은 셸 래퍼 (wiku 의 rewrap.py) -> runtime/ 으로
-        if head -c 9 "$WM_RUNTIME/bin/wine" | grep -q '^#!/bin/sh'; then
-            sed -i "s|$WM_WIKU_RUNTIME|$WM_RUNTIME|g" "$WM_RUNTIME/bin/wine" || return 1
-        fi
-        echo "$WM_WIKU_RUNTIME" > "$WM_RUNTIME/.base"
-    fi
-    _wm_gcroot runtime "$WM_WIKU_RUNTIME"
-    _wm_gcroot wiku "$WM_WIKU"
-    rm -f "$WM_ROOT/.gcroots/wine"   # 예전 (vanilla 바탕)
-    _wm_dev_config
-}
-
-# 개발용 wiku 설정 (.cache/wiku-dev.json) + 그 설정으로 wiku 를 부르는 실행기 (.cache/wiku-dev).
-# nix develop 없이도 돌아서, 개발 prefix 의 앱 메뉴 바로가기(.desktop)도 이걸 부른다 (WIKU_SELF).
 #   .cache/wiku-dev miku app.exe (배포판처럼 wiku 로 실행) | --env | --reset | --kill | --menus
 #   .cache/wiku-dev list | wines | --kill-all
+WM_RUNTIME="$WM_ROOT/runtime"
 WM_DEV="$WM_ROOT/.cache/wiku-dev"
-_wm_dev_config() {
-    mkdir -p "$WM_ROOT/.cache"
-    PATH="$WM_WIKU_PATH:$PATH" jq \
-        --arg rt "$WM_RUNTIME" --arg p "$WM_ROOT/prefix" --arg o "$WM_OVERRIDE" '
-        .wines.miku.runtime = $rt
-        | .prefixes.miku.path = $p
-        | .prefixes.miku.override = $o' "$WM_WIKU_CONFIG" > "$WM_DEV.json.new" || return 1
-    mv -f "$WM_DEV.json.new" "$WM_DEV.json"
-    cat > "$WM_DEV.new" <<EOF
-#!/bin/sh
-# scripts/dev.sh 가 만든다: 개발용 설정으로 wiku 실행 (wm-run, 개발 prefix 의 앱 메뉴가 부른다)
-export PATH="$WM_WIKU_PATH:\$PATH"
-export WIKU_CONFIG="$WM_DEV.json"
-export WIKU_USER_CONFIG="$WM_ROOT/.cache/wiku-dev-user.json"
-export WIKU_TEMPLATES="$WM_ROOT/.cache/templates"
-export WIKU_SELF="$WM_DEV"
-exec "$WM_WIKU/libexec/wiku" "\$@"
-EOF
-    chmod +x "$WM_DEV.new" && mv -f "$WM_DEV.new" "$WM_DEV"
-}
-
-# nix-collect-garbage 에서 보호 (.gcroots/<이름> -> store 경로)
-_wm_gcroot() {
-    [ "$(readlink "$WM_ROOT/.gcroots/$1" 2>/dev/null)" = "$2" ] && return 0
-    mkdir -p "$WM_ROOT/.gcroots"
-    nix-store --add-root "$WM_ROOT/.gcroots/$1" --realise "$2" >/dev/null
+_wm_runtime() {
+    if [ -n "${WM_DEV_SETUP:-}" ]; then
+        "$WM_DEV_SETUP" "$WM_ROOT"
+        return
+    fi
+    # .#rust·.#webview 셸에는 배포용 runtime 이 없다: 기본 셸에서 만들어 둔 runtime/ 과 실행기를 그대로 쓴다
+    if [ -x "$WM_RUNTIME/bin/wine" ] && [ -x "$WM_DEV" ] && [ -d "$(cat "$WM_RUNTIME/.base" 2>/dev/null)/lib/wine" ]; then
+        return 0
+    fi
+    echo "runtime/ 이 없음. 기본 셸(nix develop)에서 wm-run 을 한 번 실행할 것" >&2
+    return 1
 }
 
 # 실행: prefix 준비(생성·갱신, override 반영)와 실행 환경(Wayland, 한국어, 변형 env)은 wiku 가 맞추고,
@@ -314,8 +261,8 @@ wm-patch() {
     )
 }
 
-if [ -n "${WM_WIKU_RUNTIME:-}" ]; then
-    echo "winemiku 개발 셸 (wine $("$WM_WIKU_RUNTIME/bin/wine" --version 2>/dev/null) + patches/)"
+if [ -n "${WM_DEV_SETUP:-}" ]; then
+    echo "winemiku 개발 셸 (wine $WM_WINE_VERSION + patches/)"
 else
     echo "winemiku 경량 개발 셸 (wm-run 은 기본 셸에서 만들어 둔 runtime/ 을 쓴다)"
 fi

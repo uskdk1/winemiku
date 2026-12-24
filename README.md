@@ -87,7 +87,7 @@ NixOS가 아니면 `/etc/nix/nix.conf`에 같은 내용을(`extra-substituters`,
 |---|---|
 | `winemiku` (기본) | 변형 `miku`: 실행기(wiku) + 캐시의 Wine + 패치된 모듈 + 패치된 DXVK + 폰트·레지스트리 |
 | `winemiku-unpatched` | 변형 `miku-unpatched`: 캐시의 Wine(패치 없음) + 같은 DXVK·폰트·레지스트리 |
-| `wine-miku-modules` | 패치가 건드리는 모듈만 빌드한 결과 (dll·so·wineserver) |
+| `wine-miku-modules` | 패치가 건드리는 모듈만 빌드한 결과 (dll·so·wineserver). 컴파일 로그는 `.#wine-miku-modules.build` |
 | `winemiku-rust-libs` | `rust/crates/*-rs` 정적 라이브러리 (`lib*_rs.a`, Wine 모듈에 링크) |
 | `wine-miku` | 패치된 Wine 전체 (약 1시간, 확인용) |
 | `winemiku-reg`, `winemiku-fonts`, `winemiku-cjk-fonts` | prefix 레지스트리와 폰트 ([PATCHES.md](PATCHES.md#prefix-레지스트리폰트)) |
@@ -127,7 +127,7 @@ wm-prefix            # 템플릿 버리고 prefix 처음부터 재생성
 `runtime/`은 배포용 runtime(vanilla wine + `wine-miku-modules`)의 심볼릭 링크 복제본이고, 그 위에 `override/`(`wm-build` 결과)를 덮어쓴다.
 `override/`가 비어 있어도 `patches/`가 다 들어간 Wine으로 돈다. Wine은 설치 디렉터리를 `WINEDLLPATH`보다 먼저 찾기 때문에 이렇게 한다.
 
-`scripts/dev.sh`가 배포용 설정에서 wine만 `runtime/`으로, prefix는 `./prefix`, `override/` 반영을 켠 설정을 `.cache/wiku-dev.json`에,
+wiku의 `devSetup`이 배포용 설정에서 wine만 `runtime/`으로, prefix는 `./prefix`, `override/` 반영을 켠 설정을 `.cache/wiku-dev.json`에,
 그 설정으로 wiku를 부르는 실행기를 `.cache/wiku-dev`에 만든다. `nix develop` 밖에서도 돌아서 개발 prefix의 앱 메뉴 바로가기가 이걸 부른다.
 
 ```bash
@@ -149,7 +149,7 @@ WINEDEBUG=+loaddll wm-run app.exe                         # 어떤 DLL 이 로�
 - Wine 파일 하나는 패치 하나에만 속한다. `wm-patch`는 `src/wine-*`의 작업 트리에서 패치들을 다시 뽑고,
   깨끗한 소스에 전부 적용한 결과가 작업 트리와 같은지 확인한 뒤에만 저장한다. `src/` 안에서 커밋할 필요는 없다.
 - 어느 패치에도 없는 파일을 고치거나 새로 만들었으면 `wm-patch <이름>`(새 번호) 또는 `wm-patch 0010`(그 패치에 추가).
-- 전체 빌드는 푸시하면 CI가 한다. 미리 보려면 `nix build .#wine-miku-modules` (약 4분). 모듈 목록: `nix eval .#wine-miku-modules.buildPhase`.
+- 전체 빌드는 푸시하면 CI가 한다. 미리 보려면 `nix build .#wine-miku-modules` (약 4분). 모듈 목록: `nix eval .#wine-miku-modules.build.buildPhase`.
   헤더(`include/`)나 여러 모듈이 같이 쓰는 코드를 고쳤으면 모듈만 덮어써서는 안 맞을 수 있다. `nix build .#wine-miku`(전체)로 확인할 것.
 - `scripts/gen-prefix-reg.py`·`gen-fonts.py`를 고쳤으면 `nix develop`을 다시 한다. 다음 실행 때 prefix에 자동으로 다시 적용된다.
 - DXVK: `src/dxvk-<버전>/`에 소스를 풀고 git 기준점을 만든 뒤 고치고 `git diff > patches/dxvk/NNNN-<이름>.patch`.

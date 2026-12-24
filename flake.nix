@@ -112,7 +112,6 @@
           WIKU_LOG = "1";
         };
         defaults = { locale = "ko_KR.UTF-8"; wayland = true; dxvk = true; };
-      } // lib.optionalAttrs (lib.functionArgs wiku.lib.mkWine ? features) {
         # prefix 마다 켜는 기능 (wiku: programs.wiku.prefixes.<이름>.features.webview = true, 또는
         # wiku set <이름> --feature webview=on). 기본은 꺼짐: 켠 prefix 에만 가짜 WebView2 런타임을 등록한다
         features.webview = {
@@ -130,7 +129,6 @@
         name = "miku";
         patches = wiku.lib.patchesIn ./patches;
         dxvkPatches = wiku.lib.patchesIn ./patches/dxvk;
-      } // lib.optionalAttrs (lib.functionArgs wiku.lib.mkWine ? moduleAttrs) {
         moduleAttrs = o: {
           buildInputs = (o.buildInputs or [ ]) ++ [ winemiku-rust-libs ];
           WINEMIKU_RUST_LIBDIR = "${winemiku-rust-libs}/lib";
@@ -199,13 +197,9 @@
             pkgs.rust-analyzer
             pkgs.pkg-config
           ];
-          # runtime/ 의 바탕: vanilla wine + 패치된 모듈 (캐시에서 받음). 그 위에 override/ (wm-build)
-          WM_WIKU_RUNTIME = winemiku.runtime;
-          # prefix 준비·실행 환경은 wiku 가 개발용 설정(runtime/, override/, ./prefix)으로 맞추고 (--env),
-          # wm-run 은 runtime/bin/wine 을 직접 실행한다
-          WM_WIKU = winemiku;
-          WM_WIKU_CONFIG = winemiku.config;
-          WM_WIKU_PATH = winemiku.path;
+          # wm-run 이 쓰는 runtime/ (vanilla wine + 패치된 모듈, 캐시에서 받음)과 개발용 wiku 실행기를 만드는 스크립트
+          WM_DEV_SETUP = winemiku.devSetup;
+          WM_WINE_VERSION = winemiku.runtime.version;
           shellHook = ''
             source ${./scripts/dev.sh}
           '';
