@@ -38,12 +38,12 @@ wm-prepare() {
         # 수정 내역 추적용 git 기준점
         git init -q
         git add -A
-        git -c user.name=wm -c user.email=wm@local commit -qm base
+        git -c user.name=wm -c user.email=wm@local -c commit.gpgsign=false commit -qm base
         appendToVar configureFlags --disable-tests
         configurePhase
         # configure 가 고친 추적 파일(shebang 등)도 기준점에 포함 -> 패치에 안 섞이게
         git add -u
-        git -c user.name=wm -c user.email=wm@local commit -qm configured --allow-empty
+        git -c user.name=wm -c user.email=wm@local -c commit.gpgsign=false commit -qm configured --allow-empty
     ) && echo "준비 완료: $(_wm_tree)"
 }
 
