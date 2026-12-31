@@ -147,7 +147,7 @@ Windows의 UAC는 일반 실행 토큰에서 Administrators를 deny-only로 바�
 **Rust**
 - `policy.rs`: `managed`·크기 조절 가능 여부, 표면 역할과 클릭 통과(`decide_surface`), 독립 알림 팝업·그림자 창·호스팅 팝업 판정. 트레이 메뉴 위치는 읽으면 사라지는 값이라 `wants_tray_menu_pos` 가 참일 때만 C 가 읽어 넘긴다.
 - `window_state.rs` (`WinState`): configure 상태는 pending → requested → processing → current 네 단계이고, ack 할 것은 처리된 것 → 첫 configure → 현재 값 순서로 고른다(`ack_for_commit`). `win_data_mutex` 아래에서만 접근한다. `SetRawWindowPos` 는 명령 묶음 마지막의 배리어 명령이고, `AfterSetRawWindowPos` 는 판정만 한다(값을 옮기면 C 가 ack 를 보내지 않게 된다). 창 설정은 보관하지 않고 configure 때 인자로 받는다. 전체 화면 configure 는 항상 호환으로 본다. 아직 보낸 적 없는 크기 제한은 `None`.
-- `geom.rs`: 모니터 안으로 맞추기, 오버레이 앵커·마진. `map_rect_to_surface` 는 C 처럼 변마다 반올림한다 (분수 배율에서 1px 차이).
+- `geom.rs`: 모니터 안으로 맞추기, 오버레이 앵커·마진, 최대화 크기를 새 작업 영역으로 알릴지(`learns_work_area`)와 작업 영역의 변마다 움직인 거리(`work_area_move`). `map_rect_to_surface` 는 C 처럼 변마다 반올림한다 (분수 배율에서 1px 차이).
 - `toplevel.rs`: 최대화·전체 화면 판정, 상태 해제·설정 순서, configure 뒤 최대화 스타일 맞춤. `owner.rs`: owner 와 팝업을 붙일 창 고르기, 앱 자체 드래그 판정.
 
 **확인**: `wm-rust-test` (`scenario_*`, `role_cleared_resets_everything`, `ack_for_commit_picks_processed_then_initial_then_current` 등).

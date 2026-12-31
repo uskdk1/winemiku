@@ -109,6 +109,42 @@ pub fn clamp_rect_to_monitor(rect: Win32Rect, monitor: Win32Rect) -> (Win32Rect,
     }
 }
 
+/// 최대화 configure 의 크기(`maximized`, 창 픽셀)를 그 모니터의 새 작업 영역 크기로 알릴지.
+///
+/// 지금 작업 영역(`work`)과 크기가 다를 때만 알린다. 컴포지터는 크기만 주므로 위치는 보지 않는다.
+/// 크기는 `WM_WAYLAND_SET_WORK_AREA` 의 lparam 에 16비트씩 실려서 그보다 크면 알리지 않는다.
+pub fn learns_work_area(maximized: RawRect, work: RawRect) -> bool {
+    let sendable = 1..=0xffff;
+    let (width, height) = (maximized.right - maximized.left, maximized.bottom - maximized.top);
+    sendable.contains(&width)
+        && sendable.contains(&height)
+        && (work.right - work.left, work.bottom - work.top) != (width, height)
+}
+
+/// 작업 영역의 변마다 움직인 거리. 그대로면 `None`.
+pub fn work_area_move(old: RawRect, new: RawRect) -> Option<RawRect> {
+    (new != old).then(|| {
+        RawRect::new(new.left - old.left, new.top - old.top, new.right - old.right, new.bottom - old.bottom)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn winewayland_geom_learns_work_area(maximized: RawRect, work: RawRect) -> i32 {
+    ffi_guard("winewayland_geom_learns_work_area", 0, || i32::from(learns_work_area(maximized, work)))
+}
+
+/// 바뀌었으면 `out_moved` 를 채우고 1, 그대로면 손대지 않고 0.
+#[no_mangle]
+pub unsafe extern "C" fn winewayland_geom_work_area_move(old: RawRect, new: RawRect, out_moved: *mut RawRect) -> i32 {
+    ffi_guard("winewayland_geom_work_area_move", 0, || match work_area_move(old, new) {
+        Some(moved) if !out_moved.is_null() => {
+            *out_moved = moved;
+            1
+        }
+        _ => 0,
+    })
+}
+
 /// `zwlr_layer_surface_v1::anchor` 비트마스크 (`wlr-layer-shell-unstable-v1`).
 pub const LAYER_ANCHOR_TOP: u32 = 1;
 pub const LAYER_ANCHOR_BOTTOM: u32 = 2;
@@ -193,6 +229,79 @@ mod tests {
         assert_eq!(a.union(rect(5, 5, 20, 20)), rect(0, 0, 20, 20));
         assert_eq!(a.union(RawRect::default()), a);
         assert_eq!(rect(9, 9, 1, 1).union(a), a);
+    }
+
+    /// 옮기기 전 `window.c` `wayland_learn_work_area` 의 크기 분기 그대로
+    fn previous_c_size_check(rect: RawRect, work: RawRect) -> bool {
+        let width = rect.right - rect.left;
+        let height = rect.bottom - rect.top;
+        if width <= 0 || height <= 0 || width > 0xffff || height > 0xffff {
+            return false;
+        }
+        !(work.right - work.left == width && work.bottom - work.top == height)
+    }
+
+    #[test]
+    fn learns_work_area_matches_previous_c_branch() {
+        let sizes = [-1, 0, 1, 1040, 1080, 1880, 1920, 0xfffe, 0xffff, 0x10000];
+        for (left, top) in [(0, 0), (40, 30), (-1920, -1080)] {
+            for w in sizes {
+                for h in sizes {
+                    for work_w in sizes {
+                        for work_h in sizes {
+                            let maximized = rect(3, -2, 3 + w, -2 + h);
+                            let work = rect(left, top, left + work_w, top + work_h);
+                            assert_eq!(
+                                learns_work_area(maximized, work),
+                                previous_c_size_check(maximized, work),
+                                "{maximized:?} {work:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn learns_work_area_only_from_a_new_size_that_fits_the_message() {
+        let work = rect(0, 0, 1920, 1080);
+        assert!(learns_work_area(RawRect::from_size(1920, 1040), work));
+        assert!(learns_work_area(RawRect::from_size(1880, 1080), work));
+        assert!(!learns_work_area(RawRect::from_size(1920, 1040), rect(0, 40, 1920, 1080))); // 위치는 안 봄
+        assert!(!learns_work_area(RawRect::from_size(0, 1040), work)); // 크기 없는 configure
+        assert!(learns_work_area(RawRect::from_size(0xffff, 0xffff), work));
+        assert!(!learns_work_area(RawRect::from_size(0x10000, 1040), work));
+        assert!(!learns_work_area(RawRect::from_size(1920, 0x10000), work));
+    }
+
+    #[test]
+    fn work_area_move_is_per_edge() {
+        let work = rect(1920, 0, 3840, 1080);
+        let top_bar = rect(1920, 40, 3840, 1080);
+        assert_eq!(work_area_move(work, work), None);
+        assert_eq!(work_area_move(work, top_bar), Some(rect(0, 40, 0, 0)));
+        assert_eq!(work_area_move(top_bar, work), Some(rect(0, -40, 0, 0)));
+        // 패널 추정 위치가 위에서 아래로: 크기는 같아도 바뀐 것
+        assert_eq!(work_area_move(top_bar, rect(1920, 0, 3840, 1040)), Some(rect(0, -40, 0, -40)));
+
+        // 한 변만 달라도 바뀐 것
+        for bits in 0..16 {
+            let d = |bit: i32| if bits & (1 << bit) != 0 { 7 - bit * 5 } else { 0 };
+            let new = rect(work.left + d(0), work.top + d(1), work.right + d(2), work.bottom + d(3));
+            let expected = (bits != 0).then(|| rect(d(0), d(1), d(2), d(3)));
+            assert_eq!(work_area_move(work, new), expected, "{bits:04b}");
+        }
+    }
+
+    #[test]
+    fn work_area_move_ffi_writes_only_when_changed() {
+        let work = rect(0, 0, 1920, 1080);
+        let mut out = RawRect::default();
+        assert_eq!(unsafe { winewayland_geom_work_area_move(work, work, &mut out) }, 0);
+        assert_eq!(out, RawRect::default());
+        assert_eq!(unsafe { winewayland_geom_work_area_move(work, rect(0, 40, 1920, 1080), &mut out) }, 1);
+        assert_eq!(out, rect(0, 40, 0, 0));
     }
 
     #[test]
