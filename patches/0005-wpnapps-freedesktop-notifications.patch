@@ -95,7 +95,7 @@ index bc8c045..0b38c0c 100644
  #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
      static inline impl_type *impl_from( iface_type *iface )                                        \
 diff --git a/dlls/wpnapps/toast_notification.c b/dlls/wpnapps/toast_notification.c
-index 1c4c08b..4f6aaf7 100644
+index be7b816..d632929 100644
 --- a/dlls/wpnapps/toast_notification.c
 +++ b/dlls/wpnapps/toast_notification.c
 @@ -17,11 +17,15 @@
@@ -114,7 +114,7 @@ index 1c4c08b..4f6aaf7 100644
  
  WINE_DEFAULT_DEBUG_CHANNEL(wpnapps);
  
-@@ -113,18 +117,18 @@ static const IActivationFactoryVtbl toast_manager_factory_vtbl =
+@@ -119,18 +123,18 @@ static const IActivationFactoryVtbl toast_manager_factory_vtbl =
  
  DEFINE_IINSPECTABLE( toast_manager_statics, IToastNotificationManagerStatics, struct toast_manager_statics, IActivationFactory_iface );
  
@@ -139,7 +139,7 @@ index 1c4c08b..4f6aaf7 100644
  }
  
  static const char *debugstr_ToastTemplateType( ToastTemplateType type )
-@@ -263,10 +267,13 @@ static const IActivationFactoryVtbl toast_act_factory_vtbl =
+@@ -431,10 +435,13 @@ static const IActivationFactoryVtbl toast_act_factory_vtbl =
  
  DEFINE_IINSPECTABLE( toast_factory, IToastNotificationFactory, struct toast_factory, IActivationFactory_iface );
  
@@ -155,7 +155,7 @@ index 1c4c08b..4f6aaf7 100644
  }
  
  static const IToastNotificationFactoryVtbl toast_factory_vtbl =
-@@ -292,89 +299,1543 @@ static struct toast_factory toast_factory =
+@@ -460,89 +467,1543 @@ static struct toast_factory toast_factory =
  
  IActivationFactory *toast_notification_factory = &toast_factory.IActivationFactory_iface;
  
@@ -458,12 +458,11 @@ index 1c4c08b..4f6aaf7 100644
 +}
 +
 +static HRESULT WINAPI xml_document_serializer_put_InnerText( IXmlNodeSerializer *iface, HSTRING value )
- {
--    FIXME( "(%p, %p): stub!\n", iface, setting );
++{
 +    FIXME( "(%p, %s): stub!\n", iface, debugstr_hstring( value ) );
-     return E_NOTIMPL;
- }
- 
++    return E_NOTIMPL;
++}
++
 +static const IXmlNodeSerializerVtbl xml_document_serializer_vtbl =
 +{
 +    xml_document_serializer_QueryInterface,
@@ -648,10 +647,11 @@ index 1c4c08b..4f6aaf7 100644
 +}
 +
 +static HRESULT WINAPI toast_notif_GetIids( IToastNotification *iface, ULONG *count, IID **iids )
-+{
-+    return E_NOTIMPL;
-+}
-+
+ {
+-    FIXME( "(%p, %p): stub!\n", iface, setting );
+     return E_NOTIMPL;
+ }
+ 
 +static HRESULT WINAPI toast_notif_GetRuntimeClassName( IToastNotification *iface, HSTRING *name )
 +{
 +    return WindowsCreateString( RuntimeClass_Windows_UI_Notifications_ToastNotification,
@@ -1729,7 +1729,7 @@ index 1c4c08b..4f6aaf7 100644
  static HRESULT WINAPI toast_notifier_AddToSchedule( IToastNotifier *iface, IScheduledToastNotification *scheduled )
  {
      FIXME( "(%p, %p): stub!\n", iface, scheduled );
-@@ -412,14 +1873,16 @@ static const IToastNotifierVtbl toast_notifier_vtbl =
+@@ -580,14 +2041,16 @@ static const IToastNotifierVtbl toast_notifier_vtbl =
      toast_notifier_GetScheduledToastNotifications
  };
  

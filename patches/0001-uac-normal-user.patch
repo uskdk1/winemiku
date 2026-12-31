@@ -1,8 +1,8 @@
 diff --git a/dlls/ntdll/unix/security.c b/dlls/ntdll/unix/security.c
-index c49f15b..7e6083a 100644
+index c3ad605..b7d649a 100644
 --- a/dlls/ntdll/unix/security.c
 +++ b/dlls/ntdll/unix/security.c
-@@ -607,16 +607,23 @@ NTSTATUS WINAPI NtQueryInformationToken( HANDLE token, TOKEN_INFORMATION_CLASS c
+@@ -624,16 +624,23 @@ NTSTATUS WINAPI NtQueryInformationToken( HANDLE token, TOKEN_INFORMATION_CLASS c
  
      case TokenIntegrityLevel:
          {
@@ -48,7 +48,7 @@ index c94b259..40d831d 100644
              bResult = TRUE;
              break;
 diff --git a/server/token.c b/server/token.c
-index fc0b7bf..f6e8d1c 100644
+index 1a3374e..440ba99 100644
 --- a/server/token.c
 +++ b/server/token.c
 @@ -1504,6 +1504,18 @@ DECL_HANDLER(get_token_sid)

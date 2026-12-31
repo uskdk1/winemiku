@@ -212,10 +212,10 @@ index ce89912..a24ef3a 100644
      freetype_destroy_font
  };
 diff --git a/dlls/win32u/ntgdi_private.h b/dlls/win32u/ntgdi_private.h
-index fcfbce5..4c20a31 100644
+index 10ccb6e..78d65ce 100644
 --- a/dlls/win32u/ntgdi_private.h
 +++ b/dlls/win32u/ntgdi_private.h
-@@ -336,6 +336,7 @@ struct font_backend_funcs
+@@ -339,6 +339,7 @@ struct font_backend_funcs
      BOOL  (*get_char_width_info)( struct gdi_font *font, struct char_width_info *info );
      BOOL  (*set_outline_text_metrics)( struct gdi_font *font );
      BOOL  (*set_bitmap_text_metrics)( struct gdi_font *font );
